@@ -9,18 +9,42 @@ import {
   renderSampleReceiptSvg,
   type SampleStore,
 } from './sampleData.ts';
+import {
+  VALID_MODULES,
+  VALID_ROLES,
+  createInitialSampleTeam,
+  defaultModulesForRole,
+  generateInviteToken,
+  hashInviteToken,
+  hashPassword,
+  isValidEmail,
+  sanitizeAdminUser,
+  sanitizeInvite,
+  sanitizeModules,
+  sendInvitationEmail,
+  verifyPasswordHash,
+  type StoredAdminInvite,
+  type StoredAdminUser,
+} from './teamAuth.ts';
+import type {AdminRole, AdminSessionUser, AdminTab} from '../src/types/admin.ts';
 
 // Ephemeral HMAC key fallback so secrets are never hardcoded
 const SESSION_SECRET =
   process.env.JWT_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 
 // In-memory first-run claimed password hash (used only when ADMIN_SECRET_PASSWORD is unset)
 let claimedCredential: {salt: string; hash: string} | null = null;
 
 // In-memory sample data store (used only when Supabase secrets are not configured)
 let sampleStore: SampleStore = createInitialSampleStore();
+
+// In-memory team/invite fallback store (used in demo mode or when admin tables are not yet migrated)
+const initialTeam = createInitialSampleTeam();
+let sampleTeamUsers: StoredAdminUser[] = initialTeam.users;
+let sampleTeamInvites: StoredAdminInvite[] = initialTeam.invites;
 
 // Simple sliding-window brute-force limiter for auth endpoints
 const loginAttempts = new Map<string, {count: number; resetAt: number}>();
@@ -63,10 +87,15 @@ function getIntegrationsStatus() {
   const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const hfToken = (process.env.HF_TOKEN || '').trim();
+  const emailReady = Boolean(
+    (process.env.RESEND_API_KEY || '').trim() &&
+      (process.env.INVITE_FROM_EMAIL || '').trim()
+  );
   return {
     supabase: Boolean(supabaseUrl && supabaseKey),
     telegram: Boolean(tgToken),
     huggingface: Boolean(hfToken),
+    email: emailReady,
   };
 }
 
@@ -82,10 +111,26 @@ function getSupabase(): SupabaseClient | null {
   });
 }
 
-function signToken(): {token: string; expiresAt: number} {
+function getSuperAdminSessionUser(): AdminSessionUser {
+  return {
+    id: 'master-super-admin',
+    email: 'superadmin@ethioconcept.org',
+    fullName: 'Super Admin',
+    role: 'super_admin',
+    assignedModules: [...VALID_MODULES],
+    workScope: 'Full system ownership & team management',
+  };
+}
+
+function signToken(user: AdminSessionUser): {token: string; expiresAt: number} {
   const expiresAt = Date.now() + TOKEN_TTL_MS;
   const payloadObj = {
-    sub: 'ethio-concept-admin',
+    sub: user.id,
+    email: user.email,
+    fullName: user.fullName,
+    role: user.role,
+    assignedModules: user.assignedModules,
+    workScope: user.workScope || null,
     iat: Date.now(),
     exp: expiresAt,
     jti: crypto.randomBytes(12).toString('hex'),
@@ -98,7 +143,9 @@ function signToken(): {token: string; expiresAt: number} {
   return {token: `${payloadB64}.${sig}`, expiresAt};
 }
 
-function verifyToken(token: string): {valid: boolean; expiresAt?: number} {
+function verifyToken(
+  token: string
+): {valid: boolean; expiresAt?: number; user?: AdminSessionUser} {
   const parts = token.split('.');
   if (parts.length !== 2) return {valid: false};
   const [payloadB64, sigB64] = parts;
@@ -123,14 +170,39 @@ function verifyToken(token: string): {valid: boolean; expiresAt?: number} {
   try {
     const parsed = JSON.parse(
       Buffer.from(payloadB64, 'base64url').toString('utf8')
-    ) as {exp?: number};
+    ) as {
+      exp?: number;
+      sub?: string;
+      email?: string;
+      fullName?: string;
+      role?: AdminRole;
+      assignedModules?: AdminTab[];
+      workScope?: string | null;
+    };
     if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) {
       return {valid: false};
     }
-    return {valid: true, expiresAt: parsed.exp};
+    const role: AdminRole = VALID_ROLES.includes(parsed.role as AdminRole)
+      ? (parsed.role as AdminRole)
+      : 'super_admin';
+    const user: AdminSessionUser = {
+      id: parsed.sub || 'master-super-admin',
+      email: parsed.email || 'superadmin@ethioconcept.org',
+      fullName: parsed.fullName || 'Super Admin',
+      role,
+      assignedModules: Array.isArray(parsed.assignedModules)
+        ? parsed.assignedModules
+        : defaultModulesForRole(role),
+      workScope: parsed.workScope || null,
+    };
+    return {valid: true, expiresAt: parsed.exp, user};
   } catch {
     return {valid: false};
   }
+}
+
+interface AuthedRequest extends Request {
+  adminUser?: AdminSessionUser;
 }
 
 function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
@@ -141,11 +213,73 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction): void
   }
   const token = authHeader.slice(7).trim();
   const check = verifyToken(token);
-  if (!check.valid) {
+  if (!check.valid || !check.user) {
     res.status(401).json({error: 'Session expired or invalid.'});
     return;
   }
+  (req as AuthedRequest).adminUser = check.user;
   next();
+}
+
+function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  const user = (req as AuthedRequest).adminUser;
+  if (!user || user.role !== 'super_admin') {
+    res.status(403).json({
+      error: 'Super Admin permission is required for this action.',
+    });
+    return;
+  }
+  next();
+}
+
+function requireModuleAccess(moduleId: AdminTab) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const user = (req as AuthedRequest).adminUser;
+    if (!user) {
+      res.status(401).json({error: 'Authentication required.'});
+      return;
+    }
+    if (
+      user.role === 'super_admin' ||
+      user.assignedModules.includes(moduleId)
+    ) {
+      next();
+      return;
+    }
+    res.status(403).json({
+      error: `Your role (${user.role}) does not have access to ${moduleId}.`,
+    });
+  };
+}
+
+function getRequestBaseOrigin(req: Request): string {
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl) {
+    try {
+      return new URL(appUrl).origin;
+    } catch {
+      // fall through
+    }
+  }
+  const vercelUrl = (process.env.VERCEL_URL || '').trim();
+  if (vercelUrl) {
+    return `https://${vercelUrl}`;
+  }
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  return host ? `${proto}://${host}` : 'http://localhost:3000';
+}
+
+function isMissingTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as {code?: string; message?: string};
+  return (
+    e.code === '42P01' ||
+    e.code === 'PGRST205' ||
+    Boolean(e.message && /relation .* does not exist|Could not find the table/i.test(e.message))
+  );
 }
 
 function timingSafePasswordMatch(input: string, secret: string): boolean {
@@ -293,7 +427,7 @@ export function createApiApp() {
   });
 
   // ------------------------------------------------------------------
-  // Authentication & Setup Status
+  // Authentication, Setup Status, Team Email Invites & RBAC
   // ------------------------------------------------------------------
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     const integrations = getIntegrationsStatus();
@@ -301,6 +435,7 @@ export function createApiApp() {
       hasEnvPassword: Boolean(getAdminEnvPassword()),
       isClaimed: Boolean(claimedCredential),
       demoMode: !integrations.supabase,
+      emailConfigured: integrations.email,
       integrations,
     });
   });
@@ -326,14 +461,13 @@ export function createApiApp() {
       });
       return;
     }
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-    claimedCredential = {salt, hash};
-    const {token, expiresAt} = signToken();
-    res.status(201).json({token, expiresAt});
+    claimedCredential = hashPassword(password);
+    const user = getSuperAdminSessionUser();
+    const {token, expiresAt} = signToken(user);
+    res.status(201).json({token, expiresAt, user});
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     if (!checkRateLimit(ip)) {
       res.status(429).json({
@@ -341,6 +475,8 @@ export function createApiApp() {
       });
       return;
     }
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password =
       typeof req.body?.password === 'string' ? req.body.password : '';
     if (!password) {
@@ -348,17 +484,89 @@ export function createApiApp() {
       return;
     }
 
+    // 1. Invited Team Member Email + Password Login
+    if (email) {
+      if (!isValidEmail(email)) {
+        res.status(400).json({error: 'Enter a valid email address.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      let found: StoredAdminUser | null = null;
+      let usedSupabase = false;
+
+      if (supabase) {
+        try {
+          const {data, error} = await supabase
+            .from('admin_users')
+            .select('*')
+            .eq('email', email)
+            .maybeSingle();
+          if (error) {
+            if (!isMissingTableError(error)) throw error;
+          } else if (data) {
+            found = data as StoredAdminUser;
+            usedSupabase = true;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Login error.';
+          res.status(502).json({error: msg});
+          return;
+        }
+      }
+
+      if (!found) {
+        found = sampleTeamUsers.find((u) => u.email.toLowerCase() === email) || null;
+      }
+
+      if (!found || !verifyPasswordHash(password, found.password_salt, found.password_hash)) {
+        recordFailedAttempt(ip);
+        res.status(401).json({error: 'Invalid email or password.'});
+        return;
+      }
+      if (!found.is_active) {
+        res.status(403).json({
+          error: 'This admin account has been deactivated by a Super Admin.',
+        });
+        return;
+      }
+
+      clearFailedAttempts(ip);
+      const nowIso = new Date().toISOString();
+      if (usedSupabase && supabase) {
+        await supabase
+          .from('admin_users')
+          .update({last_login_at: nowIso})
+          .eq('id', found.id);
+      } else {
+        found.last_login_at = nowIso;
+      }
+
+      const sessionUser: AdminSessionUser = {
+        id: found.id,
+        email: found.email,
+        fullName: found.full_name,
+        role: found.role,
+        assignedModules: sanitizeModules(found.assigned_modules, found.role),
+        workScope: found.work_scope,
+      };
+      const {token, expiresAt} = signToken(sessionUser);
+      res.json({token, expiresAt, user: sessionUser});
+      return;
+    }
+
+    // 2. Master Super Admin Passcode Login
     const envPw = getAdminEnvPassword();
     let valid = false;
 
     if (envPw) {
       valid = timingSafePasswordMatch(password, envPw);
     } else if (claimedCredential) {
-      const derived = crypto.scryptSync(password, claimedCredential.salt, 64);
-      const stored = Buffer.from(claimedCredential.hash, 'hex');
-      valid =
-        derived.length === stored.length &&
-        crypto.timingSafeEqual(derived, stored);
+      valid = verifyPasswordHash(
+        password,
+        claimedCredential.salt,
+        claimedCredential.hash
+      );
     } else {
       res.status(409).json({
         error: 'Initial admin password setup has not been completed yet.',
@@ -373,11 +581,12 @@ export function createApiApp() {
     }
 
     clearFailedAttempts(ip);
-    const {token, expiresAt} = signToken();
-    res.json({token, expiresAt});
+    const user = getSuperAdminSessionUser();
+    const {token, expiresAt} = signToken(user);
+    res.json({token, expiresAt, user});
   });
 
-  // Preview-only demo sign-in (strictly disabled once ADMIN_SECRET_PASSWORD or SUPABASE credentials are configured)
+  // Preview-only demo sign-in (strictly disabled once production secrets are configured)
   app.post('/api/auth/demo', (_req: Request, res: Response) => {
     const integrations = getIntegrationsStatus();
     if (getAdminEnvPassword() || integrations.supabase) {
@@ -386,8 +595,16 @@ export function createApiApp() {
       });
       return;
     }
-    const {token, expiresAt} = signToken();
-    res.json({token, expiresAt, demoMode: true});
+    const user: AdminSessionUser = {
+      id: 'adm-super-1',
+      email: 'teleb9019@gmail.com',
+      fullName: 'Primary Super Admin',
+      role: 'super_admin',
+      assignedModules: [...VALID_MODULES],
+      workScope: 'Demo Super Admin (Sample Data Mode)',
+    };
+    const {token, expiresAt} = signToken(user);
+    res.json({token, expiresAt, demoMode: true, user});
   });
 
   app.get('/api/auth/me', requireAdminAuth, (req: Request, res: Response) => {
@@ -398,19 +615,510 @@ export function createApiApp() {
       authenticated: true,
       expiresAt: check.expiresAt,
       demoMode: !integrations.supabase,
+      user: check.user,
       integrations,
     });
   });
 
-  // Reset sample preview data
-  app.post('/api/demo/reset', requireAdminAuth, (_req: Request, res: Response) => {
-    if (getSupabase()) {
-      res.status(403).json({error: 'Cannot reset data in live database mode.'});
+  // Public: Verify single-use email invite token before showing Create Password form
+  app.get('/api/invites/verify', async (req: Request, res: Response) => {
+    const rawToken =
+      typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!rawToken || rawToken.length < 20) {
+      res.status(400).json({error: 'Invalid invitation link.'});
       return;
     }
-    sampleStore = createInitialSampleStore();
-    res.json({ok: true});
+    const tokenHash = hashInviteToken(rawToken);
+    const supabase = getSupabase();
+    let invite: StoredAdminInvite | null = null;
+
+    if (supabase) {
+      try {
+        const {data, error} = await supabase
+          .from('admin_invites')
+          .select('*')
+          .eq('token_hash', tokenHash)
+          .maybeSingle();
+        if (error) {
+          if (!isMissingTableError(error)) throw error;
+        } else if (data) {
+          invite = data as StoredAdminInvite;
+        }
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to verify invite.',
+        });
+        return;
+      }
+    }
+
+    if (!invite) {
+      invite = sampleTeamInvites.find((i) => i.token_hash === tokenHash) || null;
+    }
+    if (!invite) {
+      res.status(404).json({error: 'Invitation not found or already replaced.'});
+      return;
+    }
+    if (invite.status !== 'pending') {
+      res.status(410).json({
+        error:
+          invite.status === 'accepted'
+            ? 'This invitation has already been accepted. Sign in with your email and password.'
+            : 'This invitation link is no longer active.',
+      });
+      return;
+    }
+    if (new Date(invite.expires_at).getTime() <= Date.now()) {
+      res.status(410).json({error: 'This invitation link has expired.'});
+      return;
+    }
+
+    res.json({
+      valid: true,
+      invite: {
+        email: invite.email,
+        full_name: invite.full_name,
+        role: invite.role,
+        assigned_modules: invite.assigned_modules,
+        work_scope: invite.work_scope,
+        invited_by: invite.invited_by,
+        expires_at: invite.expires_at,
+      },
+    });
   });
+
+  // Public: Accept invite link, create new hashed password, and sign straight in
+  app.post('/api/invites/accept', async (req: Request, res: Response) => {
+    const rawToken =
+      typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const password =
+      typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!rawToken || rawToken.length < 20) {
+      res.status(400).json({error: 'Invalid invitation token.'});
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({
+        error: 'Password must be between 8 and 128 characters.',
+      });
+      return;
+    }
+
+    const tokenHash = hashInviteToken(rawToken);
+    const supabase = getSupabase();
+    let invite: StoredAdminInvite | null = null;
+    let usingSupabase = false;
+
+    if (supabase) {
+      try {
+        const {data, error} = await supabase
+          .from('admin_invites')
+          .select('*')
+          .eq('token_hash', tokenHash)
+          .maybeSingle();
+        if (error) {
+          if (!isMissingTableError(error)) throw error;
+        } else if (data) {
+          invite = data as StoredAdminInvite;
+          usingSupabase = true;
+        }
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to process invite.',
+        });
+        return;
+      }
+    }
+
+    if (!invite) {
+      invite = sampleTeamInvites.find((i) => i.token_hash === tokenHash) || null;
+    }
+    if (!invite) {
+      res.status(404).json({error: 'Invitation link not found.'});
+      return;
+    }
+    if (invite.status !== 'pending') {
+      res.status(410).json({
+        error: 'This invitation link has already been used or revoked.',
+      });
+      return;
+    }
+    if (new Date(invite.expires_at).getTime() <= Date.now()) {
+      res.status(410).json({error: 'This invitation link has expired.'});
+      return;
+    }
+
+    const {salt, hash} = hashPassword(password);
+    const nowIso = new Date().toISOString();
+    const modules = sanitizeModules(invite.assigned_modules, invite.role);
+    const newUser: StoredAdminUser = {
+      id: `adm-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      email: invite.email.toLowerCase(),
+      full_name: invite.full_name,
+      password_salt: salt,
+      password_hash: hash,
+      role: invite.role,
+      assigned_modules: modules,
+      work_scope: invite.work_scope,
+      is_active: true,
+      invited_by: invite.invited_by,
+      last_login_at: nowIso,
+      created_at: nowIso,
+    };
+
+    if (usingSupabase && supabase) {
+      try {
+        const {error: upsertErr} = await supabase
+          .from('admin_users')
+          .upsert(newUser, {onConflict: 'email'});
+        if (upsertErr) throw upsertErr;
+        const {error: invErr} = await supabase
+          .from('admin_invites')
+          .update({status: 'accepted', accepted_at: nowIso})
+          .eq('id', invite.id);
+        if (invErr) throw invErr;
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Failed to activate account.',
+        });
+        return;
+      }
+    } else {
+      const existingIdx = sampleTeamUsers.findIndex(
+        (u) => u.email.toLowerCase() === newUser.email
+      );
+      if (existingIdx >= 0) {
+        sampleTeamUsers[existingIdx] = {...newUser, id: sampleTeamUsers[existingIdx].id};
+        newUser.id = sampleTeamUsers[existingIdx].id;
+      } else {
+        sampleTeamUsers.unshift(newUser);
+      }
+      invite.status = 'accepted';
+      invite.accepted_at = nowIso;
+    }
+
+    const sessionUser: AdminSessionUser = {
+      id: newUser.id,
+      email: newUser.email,
+      fullName: newUser.full_name,
+      role: newUser.role,
+      assignedModules: modules,
+      workScope: newUser.work_scope,
+    };
+    const {token, expiresAt} = signToken(sessionUser);
+    res.status(201).json({token, expiresAt, user: sessionUser});
+  });
+
+  // ------------------------------------------------------------------
+  // Team Management & Work Distribution (Super Admin Only)
+  // ------------------------------------------------------------------
+  app.get(
+    '/api/team',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (_req: Request, res: Response) => {
+      const supabase = getSupabase();
+      const integrations = getIntegrationsStatus();
+      let dbFallback = false;
+
+      if (supabase) {
+        try {
+          const [usersRes, invitesRes] = await Promise.all([
+            supabase
+              .from('admin_users')
+              .select('*')
+              .order('created_at', {ascending: false}),
+            supabase
+              .from('admin_invites')
+              .select('*')
+              .order('created_at', {ascending: false}),
+          ]);
+          if (usersRes.error) {
+            if (isMissingTableError(usersRes.error)) {
+              dbFallback = true;
+            } else {
+              throw usersRes.error;
+            }
+          } else if (invitesRes.error) {
+            if (isMissingTableError(invitesRes.error)) {
+              dbFallback = true;
+            } else {
+              throw invitesRes.error;
+            }
+          } else {
+            res.json({
+              storage: 'supabase',
+              needsSqlMigration: false,
+              emailConfigured: integrations.email,
+              members: (usersRes.data || []).map((u) =>
+                sanitizeAdminUser(u as StoredAdminUser)
+              ),
+              invites: (invitesRes.data || []).map((i) =>
+                sanitizeInvite(i as StoredAdminInvite)
+              ),
+            });
+            return;
+          }
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to load team.',
+          });
+          return;
+        }
+      }
+
+      res.json({
+        storage: 'memory',
+        needsSqlMigration: dbFallback,
+        emailConfigured: integrations.email,
+        members: sampleTeamUsers.map(sanitizeAdminUser),
+        invites: sampleTeamInvites.map(sanitizeInvite),
+      });
+    }
+  );
+
+  app.post(
+    '/api/invites',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const actor = (req as AuthedRequest).adminUser!;
+      const email =
+        typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const fullName =
+        typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+      const role = String(req.body?.role || 'code_admin') as AdminRole;
+      const workScope =
+        typeof req.body?.workScope === 'string' && req.body.workScope.trim()
+          ? req.body.workScope.trim().slice(0, 240)
+          : null;
+
+      if (!isValidEmail(email)) {
+        res.status(400).json({error: 'Enter a valid email address.'});
+        return;
+      }
+      if (!fullName || fullName.length < 2) {
+        res.status(400).json({error: 'Enter the invited person’s full name.'});
+        return;
+      }
+      if (!VALID_ROLES.includes(role)) {
+        res.status(400).json({error: 'Invalid admin role selected.'});
+        return;
+      }
+
+      const assignedModules = sanitizeModules(req.body?.assignedModules, role);
+      const {rawToken, tokenHash} = generateInviteToken();
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + INVITE_TTL_MS).toISOString();
+
+      const newInvite: StoredAdminInvite = {
+        id: `inv-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        email,
+        full_name: fullName,
+        role,
+        assigned_modules: assignedModules,
+        work_scope: workScope,
+        token_hash: tokenHash,
+        status: 'pending',
+        invited_by: actor.email,
+        expires_at: expiresAt,
+        accepted_at: null,
+        created_at: nowIso,
+      };
+
+      const supabase = getSupabase();
+      let persisted = false;
+
+      if (supabase) {
+        try {
+          const {error} = await supabase.from('admin_invites').insert(newInvite);
+          if (error) {
+            if (!isMissingTableError(error)) throw error;
+          } else {
+            persisted = true;
+          }
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to create invite.',
+          });
+          return;
+        }
+      }
+
+      if (!persisted) {
+        sampleTeamInvites.unshift(newInvite);
+      }
+
+      const baseOrigin = getRequestBaseOrigin(req);
+      const inviteLink = `${baseOrigin}/?invite=${encodeURIComponent(rawToken)}`;
+
+      const roleLabels: Record<AdminRole, string> = {
+        super_admin: 'Super Admin',
+        code_admin: 'Code Admin',
+        finance_admin: 'Finance Admin',
+        support_admin: 'Support Admin',
+      };
+
+      const emailResult = await sendInvitationEmail({
+        toEmail: email,
+        toName: fullName,
+        roleLabel: roleLabels[role],
+        workScope,
+        inviteLink,
+        invitedBy: actor.fullName || actor.email,
+      });
+
+      res.status(201).json({
+        ok: true,
+        invite: sanitizeInvite(newInvite),
+        inviteLink,
+        emailSent: emailResult.sent,
+        emailNote: emailResult.reason || null,
+        storage: persisted ? 'supabase' : 'memory',
+      });
+    }
+  );
+
+  app.delete(
+    '/api/invites/:id',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Invite ID is required.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (supabase) {
+        try {
+          const {error} = await supabase
+            .from('admin_invites')
+            .update({status: 'revoked'})
+            .eq('id', id);
+          if (error && !isMissingTableError(error)) throw error;
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to revoke invite.',
+          });
+          return;
+        }
+      }
+
+      const mem = sampleTeamInvites.find((i) => i.id === id);
+      if (mem) mem.status = 'revoked';
+      res.json({ok: true});
+    }
+  );
+
+  app.patch(
+    '/api/team/:id',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Member ID is required.'});
+        return;
+      }
+
+      const patch: Partial<StoredAdminUser> = {};
+      if (req.body?.role !== undefined) {
+        if (!VALID_ROLES.includes(req.body.role as AdminRole)) {
+          res.status(400).json({error: 'Invalid role.'});
+          return;
+        }
+        patch.role = req.body.role as AdminRole;
+      }
+      if (req.body?.assignedModules !== undefined) {
+        const effectiveRole =
+          patch.role ||
+          sampleTeamUsers.find((u) => u.id === id)?.role ||
+          'code_admin';
+        patch.assigned_modules = sanitizeModules(
+          req.body.assignedModules,
+          effectiveRole
+        );
+      }
+      if (req.body?.workScope !== undefined) {
+        patch.work_scope =
+          typeof req.body.workScope === 'string' && req.body.workScope.trim()
+            ? req.body.workScope.trim().slice(0, 240)
+            : null;
+      }
+      if (typeof req.body?.isActive === 'boolean') {
+        patch.is_active = req.body.isActive;
+      }
+
+      const currentAdmin = (req as AuthedRequest).adminUser;
+      if (currentAdmin && id === currentAdmin.id) {
+        if (req.body?.isActive === false) {
+          res.status(400).json({error: 'You cannot deactivate your own active account.'});
+          return;
+        }
+        if (req.body?.role !== undefined && req.body.role !== 'super_admin') {
+          res.status(400).json({error: 'You cannot remove your own Super Admin role.'});
+          return;
+        }
+      }
+
+      if (Object.keys(patch).length === 0) {
+        res.status(400).json({error: 'No valid update fields supplied.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (supabase) {
+        try {
+          const {data, error} = await supabase
+            .from('admin_users')
+            .update(patch)
+            .eq('id', id)
+            .select()
+            .single();
+          if (error) {
+            if (!isMissingTableError(error)) throw error;
+          } else if (data) {
+            res.json({ok: true, member: sanitizeAdminUser(data as StoredAdminUser)});
+            return;
+          }
+        } catch (err) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Failed to update member.',
+          });
+          return;
+        }
+      }
+
+      const idx = sampleTeamUsers.findIndex((u) => u.id === id);
+      if (idx === -1) {
+        res.status(404).json({error: 'Team member not found.'});
+        return;
+      }
+      sampleTeamUsers[idx] = {...sampleTeamUsers[idx], ...patch};
+      res.json({ok: true, member: sanitizeAdminUser(sampleTeamUsers[idx])});
+    }
+  );
+
+  // Reset sample preview data
+  app.post(
+    '/api/demo/reset',
+    requireAdminAuth,
+    requireSuperAdmin,
+    (_req: Request, res: Response) => {
+      if (getSupabase()) {
+        res.status(403).json({error: 'Cannot reset data in live database mode.'});
+        return;
+      }
+      sampleStore = createInitialSampleStore();
+      const resetTeam = createInitialSampleTeam();
+      sampleTeamUsers = resetTeam.users;
+      sampleTeamInvites = resetTeam.invites;
+      res.json({ok: true});
+    }
+  );
 
   // ------------------------------------------------------------------
   // Dashboard Stats & Overview
@@ -574,7 +1282,11 @@ export function createApiApp() {
   // ------------------------------------------------------------------
   // Deep Chart Analytics (/api/analytics)
   // ------------------------------------------------------------------
-  app.get('/api/analytics', requireAdminAuth, async (req: Request, res: Response) => {
+  app.get(
+    '/api/analytics',
+    requireAdminAuth,
+    requireModuleAccess('analytics'),
+    async (req: Request, res: Response) => {
     const rawDays = Number(req.query.days || 14);
     const rangeDays = [7, 14, 30].includes(rawDays) ? rawDays : 14;
     const supabase = getSupabase();
@@ -809,7 +1521,11 @@ export function createApiApp() {
   // ------------------------------------------------------------------
   // Payments & Dual-Source Receipt Proxy
   // ------------------------------------------------------------------
-  app.get('/api/payments', requireAdminAuth, async (req: Request, res: Response) => {
+  app.get(
+    '/api/payments',
+    requireAdminAuth,
+    requireModuleAccess('payments'),
+    async (req: Request, res: Response) => {
     const supabase = getSupabase();
     const status = typeof req.query.status === 'string' ? req.query.status : 'all';
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
@@ -877,6 +1593,7 @@ export function createApiApp() {
   app.post(
     '/api/payments/:id/approve',
     requireAdminAuth,
+    requireModuleAccess('payments'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const durationMinutes = Number(req.body?.durationMinutes);
@@ -948,6 +1665,7 @@ export function createApiApp() {
   app.post(
     '/api/payments/:id/reject',
     requireAdminAuth,
+    requireModuleAccess('payments'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const reason =
@@ -1001,6 +1719,7 @@ export function createApiApp() {
   app.get(
     '/api/receipt-image',
     requireAdminAuth,
+    requireModuleAccess('payments'),
     async (req: Request, res: Response) => {
       const telegramFileId =
         typeof req.query.telegram_file_id === 'string'
@@ -1145,7 +1864,11 @@ export function createApiApp() {
   // ------------------------------------------------------------------
   // Students & Device Lock Management
   // ------------------------------------------------------------------
-  app.get('/api/students', requireAdminAuth, async (req: Request, res: Response) => {
+  app.get(
+    '/api/students',
+    requireAdminAuth,
+    requireModuleAccess('students'),
+    async (req: Request, res: Response) => {
     const supabase = getSupabase();
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const grade = typeof req.query.grade === 'string' ? req.query.grade : 'all';
@@ -1206,6 +1929,7 @@ export function createApiApp() {
   app.post(
     '/api/students/:id/reset-device',
     requireAdminAuth,
+    requireModuleAccess('students'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       if (!id) {
@@ -1246,6 +1970,7 @@ export function createApiApp() {
   app.post(
     '/api/students/:id/grant-package',
     requireAdminAuth,
+    requireModuleAccess('students'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const durationMinutes = Number(req.body?.durationMinutes || 0);
@@ -1303,6 +2028,7 @@ export function createApiApp() {
   app.patch(
     '/api/students/:id/status',
     requireAdminAuth,
+    requireModuleAccess('students'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const isActive = req.body?.isActive;
@@ -1343,7 +2069,11 @@ export function createApiApp() {
   // ------------------------------------------------------------------
   // Learning Content Inventory & Health Check
   // ------------------------------------------------------------------
-  app.get('/api/contents', requireAdminAuth, async (req: Request, res: Response) => {
+  app.get(
+    '/api/contents',
+    requireAdminAuth,
+    requireModuleAccess('contents'),
+    async (req: Request, res: Response) => {
     const supabase = getSupabase();
     const grade = typeof req.query.grade === 'string' ? req.query.grade : 'all';
     const subject = typeof req.query.subject === 'string' ? req.query.subject : 'all';
@@ -1416,7 +2146,11 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/contents', requireAdminAuth, async (req: Request, res: Response) => {
+  app.post(
+    '/api/contents',
+    requireAdminAuth,
+    requireModuleAccess('contents'),
+    async (req: Request, res: Response) => {
     const {
       title,
       grade,
@@ -1502,6 +2236,7 @@ export function createApiApp() {
   app.patch(
     '/api/contents/:id',
     requireAdminAuth,
+    requireModuleAccess('contents'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       if (!id) {
@@ -1590,6 +2325,7 @@ export function createApiApp() {
   app.delete(
     '/api/contents/:id',
     requireAdminAuth,
+    requireModuleAccess('contents'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       if (!id) {
@@ -1624,6 +2360,7 @@ export function createApiApp() {
   app.get(
     '/api/leaderboard',
     requireAdminAuth,
+    requireModuleAccess('leaderboard'),
     async (req: Request, res: Response) => {
       const stream = typeof req.query.stream === 'string' ? req.query.stream : 'all';
       const subject = typeof req.query.subject === 'string' ? req.query.subject : 'all';
@@ -1726,7 +2463,11 @@ export function createApiApp() {
   // ------------------------------------------------------------------
   // Feedback & Bug Reports
   // ------------------------------------------------------------------
-  app.get('/api/feedback', requireAdminAuth, async (req: Request, res: Response) => {
+  app.get(
+    '/api/feedback',
+    requireAdminAuth,
+    requireModuleAccess('feedback'),
+    async (req: Request, res: Response) => {
     const status = typeof req.query.status === 'string' ? req.query.status : 'all';
     const supabase = getSupabase();
 
@@ -1761,6 +2502,7 @@ export function createApiApp() {
   app.patch(
     '/api/feedback/:id',
     requireAdminAuth,
+    requireModuleAccess('feedback'),
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const status = String(req.body?.status || '').trim();

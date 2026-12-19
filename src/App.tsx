@@ -13,10 +13,12 @@ import {
   Settings,
   Sun,
   Trophy,
+  UserCog,
   Users,
   WifiOff,
   X,
 } from 'lucide-react';
+import {AcceptInviteScreen} from './components/AcceptInviteScreen';
 import {AnalyticsView} from './components/AnalyticsView';
 import {ContentsView} from './components/ContentsView';
 import {FeedbackView} from './components/FeedbackView';
@@ -27,10 +29,12 @@ import {PWAInstallModal} from './components/PWAInstallModal';
 import {PaymentsView} from './components/PaymentsView';
 import {SettingsView} from './components/SettingsView';
 import {StudentsView} from './components/StudentsView';
+import {TeamView} from './components/TeamView';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {apiRequest, setAuthToken, setOnUnauthorized} from './lib/api';
-import type {AdminTab, AuthStatus} from './types/admin';
+import {getRoleLabel} from './lib/roles';
+import type {AdminSessionUser, AdminTab, AuthStatus} from './types/admin';
 
 const NAV_ITEMS: Array<{
   id: AdminTab;
@@ -50,6 +54,7 @@ const NAV_ITEMS: Array<{
     shortLabel: 'Feedback',
     icon: MessageSquareWarning,
   },
+  {id: 'team', label: 'Team & Invites', shortLabel: 'Team', icon: UserCog},
   {id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings},
 ];
 
@@ -68,31 +73,30 @@ export default function App() {
 
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AdminSessionUser | null>(null);
+  const [inviteToken, setInviteToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const token = new URLSearchParams(window.location.search).get('invite');
+    return token && token.trim().length > 0 ? token.trim() : null;
+  });
   const [bootError, setBootError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [paymentStatusPreset, setPaymentStatusPreset] = useState<string>('pending');
   const [menuOpen, setMenuOpen] = useState(false);
   const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [installDismissed, setInstallDismissed] = useState(false);
   const [resettingDemo, setResettingDemo] = useState(false);
   const [demoRefreshKey, setDemoRefreshKey] = useState(0);
 
-  // Auto-open Install App modal right when the website loads (unless already installed)
+  // Auto-open Install App modal right when the website loads (unless already installed, dismissed this visit, or accepting an invite)
   useEffect(() => {
-    if (isInstalled) return;
-    let dismissed = false;
-    try {
-      dismissed = sessionStorage.getItem('ethio_pwa_prompt_dismissed') === '1';
-    } catch {
-      // ignore
-    }
-    if (!dismissed) {
-      const timer = setTimeout(() => {
-        setInstallModalOpen(true);
-      }, 350);
-      return () => clearTimeout(timer);
-    }
-  }, [isInstalled]);
+    if (isInstalled || installDismissed || inviteToken) return;
+    const timer = setTimeout(() => {
+      setInstallModalOpen(true);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [isInstalled, installDismissed, inviteToken]);
 
   // Close mobile menu drawer on Escape
   useEffect(() => {
@@ -106,11 +110,7 @@ export default function App() {
 
   const handleCloseInstallModal = useCallback(() => {
     setInstallModalOpen(false);
-    try {
-      sessionStorage.setItem('ethio_pwa_prompt_dismissed', '1');
-    } catch {
-      // ignore
-    }
+    setInstallDismissed(true);
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -145,12 +145,44 @@ export default function App() {
   useEffect(() => {
     setOnUnauthorized(() => {
       setAuthenticated(false);
+      setCurrentUser(null);
     });
     fetchAuthStatus();
   }, [fetchAuthStatus]);
 
+  const canAccessTab = useCallback(
+    (tab: AdminTab): boolean => {
+      if (!currentUser) return false;
+      if (currentUser.role === 'super_admin') return true;
+      if (tab === 'team') return false;
+      return currentUser.assignedModules.includes(tab);
+    },
+    [currentUser]
+  );
+
+  const visibleNavItems = NAV_ITEMS.filter((item) => canAccessTab(item.id));
+
+  useEffect(() => {
+    if (authenticated && currentUser && !canAccessTab(activeTab)) {
+      const firstAllowed = visibleNavItems[0]?.id || 'overview';
+      setActiveTab(firstAllowed);
+    }
+  }, [authenticated, currentUser, activeTab, canAccessTab, visibleNavItems]);
+
+  const handleAuthenticated = useCallback((user: AdminSessionUser) => {
+    setCurrentUser(user);
+    setAuthenticated(true);
+    setInviteToken(null);
+    const firstAllowed =
+      user.role === 'super_admin' || user.assignedModules.includes('overview')
+        ? 'overview'
+        : user.assignedModules[0] || 'overview';
+    setActiveTab(firstAllowed);
+  }, []);
+
   const handleNavigate = useCallback(
     (tab: AdminTab, preset?: {paymentStatus?: string}) => {
+      if (!canAccessTab(tab)) return;
       if (preset?.paymentStatus) {
         setPaymentStatusPreset(preset.paymentStatus);
       }
@@ -158,12 +190,13 @@ export default function App() {
       setMenuOpen(false);
       window.scrollTo({top: 0, behavior: 'instant' as ScrollBehavior});
     },
-    []
+    [canAccessTab]
   );
 
   const handleSignOut = useCallback(() => {
     setAuthToken(null);
     setAuthenticated(false);
+    setCurrentUser(null);
     setMenuOpen(false);
   }, []);
 
@@ -208,6 +241,24 @@ export default function App() {
     );
   }
 
+  if (!authenticated && inviteToken) {
+    return (
+      <AcceptInviteScreen
+        inviteToken={inviteToken}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onAccepted={async (user) => {
+          await fetchAuthStatus();
+          handleAuthenticated(user);
+        }}
+        onBackToLogin={() => {
+          window.history.replaceState({}, '', window.location.pathname);
+          setInviteToken(null);
+        }}
+      />
+    );
+  }
+
   if (!authenticated) {
     return (
       <>
@@ -215,7 +266,7 @@ export default function App() {
           authStatus={authStatus}
           theme={theme}
           onToggleTheme={toggleTheme}
-          onAuthenticated={() => setAuthenticated(true)}
+          onAuthenticated={handleAuthenticated}
           onRefreshStatus={fetchAuthStatus}
         />
         <PWAInstallModal
@@ -255,7 +306,7 @@ export default function App() {
             aria-label="Primary navigation"
             className="hidden lg:flex items-center gap-1 overflow-x-auto no-scrollbar"
           >
-            {NAV_ITEMS.map((item) => {
+            {visibleNavItems.map((item) => {
               const active = activeTab === item.id;
               return (
                 <button
@@ -315,7 +366,7 @@ export default function App() {
         className="lg:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 overflow-x-auto no-scrollbar"
       >
         <div className="flex items-center gap-1 min-w-max py-1.5">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const active = activeTab === item.id;
             return (
               <button
@@ -348,49 +399,55 @@ export default function App() {
                 in Vercel to connect live data.
               </span>
             </div>
-            <button
-              type="button"
-              onClick={handleResetDemo}
-              disabled={resettingDemo}
-              className="inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 hover:bg-sky-100 dark:hover:bg-sky-950 text-xs font-semibold text-sky-800 dark:text-sky-300 whitespace-nowrap shrink-0 self-start sm:self-auto"
-            >
-              <RotateCcw
-                className={`w-3.5 h-3.5 ${resettingDemo ? 'animate-spin' : ''}`}
-              />
-              <span>Reset Demo</span>
-            </button>
+            {currentUser?.role === 'super_admin' && (
+              <button
+                type="button"
+                onClick={handleResetDemo}
+                disabled={resettingDemo}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 hover:bg-sky-100 dark:hover:bg-sky-950 text-xs font-semibold text-sky-800 dark:text-sky-300 whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                <RotateCcw
+                  className={`w-3.5 h-3.5 ${resettingDemo ? 'animate-spin' : ''}`}
+                />
+                <span>Reset Demo</span>
+              </button>
+            )}
           </div>
         )}
 
         <div key={demoRefreshKey}>
-          {activeTab === 'overview' && (
+          {activeTab === 'overview' && canAccessTab('overview') && (
             <OverviewView onNavigate={handleNavigate} />
           )}
-          {activeTab === 'analytics' && (
+          {activeTab === 'analytics' && canAccessTab('analytics') && (
             <AnalyticsView onNavigate={handleNavigate} />
           )}
-          {activeTab === 'payments' && (
+          {activeTab === 'payments' && canAccessTab('payments') && (
             <PaymentsView
               key={paymentStatusPreset}
               initialStatus={paymentStatusPreset}
               onNavigate={handleNavigate}
             />
           )}
-          {activeTab === 'students' && (
+          {activeTab === 'students' && canAccessTab('students') && (
             <StudentsView onNavigate={handleNavigate} />
           )}
-          {activeTab === 'contents' && (
+          {activeTab === 'contents' && canAccessTab('contents') && (
             <ContentsView onNavigate={handleNavigate} />
           )}
-          {activeTab === 'leaderboard' && (
+          {activeTab === 'leaderboard' && canAccessTab('leaderboard') && (
             <LeaderboardView onNavigate={handleNavigate} />
           )}
-          {activeTab === 'feedback' && (
+          {activeTab === 'feedback' && canAccessTab('feedback') && (
             <FeedbackView onNavigate={handleNavigate} />
+          )}
+          {activeTab === 'team' && currentUser?.role === 'super_admin' && (
+            <TeamView currentUser={currentUser} />
           )}
           {activeTab === 'settings' && (
             <SettingsView
               authStatus={authStatus}
+              currentUser={currentUser}
               theme={theme}
               onToggleTheme={toggleTheme}
               onSignOut={handleSignOut}
@@ -426,8 +483,19 @@ export default function App() {
               </button>
             </div>
 
+            {currentUser && (
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {currentUser.fullName}
+                </div>
+                <div className="text-xs text-emerald-700 dark:text-emerald-400 font-medium truncate">
+                  {getRoleLabel(currentUser.role)}
+                </div>
+              </div>
+            )}
+
             <nav className="flex-1 overflow-y-auto p-3 space-y-1">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (

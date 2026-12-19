@@ -1,10 +1,12 @@
 import React from 'react';
 import {CheckCircle2, Clock, LogOut, Moon, Sun} from 'lucide-react';
-import type {AuthStatus} from '../types/admin';
+import {getRoleLabel} from '../lib/roles';
+import type {AdminSessionUser, AuthStatus} from '../types/admin';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface SettingsViewProps {
   authStatus: AuthStatus;
+  currentUser: AdminSessionUser | null;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onSignOut: () => void;
@@ -12,6 +14,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   authStatus,
+  currentUser,
   theme,
   onToggleTheme,
   onSignOut,
@@ -48,6 +51,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       detail: authStatus.integrations.huggingface
         ? 'Token configured for private dataset checks'
         : 'Optional token for private dataset verification',
+    },
+    {
+      name: 'Invitation Email Service',
+      env: 'RESEND_API_KEY + INVITE_FROM_EMAIL',
+      ready: authStatus.integrations.email,
+      detail: authStatus.integrations.email
+        ? 'Sending automated email invite links via Resend'
+        : 'Optional — without Resend, copyable one-time invite links are generated manually',
     },
   ];
 
@@ -105,13 +116,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
-          <div>
+          <div className="min-w-0">
             <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Administrator Session
             </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Bearer session stays strictly in memory and locks on sign out
-            </div>
+            {currentUser ? (
+              <div className="text-xs text-slate-500 dark:text-slate-400 space-y-0.5">
+                <div>
+                  <strong className="font-medium text-slate-700 dark:text-slate-200">
+                    {currentUser.fullName}
+                  </strong>{' '}
+                  · {currentUser.email} ·{' '}
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                    {getRoleLabel(currentUser.role)}
+                  </span>
+                </div>
+                {currentUser.workScope && (
+                  <div>Scope: {currentUser.workScope}</div>
+                )}
+              </div>
+            ) : (
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Bearer session stays strictly in memory and locks on sign out
+              </div>
+            )}
           </div>
           <button
             type="button"

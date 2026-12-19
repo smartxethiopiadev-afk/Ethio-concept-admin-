@@ -13,7 +13,8 @@ Mobile-first, desktop-responsive **Progressive Web App (PWA)** admin dashboard f
 - **Content Health Matrix:** Highlights missing Unit Short Notes across Grades 9–12, parses question breakdowns (`50 questions: 45 practice, 5 exam`), and supports full CRUD.
 - **Grade 12 National Exam Leaderboard:** Rankings filtered by stream (`Natural` / `Social`) and subject, with score % and completion time.
 - **Feedback & Bug Reports:** Triage queue (`Open` → `In Review` → `Resolved`).
-- **Installable PWA:** Includes Web App Manifest, Workbox service worker, `192x192` / `512x512` / maskable / iOS icons, offline banner, and an in-app install banner shown on launch.
+- **Team & Work Distribution (RBAC):** Assign `Super Admin`, `Code Admin`, `Finance Admin`, and `Support Admin` roles with customizable module permissions and email invitation links (`/?invite=<TOKEN>`).
+- **Installable PWA:** Includes Web App Manifest, Workbox service worker, `192x192` / `512x512` / maskable / iOS icons, offline banner, and an auto-open install modal shown on launch.
 
 ---
 
@@ -61,6 +62,10 @@ In **Vercel Project → Settings → Environment Variables**, add:
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | Supabase `service_role` private key (server-side only) |
 | `TELEGRAM_BOT_TOKEN` | Recommended | Bot token for streaming receipt photos via `telegram_file_id` |
 | `HF_TOKEN` | Optional | Hugging Face token for private dataset verification |
+| `RESEND_API_KEY` | Optional | Enables automatic email delivery for admin invite links |
+| `INVITE_FROM_EMAIL` | Optional | Verified sender address for invite emails (e.g. `Ethio Concept <admin@yourdomain.com>`) |
+
+To persist invited team accounts and roles in Supabase permanently, run **`supabase_admin_team.sql`** once in your **Supabase SQL Editor**.
 
 After adding variables, click **Deployments → Redeploy** on Vercel to switch automatically from **Sample Data Mode** to **Live Production Mode**.
 
@@ -71,3 +76,4 @@ After adding variables, click **Deployments → Redeploy** on Vercel to switch a
 2. **በ Vercel ማገናኘት:** [vercel.com](https://vercel.com) ላይ ገብተው **Add New → Project** ይበሉ እና GitHub repository ይምረጡ። `vercel.json` ስለተካተተ **Deploy** ብቻ መጫን በቂ ነው።
 3. **Sample Data እና API:** ምንም API ቁልፍ ሳያስገቡ ወዲያውኑ በ **Sample Data (Demo Mode)** ሁሉንም ገጾች መሞከር ይችላሉ። ዋናውን ዳታ ለማገናኘት በ Vercel **Settings → Environment Variables** ላይ `ADMIN_SECRET_PASSWORD`, `JWT_SECRET`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, እና `TELEGRAM_BOT_TOKEN` አስገብተው **Redeploy** ያድርጉ።
 4. **PWA Install:** ዌብሳይቱን በስልክ ወይም በኮምፒውተር ሲከፍቱ **Install App** የሚል መልዕክት ይመጣል። በ Android/Chrome ላይ **Install** ይጫኑ፤ በ iPhone Safari ላይ **Share → Add to Home Screen** ይምረጡ።
+5. **የስራ ክፍፍል እና Email Invite:** ከ Super Admin ገብተው **Team** የሚለውን በመክፈት ሰዎችን በ email መጋበዝ (`Code Admin`, `Finance Admin`, `Support Admin`) እና የሚያዩትን ገጾች መወሰን ይችላሉ። የቋሚ ዳታቤዝ ማከማቻ ለመጠቀም `supabase_admin_team.sql` ን በ Supabase SQL Editor ውስጥ አንድ ጊዜ ያስኪዱ። ራስ-ሰር email እንዲላክ `RESEND_API_KEY` እና `INVITE_FROM_EMAIL` ያስገቡ (ባያስገቡም Copy የሚደረግ one-time invite link ይሰጣል)።

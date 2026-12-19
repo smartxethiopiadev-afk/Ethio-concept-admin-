@@ -1,3 +1,9 @@
+export type AdminRole =
+  | 'super_admin'
+  | 'code_admin'
+  | 'finance_admin'
+  | 'support_admin';
+
 export type AdminTab =
   | 'overview'
   | 'analytics'
@@ -6,16 +12,55 @@ export type AdminTab =
   | 'contents'
   | 'leaderboard'
   | 'feedback'
+  | 'team'
   | 'settings';
+
+export interface AdminSessionUser {
+  id: string;
+  email: string;
+  fullName: string;
+  role: AdminRole;
+  assignedModules: AdminTab[];
+  workScope?: string | null;
+}
+
+export interface AdminMember {
+  id: string;
+  email: string;
+  full_name: string;
+  role: AdminRole;
+  assigned_modules: AdminTab[];
+  work_scope: string | null;
+  is_active: boolean;
+  invited_by: string | null;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface AdminInvite {
+  id: string;
+  email: string;
+  full_name: string;
+  role: AdminRole;
+  assigned_modules: AdminTab[];
+  work_scope: string | null;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired' | string;
+  invited_by: string;
+  expires_at: string;
+  accepted_at: string | null;
+  created_at: string;
+}
 
 export interface AuthStatus {
   hasEnvPassword: boolean;
   isClaimed: boolean;
   demoMode: boolean;
+  emailConfigured: boolean;
   integrations: {
     supabase: boolean;
     telegram: boolean;
     huggingface: boolean;
+    email: boolean;
   };
 }
 
