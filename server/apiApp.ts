@@ -572,6 +572,241 @@ export function createApiApp() {
   });
 
   // ------------------------------------------------------------------
+  // Deep Chart Analytics (/api/analytics)
+  // ------------------------------------------------------------------
+  app.get('/api/analytics', requireAdminAuth, async (req: Request, res: Response) => {
+    const rawDays = Number(req.query.days || 14);
+    const rangeDays = [7, 14, 30].includes(rawDays) ? rawDays : 14;
+    const supabase = getSupabase();
+
+    const computeAnalytics = (
+      students: Array<{
+        grade: number | null;
+        stream: string | null;
+        package_expires_at: string | null;
+        created_at: string;
+      }>,
+      payments: Array<{
+        amount: number;
+        status: string;
+        payment_method: string | null;
+        created_at: string;
+        reviewed_at: string | null;
+      }>,
+      contents: Array<{content_type: string; is_active: boolean}>,
+      progress: Array<{subject?: string | null; score_percentage?: number | null}>
+    ) => {
+      const now = Date.now();
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      const timeline: Array<{
+        date: string;
+        label: string;
+        revenueEtb: number;
+        signups: number;
+        approvedCount: number;
+      }> = [];
+      for (let i = rangeDays - 1; i >= 0; i--) {
+        const d = new Date(today.getTime() - i * 24 * 60 * 60 * 1000);
+        const key = d.toISOString().slice(0, 10);
+        const label =
+          rangeDays <= 7
+            ? d.toLocaleDateString('en-US', {weekday: 'short'})
+            : d.toLocaleDateString('en-US', {month: 'short', day: 'numeric'});
+        timeline.push({date: key, label, revenueEtb: 0, signups: 0, approvedCount: 0});
+      }
+      const timeMap = new Map(timeline.map((t) => [t.date, t]));
+
+      const methodMap = new Map<string, {count: number; amountEtb: number}>();
+      let pendingCount = 0;
+      let approvedCount = 0;
+      let rejectedCount = 0;
+      let totalRevenueEtb = 0;
+
+      for (const p of payments) {
+        const st = String(p.status || 'pending').toLowerCase();
+        const amt = Number(p.amount || 0);
+        const methodName = (p.payment_method || 'Other').trim() || 'Other';
+
+        if (st === 'approved') {
+          approvedCount += 1;
+          totalRevenueEtb += amt;
+          const bucketKey = (p.reviewed_at || p.created_at || '').slice(0, 10);
+          const bucket = timeMap.get(bucketKey);
+          if (bucket) {
+            bucket.revenueEtb += amt;
+            bucket.approvedCount += 1;
+          }
+          const m = methodMap.get(methodName) || {count: 0, amountEtb: 0};
+          m.count += 1;
+          m.amountEtb += amt;
+          methodMap.set(methodName, m);
+        } else if (st === 'rejected') {
+          rejectedCount += 1;
+        } else {
+          pendingCount += 1;
+          const m = methodMap.get(methodName) || {count: 0, amountEtb: 0};
+          m.count += 1;
+          methodMap.set(methodName, m);
+        }
+      }
+
+      const gradeMap = new Map<
+        number,
+        {Natural: number; Social: number; Common: number; total: number}
+      >([
+        [9, {Natural: 0, Social: 0, Common: 0, total: 0}],
+        [10, {Natural: 0, Social: 0, Common: 0, total: 0}],
+        [11, {Natural: 0, Social: 0, Common: 0, total: 0}],
+        [12, {Natural: 0, Social: 0, Common: 0, total: 0}],
+      ]);
+
+      let activeSubs = 0;
+      for (const s of students) {
+        const bucket = timeMap.get((s.created_at || '').slice(0, 10));
+        if (bucket) bucket.signups += 1;
+        if (s.package_expires_at && new Date(s.package_expires_at).getTime() > now) {
+          activeSubs += 1;
+        }
+        const g = Number(s.grade || 0);
+        const row = gradeMap.get(g);
+        if (row) {
+          const stream = String(s.stream || '').toLowerCase();
+          if (stream === 'natural') row.Natural += 1;
+          else if (stream === 'social') row.Social += 1;
+          else row.Common += 1;
+          row.total += 1;
+        }
+      }
+
+      const contentLabels: Record<string, string> = {
+        short_note: 'Short Notes',
+        question_json: 'Question JSON',
+        entrance_json: 'Entrance JSON',
+        video: 'Video Lessons',
+      };
+      const contentMap = new Map<string, {active: number; inactive: number}>();
+      for (const k of Object.keys(contentLabels)) {
+        contentMap.set(k, {active: 0, inactive: 0});
+      }
+      for (const c of contents) {
+        const rec = contentMap.get(c.content_type) || {active: 0, inactive: 0};
+        if (c.is_active === false) rec.inactive += 1;
+        else rec.active += 1;
+        contentMap.set(c.content_type, rec);
+      }
+
+      const subjMap = new Map<string, {sum: number; count: number}>();
+      let scoreSum = 0;
+      let scoreCount = 0;
+      for (const r of progress) {
+        const score = Number(r.score_percentage ?? NaN);
+        if (!Number.isFinite(score)) continue;
+        scoreSum += score;
+        scoreCount += 1;
+        const sub = String(r.subject || 'General').trim() || 'General';
+        const cur = subjMap.get(sub) || {sum: 0, count: 0};
+        cur.sum += score;
+        cur.count += 1;
+        subjMap.set(sub, cur);
+      }
+
+      const decidedCount = approvedCount + rejectedCount;
+      const approvalRate =
+        decidedCount > 0 ? Math.round((approvedCount / decidedCount) * 100) : 0;
+      const activeSubRate =
+        students.length > 0 ? Math.round((activeSubs / students.length) * 100) : 0;
+      const avgOrderEtb =
+        approvedCount > 0 ? Math.round(totalRevenueEtb / approvedCount) : 0;
+      const avgExamScore =
+        scoreCount > 0 ? Math.round((scoreSum / scoreCount) * 10) / 10 : 0;
+
+      return {
+        rangeDays,
+        kpis: {
+          approvalRate,
+          activeSubRate,
+          avgOrderEtb,
+          avgExamScore,
+          totalRevenueEtb,
+          totalPayments: payments.length,
+          totalStudents: students.length,
+        },
+        timeline,
+        paymentMethods: Array.from(methodMap.entries())
+          .map(([name, val]) => ({name, ...val}))
+          .sort((a, b) => b.amountEtb - a.amountEtb || b.count - a.count),
+        paymentStatuses: [
+          {name: 'Approved', count: approvedCount, color: '#10b981'},
+          {name: 'Pending', count: pendingCount, color: '#f59e0b'},
+          {name: 'Rejected', count: rejectedCount, color: '#ef4444'},
+        ],
+        studentsByGrade: [9, 10, 11, 12].map((g) => ({
+          grade: `Grade ${g}`,
+          ...(gradeMap.get(g) || {Natural: 0, Social: 0, Common: 0, total: 0}),
+        })),
+        contentBreakdown: Object.entries(contentLabels).map(([key, label]) => ({
+          name: label,
+          ...(contentMap.get(key) || {active: 0, inactive: 0}),
+        })),
+        examBySubject: Array.from(subjMap.entries())
+          .map(([subject, v]) => ({
+            subject,
+            avgScore: Math.round((v.sum / v.count) * 10) / 10,
+            attempts: v.count,
+          }))
+          .sort((a, b) => b.avgScore - a.avgScore),
+      };
+    };
+
+    if (!supabase) {
+      res.json({
+        configured: true,
+        demoMode: true,
+        analytics: computeAnalytics(
+          sampleStore.students,
+          sampleStore.payments,
+          sampleStore.contents,
+          sampleStore.leaderboard
+        ),
+      });
+      return;
+    }
+
+    try {
+      const [studentsRes, paymentsRes, contentsRes, progressRes] = await Promise.all([
+        supabase
+          .from('students')
+          .select('grade, stream, package_expires_at, created_at'),
+        supabase
+          .from('payment_submissions')
+          .select('amount, status, payment_method, created_at, reviewed_at'),
+        supabase.from('learning_contents').select('content_type, is_active'),
+        supabase.from('student_progress').select('subject, score_percentage').limit(500),
+      ]);
+
+      if (studentsRes.error) throw studentsRes.error;
+      if (paymentsRes.error) throw paymentsRes.error;
+      if (contentsRes.error) throw contentsRes.error;
+
+      res.json({
+        configured: true,
+        demoMode: false,
+        analytics: computeAnalytics(
+          studentsRes.data || [],
+          paymentsRes.data || [],
+          contentsRes.data || [],
+          progressRes.data || []
+        ),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to compute analytics.';
+      res.status(502).json({error: msg});
+    }
+  });
+
+  // ------------------------------------------------------------------
   // Payments & Dual-Source Receipt Proxy
   // ------------------------------------------------------------------
   app.get('/api/payments', requireAdminAuth, async (req: Request, res: Response) => {

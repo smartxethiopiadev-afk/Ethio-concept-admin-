@@ -1,4 +1,13 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useState} from 'react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import {
   AlertTriangle,
   ArrowRight,
@@ -55,14 +64,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
     loadStats();
   }, [loadStats]);
 
-  const trends = useMemo(() => data?.trends || [], [data?.trends]);
-  const maxChartValue = useMemo(() => {
-    if (trends.length === 0) return 1;
-    const peak = Math.max(
-      ...trends.map((d) => (chartMetric === 'revenue' ? d.revenueEtb : d.signups))
-    );
-    return peak > 0 ? peak : 1;
-  }, [trends, chartMetric]);
+  const trends = data?.trends || [];
 
   if (loading && !data) {
     return (
@@ -117,10 +119,18 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             Operations Overview
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Student enrollment, payment verification queue, revenue trend, and curriculum health
+            Enrollment, payment verification queue, live chart trend, and curriculum health
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('analytics')}
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap"
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <span>Full Analytics</span>
+          </button>
           <button
             type="button"
             onClick={() => onNavigate('payments', {paymentStatus: 'pending'})}
@@ -238,14 +248,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
         </div>
       )}
 
-      {/* 7-Day Activity Chart + Curriculum Breakdown */}
+      {/* Recharts 7-Day Area Chart + Curriculum Inventory */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
             <div className="flex items-center gap-2">
               <BarChart3 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                7-Day Activity Trend
+                7-Day Trend Chart
               </h3>
             </div>
             <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
@@ -274,44 +284,66 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             </div>
           </div>
 
-          <div className="pt-6 grid grid-cols-7 gap-2 sm:gap-3 items-end h-48">
-            {trends.map((point) => {
-              const value =
-                chartMetric === 'revenue' ? point.revenueEtb : point.signups;
-              const pct = Math.max(value > 0 ? 12 : 4, Math.round((value / maxChartValue) * 100));
-              return (
-                <div
-                  key={point.date}
-                  className="flex flex-col items-center justify-end h-full gap-2"
-                >
-                  <span className="font-mono text-[10px] sm:text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                    {chartMetric === 'revenue'
-                      ? value > 0
-                        ? value.toLocaleString()
-                        : '0'
-                      : value}
-                  </span>
-                  <div className="w-full flex-1 flex items-end">
-                    <div
-                      title={`${point.label}: ${
-                        chartMetric === 'revenue'
-                          ? formatEtb(point.revenueEtb)
-                          : `${point.signups} signups`
-                      }`}
-                      style={{height: `${pct}%`}}
-                      className={`w-full rounded-t-md transition-all duration-200 ${
-                        value > 0
-                          ? 'bg-emerald-600 dark:bg-emerald-500'
-                          : 'bg-slate-200 dark:bg-slate-800'
-                      }`}
+          <div className="pt-4 h-56 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart
+                data={trends}
+                margin={{top: 8, right: 12, left: -12, bottom: 0}}
+              >
+                <defs>
+                  <linearGradient id="overviewGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop
+                      offset="5%"
+                      stopColor={chartMetric === 'revenue' ? '#10b981' : '#0ea5e9'}
+                      stopOpacity={0.35}
                     />
-                  </div>
-                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                    {point.label}
-                  </span>
-                </div>
-              );
-            })}
+                    <stop
+                      offset="95%"
+                      stopColor={chartMetric === 'revenue' ? '#10b981' : '#0ea5e9'}
+                      stopOpacity={0}
+                    />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  vertical={false}
+                  stroke="rgba(148,163,184,0.22)"
+                />
+                <XAxis
+                  dataKey="label"
+                  tick={{fontSize: 11, fill: '#64748b'}}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  allowDecimals={false}
+                  tick={{fontSize: 11, fill: '#64748b'}}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#0f172a',
+                    border: '1px solid #334155',
+                    borderRadius: '10px',
+                    fontSize: '12px',
+                    color: '#f8fafc',
+                  }}
+                  formatter={(value: unknown) =>
+                    chartMetric === 'revenue'
+                      ? [formatEtb(Number(value)), 'Revenue']
+                      : [Number(value), 'Signups']
+                  }
+                />
+                <Area
+                  type="monotone"
+                  dataKey={chartMetric === 'revenue' ? 'revenueEtb' : 'signups'}
+                  stroke={chartMetric === 'revenue' ? '#10b981' : '#0ea5e9'}
+                  strokeWidth={2.5}
+                  fill="url(#overviewGrad)"
+                />
+              </AreaChart>
+            </ResponsiveContainer>
           </div>
         </div>
 

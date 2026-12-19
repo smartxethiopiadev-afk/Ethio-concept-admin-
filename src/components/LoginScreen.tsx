@@ -11,8 +11,6 @@ import {
 } from 'lucide-react';
 import {apiRequest, setAuthToken} from '../lib/api';
 import type {AuthStatus} from '../types/admin';
-import {PWAInstallBanner} from './PWAInstallBanner';
-import {PWAInstallButton} from './PWAInstallButton';
 
 interface LoginScreenProps {
   authStatus: AuthStatus;
@@ -20,8 +18,6 @@ interface LoginScreenProps {
   onToggleTheme: () => void;
   onAuthenticated: () => void;
   onRefreshStatus: () => Promise<void>;
-  showInstallBanner: boolean;
-  onDismissInstallBanner: () => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -30,8 +26,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onToggleTheme,
   onAuthenticated,
   onRefreshStatus,
-  showInstallBanner,
-  onDismissInstallBanner,
 }) => {
   const needsClaim = !authStatus.hasEnvPassword && !authStatus.isClaimed;
   const canTryDemo = !authStatus.hasEnvPassword && authStatus.demoMode;
@@ -104,32 +98,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         <span className="font-display text-base font-bold tracking-tight whitespace-nowrap shrink-0">
           Ethio Concept Center
         </span>
-        <div className="flex items-center gap-2 shrink-0">
-          <PWAInstallButton compact />
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            aria-label={
-              theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
-            }
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-          >
-            {theme === 'dark' ? (
-              <Sun className="w-4 h-4" />
-            ) : (
-              <Moon className="w-4 h-4" />
-            )}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={
+            theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+          }
+          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+        >
+          {theme === 'dark' ? (
+            <Sun className="w-4 h-4" />
+          ) : (
+            <Moon className="w-4 h-4" />
+          )}
+        </button>
       </header>
 
-      <main className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 gap-4">
-        {showInstallBanner && (
-          <div className="w-full max-w-md">
-            <PWAInstallBanner onDismiss={onDismissInstallBanner} />
-          </div>
-        )}
-
+      <main className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6">
         <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
           <div className="w-11 h-11 rounded-xl bg-emerald-600/10 text-emerald-700 dark:text-emerald-400 flex items-center justify-center mb-5">
             {needsClaim ? (
@@ -145,7 +130,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
             {needsClaim
               ? 'Create a master password to lock this instance, or open the dashboard immediately with sample preview data.'
-              : 'Enter the master administrator passcode to verify payments, manage device locks, and inspect curriculum health.'}
+              : 'Enter the master administrator passcode to verify payments, manage device locks, and inspect analytics.'}
           </p>
 
           {canTryDemo && (

@@ -1,5 +1,6 @@
 export type AdminTab =
   | 'overview'
+  | 'analytics'
   | 'payments'
   | 'students'
   | 'contents'
@@ -23,6 +24,54 @@ export interface DailyTrendPoint {
   label: string;
   revenueEtb: number;
   signups: number;
+  paymentsCount?: number;
+}
+
+export interface AnalyticsData {
+  rangeDays: number;
+  kpis: {
+    approvalRate: number;
+    activeSubRate: number;
+    avgOrderEtb: number;
+    avgExamScore: number;
+    totalRevenueEtb: number;
+    totalPayments: number;
+    totalStudents: number;
+  };
+  timeline: Array<{
+    date: string;
+    label: string;
+    revenueEtb: number;
+    signups: number;
+    approvedCount: number;
+  }>;
+  paymentMethods: Array<{
+    name: string;
+    count: number;
+    amountEtb: number;
+  }>;
+  paymentStatuses: Array<{
+    name: string;
+    count: number;
+    color: string;
+  }>;
+  studentsByGrade: Array<{
+    grade: string;
+    Natural: number;
+    Social: number;
+    Common: number;
+    total: number;
+  }>;
+  contentBreakdown: Array<{
+    name: string;
+    active: number;
+    inactive: number;
+  }>;
+  examBySubject: Array<{
+    subject: string;
+    avgScore: number;
+    attempts: number;
+  }>;
 }
 
 export interface DashboardStats {
