@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs (regenerated on deploy, not tracked in Git)
+build/
+dist/
+server.js
+*.tsbuildinfo
+
+# Local environment secrets (never commit; configure in Vercel / Secrets UI)
+.env
+.env.*
+!.env.example
+
+# Vercel & local tooling artifacts
+.vercel/
+.aistudio/
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

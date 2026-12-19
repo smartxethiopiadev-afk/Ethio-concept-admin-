@@ -1,0 +1,170 @@
+import React from 'react';
+import {CheckCircle2, Clock, LogOut, Moon, Sun} from 'lucide-react';
+import type {AuthStatus} from '../types/admin';
+import {PWAInstallButton} from './PWAInstallButton';
+
+interface SettingsViewProps {
+  authStatus: AuthStatus;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  onSignOut: () => void;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  authStatus,
+  theme,
+  onToggleTheme,
+  onSignOut,
+}) => {
+  const integrations = [
+    {
+      name: 'Admin Passcode Secret',
+      env: 'ADMIN_SECRET_PASSWORD',
+      ready: authStatus.hasEnvPassword,
+      detail: authStatus.hasEnvPassword
+        ? 'Configured via server environment'
+        : 'Using claimed session password (add secret for persistent production lock)',
+    },
+    {
+      name: 'Supabase PostgreSQL',
+      env: 'SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY',
+      ready: authStatus.integrations.supabase,
+      detail: authStatus.integrations.supabase
+        ? 'Server-side service role connected'
+        : 'Pending credentials in environment secrets',
+    },
+    {
+      name: 'Telegram Bot Receipt Proxy',
+      env: 'TELEGRAM_BOT_TOKEN',
+      ready: authStatus.integrations.telegram,
+      detail: authStatus.integrations.telegram
+        ? 'Streaming telegram_file_id receipts via server proxy'
+        : 'Pending bot token for Telegram receipt previews',
+    },
+    {
+      name: 'Hugging Face Media Dataset',
+      env: 'HF_TOKEN',
+      ready: authStatus.integrations.huggingface,
+      detail: authStatus.integrations.huggingface
+        ? 'Token configured for private dataset checks'
+        : 'Optional token for private dataset verification',
+    },
+  ];
+
+  return (
+    <div className="space-y-6 max-w-3xl">
+      <div>
+        <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100">
+          Settings & Integration Readiness
+        </h2>
+        <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+          Manage appearance, PWA installation, and verify server-side secret connections
+        </p>
+      </div>
+
+      {/* Preferences */}
+      <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
+        <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Interface Theme
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Switch between crisp daylight and low-glare dark mode
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            {theme === 'dark' ? (
+              <>
+                <Sun className="w-4 h-4" />
+                <span>Light Mode</span>
+              </>
+            ) : (
+              <>
+                <Moon className="w-4 h-4" />
+                <span>Dark Mode</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Install Mobile / Desktop App
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Run EthioAdmin as a standalone PWA with offline shell caching
+            </div>
+          </div>
+          <PWAInstallButton />
+        </div>
+
+        <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
+          <div>
+            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Administrator Session
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Bearer session stays strictly in memory and locks on sign out
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-lg border border-red-300 dark:border-red-900 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Server Integration Status */}
+      <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+          <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Server-Side Environment Integrations
+          </h3>
+        </div>
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          {integrations.map((item) => (
+            <div
+              key={item.name}
+              className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+            >
+              <div>
+                <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  {item.name}
+                </div>
+                <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                  {item.env}
+                </div>
+                <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {item.detail}
+                </div>
+              </div>
+              <div className="shrink-0">
+                {item.ready ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Configured</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                    <Clock className="w-4 h-4" />
+                    <span>Pending</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
