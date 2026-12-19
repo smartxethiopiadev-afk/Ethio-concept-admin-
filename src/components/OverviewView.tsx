@@ -1,7 +1,8 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   BookOpen,
   Clock,
   CreditCard,
@@ -10,7 +11,12 @@ import {
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
 import {formatEtb, formatRelativeTime, isOverdue12h} from '../lib/format';
-import type {AdminTab, DashboardStats, PaymentSubmission} from '../types/admin';
+import type {
+  AdminTab,
+  DailyTrendPoint,
+  DashboardStats,
+  PaymentSubmission,
+} from '../types/admin';
 import {DatabaseSetupNotice} from './DatabaseSetupNotice';
 
 interface OverviewViewProps {
@@ -19,8 +25,10 @@ interface OverviewViewProps {
 
 interface StatsResponse {
   configured: boolean;
+  demoMode?: boolean;
   missing: string[];
   stats: DashboardStats | null;
+  trends?: DailyTrendPoint[];
   recentPending: PaymentSubmission[];
 }
 
@@ -28,6 +36,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
   const [data, setData] = useState<StatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [chartMetric, setChartMetric] = useState<'revenue' | 'signups'>('revenue');
 
   const loadStats = useCallback(async () => {
     setLoading(true);
@@ -45,6 +54,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
   useEffect(() => {
     loadStats();
   }, [loadStats]);
+
+  const trends = useMemo(() => data?.trends || [], [data?.trends]);
+  const maxChartValue = useMemo(() => {
+    if (trends.length === 0) return 1;
+    const peak = Math.max(
+      ...trends.map((d) => (chartMetric === 'revenue' ? d.revenueEtb : d.signups))
+    );
+    return peak > 0 ? peak : 1;
+  }, [trends, chartMetric]);
 
   if (loading && !data) {
     return (
@@ -93,24 +111,34 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100">
             Operations Overview
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Live student enrollment, payment verification queue, and curriculum coverage
+            Student enrollment, payment verification queue, revenue trend, and curriculum health
           </p>
         </div>
-        <button
-          type="button"
-          onClick={loadStats}
-          disabled={loading}
-          className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors shrink-0"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          <span className="hidden sm:inline">Refresh</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('payments', {paymentStatus: 'pending'})}
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            <span>Verify Receipts</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={loadStats}
+            disabled={loading}
+            aria-label="Refresh overview"
+            className="inline-flex items-center justify-center min-h-[42px] min-w-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </div>
 
       {stats && stats.overduePayments12h > 0 && (
@@ -138,7 +166,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
 
       {stats && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
+          <button
+            type="button"
+            onClick={() => onNavigate('students')}
+            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+          >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Total Students</span>
               <Users className="w-4 h-4 text-slate-400" />
@@ -149,9 +181,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             <div className="mt-1.5 text-xs text-emerald-700 dark:text-emerald-400 tabular-nums">
               +{stats.newStudents24h} in last 24h
             </div>
-          </div>
+          </button>
 
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
+          <button
+            type="button"
+            onClick={() => onNavigate('students')}
+            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+          >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Active Plans</span>
               <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
@@ -162,12 +198,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {stats.freeOrExpiredTiers.toLocaleString()} free or expired
             </div>
-          </div>
+          </button>
 
           <button
             type="button"
             onClick={() => onNavigate('payments', {paymentStatus: 'pending'})}
-            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-500/60 p-4 sm:p-5 transition-colors"
           >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Pending Receipts</span>
@@ -183,7 +219,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             </div>
           </button>
 
-          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
+          <button
+            type="button"
+            onClick={() => onNavigate('payments', {paymentStatus: 'approved'})}
+            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+          >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Today&apos;s Revenue</span>
               <CreditCard className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
@@ -192,66 +232,133 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
               {formatEtb(stats.todayRevenueEtb)}
             </div>
             <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {stats.approvedPaymentsTotal.toLocaleString()} total verified
+              {formatEtb(stats.totalRevenueEtb)} total ({stats.approvedPaymentsTotal})
             </div>
-          </div>
+          </button>
         </div>
       )}
 
-      {stats && (
-        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
-          <div className="flex items-center justify-between gap-4 pb-3.5 border-b border-slate-200 dark:border-slate-800">
+      {/* 7-Day Activity Chart + Curriculum Breakdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
             <div className="flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <BarChart3 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Active Curriculum Assets
+                7-Day Activity Trend
               </h3>
+            </div>
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setChartMetric('revenue')}
+                className={`min-h-[30px] px-2.5 rounded-md text-xs font-semibold transition-colors ${
+                  chartMetric === 'revenue'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Revenue (ETB)
+              </button>
+              <button
+                type="button"
+                onClick={() => setChartMetric('signups')}
+                className={`min-h-[30px] px-2.5 rounded-md text-xs font-semibold transition-colors ${
+                  chartMetric === 'signups'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Signups
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-6 grid grid-cols-7 gap-2 sm:gap-3 items-end h-48">
+            {trends.map((point) => {
+              const value =
+                chartMetric === 'revenue' ? point.revenueEtb : point.signups;
+              const pct = Math.max(value > 0 ? 12 : 4, Math.round((value / maxChartValue) * 100));
+              return (
+                <div
+                  key={point.date}
+                  className="flex flex-col items-center justify-end h-full gap-2"
+                >
+                  <span className="font-mono text-[10px] sm:text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    {chartMetric === 'revenue'
+                      ? value > 0
+                        ? value.toLocaleString()
+                        : '0'
+                      : value}
+                  </span>
+                  <div className="w-full flex-1 flex items-end">
+                    <div
+                      title={`${point.label}: ${
+                        chartMetric === 'revenue'
+                          ? formatEtb(point.revenueEtb)
+                          : `${point.signups} signups`
+                      }`}
+                      style={{height: `${pct}%`}}
+                      className={`w-full rounded-t-md transition-all duration-200 ${
+                        value > 0
+                          ? 'bg-emerald-600 dark:bg-emerald-500'
+                          : 'bg-slate-200 dark:bg-slate-800'
+                      }`}
+                    />
+                  </div>
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    {point.label}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {stats && (
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between gap-2 pb-3.5 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center gap-2">
+                  <BookOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Curriculum Inventory
+                  </h3>
+                </div>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 mt-2">
+                {[
+                  {label: 'Short Note PDFs', val: stats.contentCounts.short_note},
+                  {label: 'Question Units', val: stats.contentCounts.question_json},
+                  {label: 'Entrance Exams', val: stats.contentCounts.entrance_json},
+                  {label: 'Video Lessons', val: stats.contentCounts.video},
+                ].map((row) => (
+                  <div
+                    key={row.label}
+                    className="py-2.5 flex items-center justify-between text-sm"
+                  >
+                    <span className="text-slate-600 dark:text-slate-400">
+                      {row.label}
+                    </span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {row.val}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('contents')}
-              className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline min-h-[36px] px-2"
+              className="mt-4 w-full min-h-[42px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
             >
-              Open Health Check &rarr;
+              Open Health Matrix &rarr;
             </button>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4">
-            <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Short Note PDFs
-              </div>
-              <div className="mt-1 font-mono text-xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {stats.contentCounts.short_note}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Question Units
-              </div>
-              <div className="mt-1 font-mono text-xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {stats.contentCounts.question_json}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Entrance Exams
-              </div>
-              <div className="mt-1 font-mono text-xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {stats.contentCounts.entrance_json}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Video Lessons
-              </div>
-              <div className="mt-1 font-mono text-xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {stats.contentCounts.video}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+        )}
+      </div>
 
+      {/* Pending Queue */}
       <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="flex items-center justify-between gap-4 px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
           <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">

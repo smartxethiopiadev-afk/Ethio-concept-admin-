@@ -1,0 +1,12 @@
+# Exclude local-only and unnecessary files from Vercel deployment uploads
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.aistudio/
+coverage/
+*.log
+README.md

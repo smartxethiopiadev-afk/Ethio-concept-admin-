@@ -2,11 +2,13 @@ import {useCallback, useEffect, useState} from 'react';
 import {
   BookOpen,
   CreditCard,
+  Database,
   LayoutDashboard,
   LogOut,
   Menu,
   MessageSquareWarning,
   Moon,
+  RotateCcw,
   Settings,
   Sun,
   Trophy,
@@ -19,6 +21,7 @@ import {FeedbackView} from './components/FeedbackView';
 import {LeaderboardView} from './components/LeaderboardView';
 import {LoginScreen} from './components/LoginScreen';
 import {OverviewView} from './components/OverviewView';
+import {PWAInstallBanner} from './components/PWAInstallBanner';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {PaymentsView} from './components/PaymentsView';
 import {SettingsView} from './components/SettingsView';
@@ -66,6 +69,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [paymentStatusPreset, setPaymentStatusPreset] = useState<string>('pending');
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
+  const [resettingDemo, setResettingDemo] = useState(false);
+  const [demoRefreshKey, setDemoRefreshKey] = useState(0);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -121,6 +127,18 @@ export default function App() {
     setMoreSheetOpen(false);
   }, []);
 
+  const handleResetDemo = useCallback(async () => {
+    setResettingDemo(true);
+    try {
+      await apiRequest('/api/demo/reset', {method: 'POST'});
+      setDemoRefreshKey((k) => k + 1);
+    } catch {
+      // ignore reset errors in live mode
+    } finally {
+      setResettingDemo(false);
+    }
+  }, []);
+
   if (!authStatus) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
@@ -152,6 +170,8 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onAuthenticated={() => setAuthenticated(true)}
         onRefreshStatus={fetchAuthStatus}
+        showInstallBanner={!installBannerDismissed}
+        onDismissInstallBanner={() => setInstallBannerDismissed(true)}
       />
     );
   }
@@ -211,7 +231,7 @@ export default function App() {
 
       {/* Main Column */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Sticky Top Header (Mobile 52px / Desktop 56px) */}
+        {/* Sticky Top Header */}
         <header className="sticky top-0 z-30 pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
           <div className="h-[52px] lg:h-14 px-4 sm:px-6 flex items-center justify-between gap-4">
             <div className="min-w-0 flex items-center gap-2">
@@ -247,41 +267,74 @@ export default function App() {
         </header>
 
         {/* Viewport Body */}
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 pb-24 lg:pb-8">
-          {activeTab === 'overview' && (
-            <OverviewView onNavigate={handleNavigate} />
-          )}
-          {activeTab === 'payments' && (
-            <PaymentsView
-              key={paymentStatusPreset}
-              initialStatus={paymentStatusPreset}
-              onNavigate={handleNavigate}
+        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 pb-24 lg:pb-8 space-y-4">
+          {!installBannerDismissed && (
+            <PWAInstallBanner
+              onDismiss={() => setInstallBannerDismissed(true)}
             />
           )}
-          {activeTab === 'students' && (
-            <StudentsView onNavigate={handleNavigate} />
+
+          {authStatus.demoMode && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/70 px-4 py-2.5">
+              <div className="flex items-center gap-2.5 text-xs sm:text-sm text-sky-900 dark:text-sky-200">
+                <Database className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                <span>
+                  <strong>Sample Data Mode:</strong> Connect{' '}
+                  <span className="font-mono text-xs">SUPABASE_URL</span> &amp;{' '}
+                  <span className="font-mono text-xs">SUPABASE_SERVICE_ROLE_KEY</span>{' '}
+                  in Vercel to switch to live records.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleResetDemo}
+                disabled={resettingDemo}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 hover:bg-sky-100 dark:hover:bg-sky-950 text-xs font-semibold text-sky-800 dark:text-sky-300 whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                <RotateCcw
+                  className={`w-3.5 h-3.5 ${resettingDemo ? 'animate-spin' : ''}`}
+                />
+                <span>Reset Demo</span>
+              </button>
+            </div>
           )}
-          {activeTab === 'contents' && (
-            <ContentsView onNavigate={handleNavigate} />
-          )}
-          {activeTab === 'leaderboard' && (
-            <LeaderboardView onNavigate={handleNavigate} />
-          )}
-          {activeTab === 'feedback' && (
-            <FeedbackView onNavigate={handleNavigate} />
-          )}
-          {activeTab === 'settings' && (
-            <SettingsView
-              authStatus={authStatus}
-              theme={theme}
-              onToggleTheme={toggleTheme}
-              onSignOut={handleSignOut}
-            />
-          )}
+
+          <div key={demoRefreshKey}>
+            {activeTab === 'overview' && (
+              <OverviewView onNavigate={handleNavigate} />
+            )}
+            {activeTab === 'payments' && (
+              <PaymentsView
+                key={paymentStatusPreset}
+                initialStatus={paymentStatusPreset}
+                onNavigate={handleNavigate}
+              />
+            )}
+            {activeTab === 'students' && (
+              <StudentsView onNavigate={handleNavigate} />
+            )}
+            {activeTab === 'contents' && (
+              <ContentsView onNavigate={handleNavigate} />
+            )}
+            {activeTab === 'leaderboard' && (
+              <LeaderboardView onNavigate={handleNavigate} />
+            )}
+            {activeTab === 'feedback' && (
+              <FeedbackView onNavigate={handleNavigate} />
+            )}
+            {activeTab === 'settings' && (
+              <SettingsView
+                authStatus={authStatus}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onSignOut={handleSignOut}
+              />
+            )}
+          </div>
         </main>
       </div>
 
-      {/* Mobile Bottom Tab Bar (Thumb Zone) */}
+      {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile bottom navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
@@ -333,7 +386,7 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Mobile "More" Bottom Sheet */}
+      {/* Mobile More Sheet */}
       <BottomSheetModal
         open={moreSheetOpen}
         onClose={() => setMoreSheetOpen(false)}

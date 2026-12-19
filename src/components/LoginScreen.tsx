@@ -1,7 +1,17 @@
 import React, {useState} from 'react';
-import {Eye, EyeOff, Lock, ShieldCheck, Sun, Moon} from 'lucide-react';
+import {
+  ArrowRight,
+  Database,
+  Eye,
+  EyeOff,
+  Lock,
+  Moon,
+  ShieldCheck,
+  Sun,
+} from 'lucide-react';
 import {apiRequest, setAuthToken} from '../lib/api';
 import type {AuthStatus} from '../types/admin';
+import {PWAInstallBanner} from './PWAInstallBanner';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface LoginScreenProps {
@@ -10,6 +20,8 @@ interface LoginScreenProps {
   onToggleTheme: () => void;
   onAuthenticated: () => void;
   onRefreshStatus: () => Promise<void>;
+  showInstallBanner: boolean;
+  onDismissInstallBanner: () => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -18,12 +30,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onToggleTheme,
   onAuthenticated,
   onRefreshStatus,
+  showInstallBanner,
+  onDismissInstallBanner,
 }) => {
   const needsClaim = !authStatus.hasEnvPassword && !authStatus.isClaimed;
+  const canTryDemo = !authStatus.hasEnvPassword && authStatus.demoMode;
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -64,6 +80,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   };
 
+  const handleDemoAccess = async () => {
+    setError(null);
+    setDemoLoading(true);
+    try {
+      const res = await apiRequest<{token: string; expiresAt: number}>(
+        '/api/auth/demo',
+        {method: 'POST'}
+      );
+      setAuthToken(res.token);
+      await onRefreshStatus();
+      onAuthenticated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start demo preview.');
+    } finally {
+      setDemoLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-dvh flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <header className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
@@ -78,7 +112,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             aria-label={
               theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
             }
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
           >
             {theme === 'dark' ? (
               <Sun className="w-4 h-4" />
@@ -89,7 +123,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+      <main className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 gap-4">
+        {showInstallBanner && (
+          <div className="w-full max-w-md">
+            <PWAInstallBanner onDismiss={onDismissInstallBanner} />
+          </div>
+        )}
+
         <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
           <div className="w-11 h-11 rounded-xl bg-emerald-600/10 text-emerald-700 dark:text-emerald-400 flex items-center justify-center mb-5">
             {needsClaim ? (
@@ -104,11 +144,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
             {needsClaim
-              ? 'No environment passcode is configured yet. Create a strong administrator password to claim access for this session.'
+              ? 'Create a master password to lock this instance, or open the dashboard immediately with sample preview data.'
               : 'Enter the master administrator passcode to verify payments, manage device locks, and inspect curriculum health.'}
           </p>
 
-          <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+          {canTryDemo && (
+            <button
+              type="button"
+              onClick={handleDemoAccess}
+              disabled={demoLoading || loading}
+              className="mt-5 w-full min-h-[46px] inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-600 bg-emerald-600/10 hover:bg-emerald-600/15 text-emerald-800 dark:text-emerald-300 text-sm font-semibold transition-colors disabled:opacity-60"
+            >
+              <Database className="w-4 h-4 shrink-0" />
+              <span>
+                {demoLoading ? 'Opening Preview...' : 'Open with Sample Data (Demo)'}
+              </span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </button>
+          )}
+
+          {canTryDemo && (
+            <div className="my-5 flex items-center gap-3 text-xs text-slate-400">
+              <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+              <span>or {needsClaim ? 'claim password' : 'sign in'}</span>
+              <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className={canTryDemo ? 'space-y-4' : 'mt-6 space-y-4'}>
             <div>
               <label
                 htmlFor="admin-password"
@@ -174,7 +237,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || demoLoading}
               className="w-full min-h-[48px] rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
             >
               {loading
@@ -187,16 +250,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
           <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
             <span>
-              Supabase:{' '}
+              Mode:{' '}
               <strong className="font-medium text-slate-700 dark:text-slate-200">
-                {authStatus.integrations.supabase ? 'Connected' : 'Pending Secret'}
+                {authStatus.demoMode ? 'Sample Data Preview' : 'Live Supabase'}
               </strong>
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              Telegram Proxy:{' '}
+              Telegram:{' '}
               <strong className="font-medium text-slate-700 dark:text-slate-200">
-                {authStatus.integrations.telegram ? 'Ready' : 'Pending Secret'}
+                {authStatus.integrations.telegram ? 'Live Proxy' : 'Demo Receipts'}
               </strong>
             </span>
           </div>

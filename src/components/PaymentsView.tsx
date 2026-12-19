@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Download,
   ImageOff,
   RefreshCw,
   RotateCw,
@@ -12,6 +13,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {apiRequest, fetchProtectedReceiptBlobUrl} from '../lib/api';
+import {downloadCsv} from '../lib/csv';
 import {
   formatDateTime,
   formatEtb,
@@ -307,15 +309,52 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             Inspect Telegram & legacy receipts, grant package durations, or reject duplicates
           </p>
         </div>
-        <button
-          type="button"
-          onClick={loadPayments}
-          disabled={loading}
-          className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors self-start sm:self-auto"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            disabled={items.length === 0}
+            onClick={() =>
+              downloadCsv(
+                `ethio-payments-${statusFilter}.csv`,
+                [
+                  'ID',
+                  'Student',
+                  'Phone',
+                  'Method',
+                  'Reference',
+                  'Package',
+                  'Amount ETB',
+                  'Status',
+                  'Submitted At',
+                ],
+                items.map((p) => [
+                  p.id,
+                  p.student_name,
+                  p.student_phone,
+                  p.payment_method || '',
+                  p.transaction_ref || '',
+                  p.package_name || '',
+                  p.amount,
+                  p.status,
+                  p.created_at,
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadPayments}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter Toolbar */}

@@ -10,11 +10,19 @@ export type AdminTab =
 export interface AuthStatus {
   hasEnvPassword: boolean;
   isClaimed: boolean;
+  demoMode: boolean;
   integrations: {
     supabase: boolean;
     telegram: boolean;
     huggingface: boolean;
   };
+}
+
+export interface DailyTrendPoint {
+  date: string;
+  label: string;
+  revenueEtb: number;
+  signups: number;
 }
 
 export interface DashboardStats {
@@ -26,6 +34,7 @@ export interface DashboardStats {
   overduePayments12h: number;
   approvedPaymentsTotal: number;
   todayRevenueEtb: number;
+  totalRevenueEtb: number;
   contentCounts: {
     short_note: number;
     question_json: number;

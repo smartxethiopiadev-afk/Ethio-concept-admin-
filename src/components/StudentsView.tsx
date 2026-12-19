@@ -2,6 +2,7 @@ import React, {useCallback, useEffect, useState} from 'react';
 import {
   Ban,
   CheckCircle2,
+  Download,
   Gift,
   RefreshCw,
   Search,
@@ -9,6 +10,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
+import {downloadCsv} from '../lib/csv';
 import {formatDateTime, isFutureIso} from '../lib/format';
 import type {AdminTab, StudentRecord} from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
@@ -189,15 +191,50 @@ export const StudentsView: React.FC<StudentsViewProps> = ({onNavigate}) => {
             Search by Ethiopian phone number, reset single-device locks, or grant packages
           </p>
         </div>
-        <button
-          type="button"
-          onClick={loadStudents}
-          disabled={loading}
-          className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 self-start sm:self-auto"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            disabled={items.length === 0}
+            onClick={() =>
+              downloadCsv(
+                'ethio-students.csv',
+                [
+                  'ID',
+                  'Full Name',
+                  'Phone',
+                  'Grade',
+                  'Stream',
+                  'Status',
+                  'Device ID',
+                  'Package Expires At',
+                ],
+                items.map((s) => [
+                  s.id,
+                  s.full_name,
+                  s.phone_number,
+                  s.grade ?? '',
+                  s.stream || '',
+                  s.is_active ? 'active' : 'suspended',
+                  s.active_device_id || '',
+                  s.package_expires_at || '',
+                ])
+              )
+            }
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-slate-700 dark:text-slate-200"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadStudents}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {/* Filters */}
