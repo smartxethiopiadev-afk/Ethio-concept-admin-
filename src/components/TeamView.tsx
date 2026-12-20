@@ -331,9 +331,10 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <div className="leading-relaxed">
             <strong>Permanent database setup needed:</strong> Run{' '}
-            <span className="font-mono">supabase_admin_team.sql</span> in your
-            Supabase SQL Editor so invited accounts and roles persist across
-            server restarts. Changes currently stay in session memory.
+            <span className="font-mono">supabase_fix_permissions.sql</span> (or{' '}
+            <span className="font-mono">supabase_admin_team.sql</span>) once in your
+            Supabase SQL Editor so invited accounts, roles, and table permissions stay
+            permanently enabled. Changes currently stay in session memory.
           </div>
         </div>
       )}
@@ -343,11 +344,15 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
         <div className="flex items-start gap-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/70 p-3.5 text-xs text-sky-900 dark:text-sky-200">
           <Mail className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
           <div className="leading-relaxed">
-            <strong>Manual invite link mode:</strong> Automatic email sending is
-            ready once you add <span className="font-mono">RESEND_API_KEY</span>{' '}
-            and <span className="font-mono">INVITE_FROM_EMAIL</span> in Vercel.
-            Until then, every invite generates a secure one-time link you can copy
-            and send directly.
+            <strong>Manual invite link mode (optional email):</strong> To send emails
+            automatically, create a free key at{' '}
+            <span className="font-mono">resend.com</span> and add{' '}
+            <span className="font-mono">RESEND_API_KEY</span> (starts with{' '}
+            <span className="font-mono">re_...</span>) and{' '}
+            <span className="font-mono">INVITE_FROM_EMAIL</span> (e.g.{' '}
+            <span className="font-mono">onboarding@resend.dev</span> or your verified
+            domain) in Vercel Environment Variables. Without it, copyable one-time
+            links still work 100%.
           </div>
         </div>
       )}

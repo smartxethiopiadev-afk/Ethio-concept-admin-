@@ -129,6 +129,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
               <li key={idx}>{w}</li>
             ))}
           </ul>
+          {warnings.some((w) => w.includes('42501')) && (
+            <p className="pt-1 pl-6 text-xs text-amber-900 dark:text-amber-200">
+              Fix: Run <span className="font-mono font-semibold">supabase_fix_permissions.sql</span> once in your Supabase SQL Editor (grants access only to <span className="font-mono">service_role</span>).
+            </p>
+          )}
         </div>
       )}
 

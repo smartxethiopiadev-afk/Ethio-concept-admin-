@@ -197,6 +197,7 @@ export default function App() {
     'contents',
     'feedback',
     'leaderboard',
+    'team',
     'settings',
   ];
   const phoneBottomItems = phonePrimaryOrder
@@ -285,32 +286,64 @@ export default function App() {
 
   if (!authenticated && inviteToken) {
     return (
-      <AcceptInviteScreen
-        inviteToken={inviteToken}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onAccepted={async (user) => {
-          await fetchAuthStatus();
-          handleAuthenticated(user);
-        }}
-        onBackToLogin={() => {
-          window.history.replaceState({}, '', window.location.pathname);
-          setInviteToken(null);
-        }}
-      />
+      <div
+        className={
+          phoneMode
+            ? 'min-h-dvh bg-slate-200 dark:bg-slate-950 flex justify-center'
+            : 'min-h-dvh'
+        }
+      >
+        <div
+          className={
+            phoneMode
+              ? 'phone-mode-shell w-full max-w-[430px] min-h-dvh bg-slate-50 dark:bg-slate-950 sm:border-x sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl overflow-hidden'
+              : 'min-h-dvh'
+          }
+        >
+          <AcceptInviteScreen
+            inviteToken={inviteToken}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onAccepted={async (user) => {
+              await fetchAuthStatus();
+              handleAuthenticated(user);
+            }}
+            onBackToLogin={() => {
+              window.history.replaceState({}, '', window.location.pathname);
+              setInviteToken(null);
+            }}
+          />
+        </div>
+      </div>
     );
   }
 
   if (!authenticated) {
     return (
       <>
-        <LoginScreen
-          authStatus={authStatus}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          onAuthenticated={handleAuthenticated}
-          onRefreshStatus={fetchAuthStatus}
-        />
+        <div
+          className={
+            phoneMode
+              ? 'min-h-dvh bg-slate-200 dark:bg-slate-950 flex justify-center'
+              : 'min-h-dvh'
+          }
+        >
+          <div
+            className={
+              phoneMode
+                ? 'phone-mode-shell w-full max-w-[430px] min-h-dvh bg-slate-50 dark:bg-slate-950 sm:border-x sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl overflow-hidden'
+                : 'min-h-dvh'
+            }
+          >
+            <LoginScreen
+              authStatus={authStatus}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onAuthenticated={handleAuthenticated}
+              onRefreshStatus={fetchAuthStatus}
+            />
+          </div>
+        </div>
         <PWAInstallModal
           open={installModalOpen}
           onClose={handleCloseInstallModal}
@@ -394,15 +427,28 @@ export default function App() {
             </nav>
           )}
 
-          {/* Right: Theme Toggle (+ Sign Out in Standard Mode) */}
+          {/* Right: Theme Toggle (+ Desktop toggle in Phone Mode / Sign Out in Standard Mode) */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {phoneMode && (
+              <button
+                type="button"
+                onClick={togglePhoneMode}
+                title="Switch to Desktop view"
+                aria-label="Switch to Desktop view"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Monitor className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleTheme}
               aria-label={
                 theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
               }
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className={`min-h-[38px] min-w-[38px] flex items-center justify-center ${
+                phoneMode ? 'rounded-xl' : 'rounded-lg'
+              } border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors`}
             >
               {theme === 'dark' ? (
                 <Sun className="w-4 h-4" />
@@ -535,9 +581,9 @@ export default function App() {
       {phoneMode && (
         <nav
           aria-label="Mobile app navigation"
-          className="sticky bottom-0 z-40 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800"
+          className="sticky bottom-0 z-40 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-lg border-t border-slate-200/90 dark:border-slate-800 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
         >
-          <div className="grid grid-cols-5 h-16">
+          <div className="grid grid-cols-5 h-[68px] px-1">
             {phoneBottomItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -552,8 +598,16 @@ export default function App() {
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  <Icon className="w-5 h-5" strokeWidth={active ? 2.25 : 1.75} />
-                  <span className="truncate max-w-full px-1">{item.shortLabel}</span>
+                  <span
+                    className={`w-12 h-7 rounded-full flex items-center justify-center transition-colors ${
+                      active ? 'bg-emerald-600/15 dark:bg-emerald-500/20' : ''
+                    }`}
+                  >
+                    <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.4 : 1.8} />
+                  </span>
+                  <span className="truncate max-w-full px-0.5 leading-none">
+                    {item.id === 'overview' ? 'Home' : item.shortLabel}
+                  </span>
                 </button>
               );
             })}
@@ -566,8 +620,16 @@ export default function App() {
                   : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <Menu className="w-5 h-5" strokeWidth={1.75} />
-              <span>More</span>
+              <span
+                className={`w-12 h-7 rounded-full flex items-center justify-center transition-colors ${
+                  menuOpen || !phoneBottomItems.some((i) => i.id === activeTab)
+                    ? 'bg-emerald-600/15 dark:bg-emerald-500/20'
+                    : ''
+                }`}
+              >
+                <Menu className="w-[18px] h-[18px]" strokeWidth={1.9} />
+              </span>
+              <span className="leading-none">More</span>
             </button>
           </div>
         </nav>

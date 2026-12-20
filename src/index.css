@@ -57,29 +57,114 @@
   }
 }
 
-/* "Use as a Phone" (Mobile App Mode) — forces clean mobile cards & compact grids on any screen size */
+/* =====================================================================
+   "Use as a Phone" (Full Mobile App Mode)
+   Forces native mobile application layout, stacked headers, card lists,
+   compact 2-column KPI tiles, and bottom-anchored sheets on EVERY screen.
+   ===================================================================== */
+html[data-phone-mode="true"] body {
+  background-color: #e2e8f0;
+}
+html.dark[data-phone-mode="true"] body {
+  background-color: #020617;
+}
+
+html[data-phone-mode="true"] .phone-mode-shell {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Always show mobile card lists, hide desktop data tables */
 html[data-phone-mode="true"] .phone-mode-shell .hidden.md\:block.overflow-x-auto {
-  display: none;
+  display: none !important;
 }
-
 html[data-phone-mode="true"] .phone-mode-shell .md\:hidden.divide-y {
-  display: block;
+  display: block !important;
 }
 
-html[data-phone-mode="true"] .phone-mode-shell .lg\:grid-cols-4 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+/* Compact native mobile app cards */
+html[data-phone-mode="true"] .phone-mode-shell .rounded-xl {
+  border-radius: 1rem;
 }
 
-html[data-phone-mode="true"] .phone-mode-shell .sm\:grid-cols-2.lg\:grid-cols-4 {
-  grid-template-columns: repeat(1, minmax(0, 1fr));
+/* Force headers and toolbars into stacked mobile app bars */
+html[data-phone-mode="true"] .phone-mode-shell .sm\:flex-row,
+html[data-phone-mode="true"] .phone-mode-shell .md\:flex-row {
+  flex-direction: column !important;
+  align-items: stretch !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .sm\:self-auto {
+  align-self: stretch !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .sm\:w-56,
+html[data-phone-mode="true"] .phone-mode-shell .sm\:w-auto {
+  width: 100% !important;
 }
 
-html[data-phone-mode="true"] .phone-mode-shell .lg\:grid-cols-3,
-html[data-phone-mode="true"] .phone-mode-shell .lg\:grid-cols-2 {
-  grid-template-columns: repeat(1, minmax(0, 1fr));
+/* 2-column compact KPI tiles; 1-column forms, filters & charts */
+html[data-phone-mode="true"] .phone-mode-shell .grid.grid-cols-2.lg\:grid-cols-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 0.625rem !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .grid.grid-cols-1.sm\:grid-cols-2.lg\:grid-cols-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 0.625rem !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .grid.grid-cols-1.sm\:grid-cols-2,
+html[data-phone-mode="true"] .phone-mode-shell .grid.grid-cols-1.sm\:grid-cols-3,
+html[data-phone-mode="true"] .phone-mode-shell .grid.grid-cols-1.lg\:grid-cols-2,
+html[data-phone-mode="true"] .phone-mode-shell .grid.grid-cols-1.lg\:grid-cols-3 {
+  grid-template-columns: repeat(1, minmax(0, 1fr)) !important;
+  gap: 0.75rem !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .sm\:col-span-2,
+html[data-phone-mode="true"] .phone-mode-shell .lg\:col-span-2 {
+  grid-column: span 1 / span 1 !important;
 }
 
+/* Slightly tighter padding & app-like KPI numbers inside Phone Mode */
+html[data-phone-mode="true"] .phone-mode-shell main {
+  font-size: 0.9375rem;
+}
+html[data-phone-mode="true"] .phone-mode-shell .sm\:text-3xl {
+  font-size: 1.45rem !important;
+  line-height: 1.9rem !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .sm\:p-5 {
+  padding: 0.9rem !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .h-64.sm\:h-72 {
+  height: 13.5rem !important;
+}
+html[data-phone-mode="true"] .phone-mode-shell .h-60 {
+  height: 13rem !important;
+}
+
+/* Mobile-native segmented scroll bars & buttons inside Phone Mode */
+html[data-phone-mode="true"] .phone-mode-shell h2 {
+  font-size: 1.125rem !important;
+  line-height: 1.5rem !important;
+}
+
+/* Dialogs & Bottom Sheets always slide up like native mobile app sheets */
+html[data-phone-mode="true"] [role="dialog"] {
+  align-items: flex-end !important;
+  padding: 0 !important;
+}
 html[data-phone-mode="true"] [role="dialog"] > div {
-  max-width: 430px;
+  width: 100% !important;
+  max-width: 430px !important;
+  border-radius: 1.5rem 1.5rem 0 0 !important;
+  max-height: 92dvh !important;
 }
-
+html[data-phone-mode="true"] [role="dialog"][aria-label="Navigation menu"] {
+  align-items: stretch !important;
+  justify-content: center !important;
+}
+html[data-phone-mode="true"] [role="dialog"][aria-label="Navigation menu"] > div {
+  border-radius: 0 1.5rem 1.5rem 0 !important;
+  max-width: 300px !important;
+  max-height: 100dvh !important;
+}
+html[data-phone-mode="true"] [role="dialog"] .md\:hidden {
+  display: block !important;
+}

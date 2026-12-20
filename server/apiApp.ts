@@ -392,10 +392,28 @@ function formatPackageLabel(
   return raw || (g ? `Grade ${g} Package` : 'Package');
 }
 
+function formatPaymentMethodLabel(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return 'Telegram Receipt';
+  const lower = s.toLowerCase();
+  if (lower === 'telegram_receipt' || lower === 'telegram') return 'Telegram Receipt';
+  if (lower === 'telebirr') return 'Telebirr';
+  if (lower === 'cbe_birr' || lower === 'cbebirr') return 'CBE Birr';
+  if (lower === 'cbe' || lower === 'commercial_bank') return 'CBE Bank';
+  if (lower === 'abyssinia' || lower === 'boa') return 'Bank of Abyssinia';
+  if (lower === 'awash') return 'Awash Bank';
+  if (lower === 'chapa') return 'Chapa';
+  return s
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
 function normalizePaymentRow(row: Record<string, unknown>) {
-  const submittedAt = String(row.submitted_at || row.created_at || '');
-  const phone = String(row.user_phone || row.student_phone || '');
-  const amount = Number(row.amount_paid ?? row.amount ?? 0);
+  const submittedAt = String(row.submitted_at || row.created_at || row.inserted_at || '');
+  const phone = String(row.user_phone || row.student_phone || row.phone_number || '');
+  const rawAmt =
+    row.amount_paid ?? row.amount ?? row.amount_etb ?? row.total_amount ?? row.price ?? 0;
+  const amount = Number(rawAmt);
   const pkgName = row.package_name
     ? String(row.package_name)
     : formatPackageLabel(row.package_type, row.grade);
@@ -408,7 +426,7 @@ function normalizePaymentRow(row: Record<string, unknown>) {
     grade: row.grade !== undefined && row.grade !== null ? Number(row.grade) : null,
     stream: row.stream ? String(row.stream) : null,
     amount: Number.isFinite(amount) ? amount : 0,
-    payment_method: row.payment_method ? String(row.payment_method) : null,
+    payment_method: formatPaymentMethodLabel(row.payment_method),
     transaction_ref: row.transaction_ref ? String(row.transaction_ref) : null,
     package_name: pkgName,
     duration_minutes:
@@ -426,10 +444,110 @@ function normalizePaymentRow(row: Record<string, unknown>) {
     created_at: submittedAt,
     reviewed_at: row.reviewed_at
       ? String(row.reviewed_at)
-      : row.updated_at
-        ? String(row.updated_at)
-        : null,
+      : row.approved_at
+        ? String(row.approved_at)
+        : row.verified_at
+          ? String(row.verified_at)
+          : row.updated_at
+            ? String(row.updated_at)
+            : null,
   };
+}
+
+function extractStudentExpiry(rec: Record<string, unknown>): string | null {
+  const candidates = [
+    rec.package_expires_at,
+    rec.subscription_expires_at,
+    rec.access_expires_at,
+    rec.plan_expires_at,
+    rec.expires_at,
+    rec.expiry_date,
+    rec.paid_until,
+    rec.premium_until,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  // Check array fields (active_packages / unlocked_packages / packages) for the latest future expiry
+  const arrCandidates = [rec.active_packages, rec.unlocked_packages, rec.packages];
+  let bestIso: string | null = null;
+  let bestTime = 0;
+  for (const arr of arrCandidates) {
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const it = item as Record<string, unknown>;
+      const exp =
+        it.expires_at || it.package_expires_at || it.access_expires_at || it.expiry_date;
+      if (typeof exp === 'string' && exp.trim()) {
+        const t = new Date(exp).getTime();
+        if (Number.isFinite(t) && t > bestTime) {
+          bestTime = t;
+          bestIso = exp.trim();
+        }
+      }
+    }
+  }
+  return bestIso;
+}
+
+function normalizeStudentRow(row: Record<string, unknown>) {
+  const statusStr = typeof row.status === 'string' ? row.status.toLowerCase() : '';
+  const isActive =
+    typeof row.is_active === 'boolean'
+      ? row.is_active
+      : statusStr
+        ? statusStr !== 'suspended' && statusStr !== 'banned' && statusStr !== 'inactive'
+        : true;
+  const rawPending = row.pending_packages ?? row.queued_packages ?? [];
+  const pendingPackages = Array.isArray(rawPending) ? rawPending : [];
+  const phone = String(row.phone_number || row.user_phone || row.phone || '');
+  const gradeRaw = row.grade;
+  const gradeNum =
+    gradeRaw !== undefined && gradeRaw !== null && gradeRaw !== '' && Number.isFinite(Number(gradeRaw))
+      ? Number(gradeRaw)
+      : null;
+
+  return {
+    ...row,
+    id: String(row.id ?? ''),
+    full_name: String(row.full_name || row.name || row.student_name || (phone ? `Student (${phone})` : 'Student')),
+    phone_number: phone,
+    grade: gradeNum,
+    stream: row.stream ? String(row.stream) : null,
+    is_active: isActive,
+    active_device_id: row.active_device_id
+      ? String(row.active_device_id)
+      : row.device_id
+        ? String(row.device_id)
+        : row.bound_device_id
+          ? String(row.bound_device_id)
+          : null,
+    active_session_token: row.active_session_token
+      ? String(row.active_session_token)
+      : row.session_token
+        ? String(row.session_token)
+        : null,
+    package_expires_at: extractStudentExpiry(row),
+    pending_packages: pendingPackages,
+    created_at: String(
+      row.created_at || row.registered_at || row.inserted_at || row.updated_at || ''
+    ),
+  };
+}
+
+function pickExistingColumns(
+  sampleRow: Record<string, unknown> | null,
+  preferred: Array<[string, unknown]>,
+  fallback: Record<string, unknown>
+): Record<string, unknown> {
+  if (!sampleRow) return fallback;
+  const keys = new Set(Object.keys(sampleRow));
+  const out: Record<string, unknown> = {};
+  for (const [col, val] of preferred) {
+    if (keys.has(col)) out[col] = val;
+  }
+  return Object.keys(out).length > 0 ? out : {};
 }
 
 function escapeHtmlTg(str: unknown): string {
@@ -1506,16 +1624,7 @@ export function createApiApp() {
         .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
       const normalizedStudents = (studentsRes.error ? [] : studentsRes.data || []).map(
-        (s) => {
-          const rec = s as Record<string, unknown>;
-          return {
-            ...rec,
-            created_at: String(rec.created_at || rec.inserted_at || ''),
-            package_expires_at: rec.package_expires_at
-              ? String(rec.package_expires_at)
-              : null,
-          };
-        }
+        (s) => normalizeStudentRow(s as Record<string, unknown>)
       );
 
       const normalizedContents = (contentsRes.error ? [] : contentsRes.data || []).map(
@@ -1794,18 +1903,7 @@ export function createApiApp() {
       );
 
       const normalizedStudents = (studentsRes.error ? [] : studentsRes.data || []).map(
-        (s) => {
-          const rec = s as Record<string, unknown>;
-          return {
-            grade:
-              rec.grade !== undefined && rec.grade !== null ? Number(rec.grade) : null,
-            stream: rec.stream ? String(rec.stream) : null,
-            package_expires_at: rec.package_expires_at
-              ? String(rec.package_expires_at)
-              : null,
-            created_at: String(rec.created_at || rec.inserted_at || ''),
-          };
-        }
+        (s) => normalizeStudentRow(s as Record<string, unknown>)
       );
 
       const normalizedContents = (contentsRes.error ? [] : contentsRes.data || []).map(
@@ -2335,33 +2433,29 @@ export function createApiApp() {
     }
 
     try {
-      let query = supabase
+      const {data, error} = await supabase
         .from('students')
-        .select(
-          'id, full_name, phone_number, grade, stream, is_active, active_device_id, active_session_token, package_expires_at, pending_packages, created_at'
-        )
-        .order('created_at', {ascending: false})
-        .limit(300);
+        .select('*')
+        .limit(500);
 
-      if (grade !== 'all' && /^\d+$/.test(grade)) {
-        query = query.eq('grade', Number(grade));
-      }
-      if (stream !== 'all') {
-        query = query.ilike('stream', stream);
-      }
-      if (status === 'active') {
-        query = query.eq('is_active', true);
-      } else if (status === 'suspended') {
-        query = query.eq('is_active', false);
-      }
-
-      const {data, error} = await query;
       if (error) throw error;
 
-      const items = (data || []).filter((s) => {
-        if (!q) return true;
-        return `${s.full_name || ''} ${s.phone_number || ''}`.toLowerCase().includes(q);
-      });
+      const items = (data || [])
+        .map((row) => normalizeStudentRow(row as Record<string, unknown>))
+        .filter((s) => {
+          if (grade !== 'all' && String(s.grade ?? '') !== grade) return false;
+          if (
+            stream !== 'all' &&
+            (s.stream || '').toLowerCase() !== stream.toLowerCase()
+          ) {
+            return false;
+          }
+          if (status === 'active' && !s.is_active) return false;
+          if (status === 'suspended' && s.is_active) return false;
+          if (!q) return true;
+          return `${s.full_name || ''} ${s.phone_number || ''}`.toLowerCase().includes(q);
+        })
+        .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
 
       res.json({configured: true, demoMode: false, items});
     } catch (err) {
@@ -2395,14 +2489,42 @@ export function createApiApp() {
       }
 
       try {
+        const existing = await supabase
+          .from('students')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+        if (existing.error) throw existing.error;
+        if (!existing.data) {
+          res.status(404).json({error: 'Student not found.'});
+          return;
+        }
+        const patch = pickExistingColumns(
+          existing.data as Record<string, unknown>,
+          [
+            ['active_session_token', null],
+            ['session_token', null],
+            ['active_device_id', null],
+            ['device_id', null],
+            ['bound_device_id', null],
+          ],
+          {active_session_token: null, active_device_id: null}
+        );
+        if (Object.keys(patch).length === 0) {
+          res.status(400).json({
+            error:
+              'Your students table does not have active_device_id or active_session_token columns yet.',
+          });
+          return;
+        }
         const {data, error} = await supabase
           .from('students')
-          .update({active_session_token: null, active_device_id: null})
+          .update(patch)
           .eq('id', id)
           .select()
           .single();
         if (error) throw error;
-        res.json({ok: true, student: data});
+        res.json({ok: true, student: normalizeStudentRow(data as Record<string, unknown>)});
       } catch (err) {
         const msg =
           formatServerError(err, 'Failed to reset device lock.');
@@ -2453,14 +2575,43 @@ export function createApiApp() {
       }
 
       try {
+        const existing = await supabase
+          .from('students')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+        if (existing.error) throw existing.error;
+        if (!existing.data) {
+          res.status(404).json({error: 'Student not found.'});
+          return;
+        }
+        const expiryCandidates: Array<[string, unknown]> = [
+          ['package_expires_at', targetExpiresAt],
+          ['subscription_expires_at', targetExpiresAt],
+          ['access_expires_at', targetExpiresAt],
+          ['plan_expires_at', targetExpiresAt],
+          ['expires_at', targetExpiresAt],
+          ['expiry_date', targetExpiresAt],
+          ['paid_until', targetExpiresAt],
+          ['premium_until', targetExpiresAt],
+        ];
+        const rowKeys = new Set(Object.keys(existing.data as Record<string, unknown>));
+        const match = expiryCandidates.find(([col]) => rowKeys.has(col));
+        if (!match) {
+          res.status(400).json({
+            error:
+              'Your students table is missing package_expires_at. Run supabase_fix_permissions.sql in Supabase SQL Editor to add it.',
+          });
+          return;
+        }
         const {data, error} = await supabase
           .from('students')
-          .update({package_expires_at: targetExpiresAt})
+          .update({[match[0]]: match[1]})
           .eq('id', id)
           .select()
           .single();
         if (error) throw error;
-        res.json({ok: true, student: data});
+        res.json({ok: true, student: normalizeStudentRow(data as Record<string, unknown>)});
       } catch (err) {
         const msg =
           formatServerError(err, 'Failed to grant package.');
@@ -2494,14 +2645,35 @@ export function createApiApp() {
       }
 
       try {
+        const existing = await supabase
+          .from('students')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+        if (existing.error) throw existing.error;
+        if (!existing.data) {
+          res.status(404).json({error: 'Student not found.'});
+          return;
+        }
+        const rowKeys = new Set(Object.keys(existing.data as Record<string, unknown>));
+        const patch: Record<string, unknown> = {};
+        if (rowKeys.has('is_active')) patch.is_active = isActive;
+        else if (rowKeys.has('status')) patch.status = isActive ? 'active' : 'suspended';
+        else {
+          res.status(400).json({
+            error:
+              'Your students table does not have an is_active or status column yet.',
+          });
+          return;
+        }
         const {data, error} = await supabase
           .from('students')
-          .update({is_active: isActive})
+          .update(patch)
           .eq('id', id)
           .select()
           .single();
         if (error) throw error;
-        res.json({ok: true, student: data});
+        res.json({ok: true, student: normalizeStudentRow(data as Record<string, unknown>)});
       } catch (err) {
         const msg =
           formatServerError(err, 'Failed to update student status.');
@@ -2835,9 +3007,7 @@ export function createApiApp() {
         const {data: progressData, error: progressErr} = await supabase
           .from('student_progress')
           .select('*')
-          .order('score_percentage', {ascending: false})
-          .order('time_spent_seconds', {ascending: true})
-          .limit(300);
+          .limit(500);
 
         if (progressErr) throw progressErr;
 
@@ -2853,14 +3023,15 @@ export function createApiApp() {
         if (studentIds.length > 0) {
           const {data: studentRows} = await supabase
             .from('students')
-            .select('id, full_name, phone_number, stream, grade')
+            .select('*')
             .in('id', studentIds);
-          for (const s of studentRows || []) {
-            studentMap.set(String(s.id), {
-              full_name: s.full_name || 'Student',
-              phone_number: s.phone_number || '',
-              stream: s.stream || null,
-              grade: s.grade ?? null,
+          for (const rawS of studentRows || []) {
+            const s = normalizeStudentRow(rawS as Record<string, unknown>);
+            studentMap.set(s.id, {
+              full_name: s.full_name,
+              phone_number: s.phone_number,
+              stream: s.stream,
+              grade: s.grade,
             });
           }
         }
@@ -2884,6 +3055,11 @@ export function createApiApp() {
               created_at: String(row.created_at || ''),
             };
           })
+          .sort(
+            (a, b) =>
+              b.score_percentage - a.score_percentage ||
+              a.time_spent_seconds - b.time_spent_seconds
+          )
           .filter((item) => {
             if (stream !== 'all' && (item.stream || '').toLowerCase() !== stream.toLowerCase()) {
               return false;
