@@ -56,11 +56,13 @@ export interface AuthStatus {
   isClaimed: boolean;
   demoMode: boolean;
   emailConfigured: boolean;
+  emailProvider?: 'gmail' | 'resend' | null;
   integrations: {
     supabase: boolean;
     telegram: boolean;
     huggingface: boolean;
     email: boolean;
+    emailProvider?: 'gmail' | 'resend' | null;
   };
 }
 

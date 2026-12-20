@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import nodemailer from 'nodemailer';
 import type {AdminRole, AdminTab} from '../src/types/admin.ts';
 
 export interface StoredAdminUser {
@@ -223,6 +224,50 @@ export function createInitialSampleTeam(): {
   };
 }
 
+export function getEmailProvider(): 'gmail' | 'resend' | null {
+  const gmailUser = (process.env.GMAIL_USER || process.env.SMTP_USER || '').trim();
+  const gmailPass = (process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS || '').replace(/\s+/g, '');
+  if (gmailUser && gmailPass) return 'gmail';
+
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const fromEmail = (process.env.INVITE_FROM_EMAIL || '').trim();
+  if (resendKey && fromEmail) return 'resend';
+
+  return null;
+}
+
+function getGmailCredentials(): {user: string; pass: string; host: string; port: number} | null {
+  const user = (process.env.GMAIL_USER || process.env.SMTP_USER || '').trim();
+  const pass = (process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS || '').replace(/\s+/g, '');
+  if (!user || !pass) return null;
+  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const port = Number(process.env.SMTP_PORT || 465) || 465;
+  return {user, pass, host, port};
+}
+
+function createSmtpTransporter(creds: {user: string; pass: string; host: string; port: number}) {
+  return nodemailer.createTransport({
+    host: creds.host,
+    port: creds.port,
+    secure: creds.port === 465,
+    auth: {
+      user: creds.user,
+      pass: creds.pass,
+    },
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+  });
+}
+
+function escapeHtmlEmail(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export async function sendInvitationEmail(params: {
   toEmail: string;
   toName: string;
@@ -230,69 +275,143 @@ export async function sendInvitationEmail(params: {
   workScope: string | null;
   inviteLink: string;
   invitedBy: string;
-}): Promise<{sent: boolean; reason?: string}> {
-  const apiKey = (process.env.RESEND_API_KEY || '').trim();
-  const fromEmail = (process.env.INVITE_FROM_EMAIL || '').trim();
-  if (!apiKey || !fromEmail) {
-    return {
-      sent: false,
-      reason: 'Email API not configured — copy and send the one-time invite link manually.',
-    };
-  }
-
-  const escapeHtml = (s: string) =>
-    s
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+}): Promise<{sent: boolean; provider?: 'gmail' | 'resend'; reason?: string}> {
+  const gmailCreds = getGmailCredentials();
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const resendFrom = (process.env.INVITE_FROM_EMAIL || '').trim();
 
   const html = `
-    <div style="font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
+    <div style="font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;background:#ffffff;">
       <h2 style="margin:0 0 12px;color:#0f172a;">You're invited to Ethio Concept Admin</h2>
       <p style="color:#334155;font-size:14px;line-height:1.6;">
-        Hello ${escapeHtml(params.toName)},<br/><br/>
-        <strong>${escapeHtml(params.invitedBy)}</strong> has invited you as <strong>${escapeHtml(params.roleLabel)}</strong>.
-        ${params.workScope ? `<br/>Assigned scope: <em>${escapeHtml(params.workScope)}</em>` : ''}
+        Hello ${escapeHtmlEmail(params.toName)},<br/><br/>
+        <strong>${escapeHtmlEmail(params.invitedBy)}</strong> has invited you as <strong>${escapeHtmlEmail(params.roleLabel)}</strong>.
+        ${params.workScope ? `<br/>Assigned scope: <em>${escapeHtmlEmail(params.workScope)}</em>` : ''}
       </p>
       <div style="margin:24px 0;">
-        <a href="${escapeHtml(params.inviteLink)}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;font-size:14px;">
+        <a href="${escapeHtmlEmail(params.inviteLink)}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;font-size:14px;">
           Create Password &amp; Open Dashboard
         </a>
       </div>
+      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;margin-bottom:14px;">
+        <p style="margin:0;color:#334155;font-size:12px;line-height:1.5;">
+          <strong>One-time link:</strong> This link works <strong>once only</strong>. The instant you create your password, it expires permanently and cannot be reused (it also expires automatically in 24 hours if unused).
+        </p>
+      </div>
       <p style="color:#64748b;font-size:12px;line-height:1.5;">
-        This single-use link expires in 72 hours. If the button doesn't work, copy this URL:<br/>
-        <span style="word-break:break-all;font-family:monospace;">${escapeHtml(params.inviteLink)}</span>
+        If the button doesn't work, copy this URL:<br/>
+        <span style="word-break:break-all;font-family:monospace;">${escapeHtmlEmail(params.inviteLink)}</span>
       </p>
     </div>
   `;
 
-  try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: fromEmail,
-        to: [params.toEmail],
+  const text = [
+    `Hello ${params.toName},`,
+    '',
+    `${params.invitedBy} invited you to Ethio Concept Admin as ${params.roleLabel}.`,
+    params.workScope ? `Assigned scope: ${params.workScope}` : '',
+    '',
+    `Create your password using this ONE-TIME link (expires immediately after use, or in 24 hours):`,
+    params.inviteLink,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  // 1. Primary: Gmail SMTP (App Password)
+  if (gmailCreds) {
+    try {
+      const transporter = createSmtpTransporter(gmailCreds);
+      await transporter.sendMail({
+        from: `"Ethio Concept Admin" <${gmailCreds.user}>`,
+        to: params.toEmail,
         subject: `Invitation: Ethio Concept Admin (${params.roleLabel})`,
+        text,
         html,
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) {
+      });
+      return {sent: true, provider: 'gmail'};
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SMTP error';
       return {
         sent: false,
-        reason: `Email delivery failed (${res.status}). Share the invite link manually.`,
+        provider: 'gmail',
+        reason: `Gmail SMTP error: ${msg}. Double-check GMAIL_USER and your 16-character GMAIL_APP_PASSWORD.`,
       };
     }
-    return {sent: true};
-  } catch {
-    return {
-      sent: false,
-      reason: 'Email service unreachable. Share the invite link manually.',
-    };
   }
+
+  // 2. Optional Fallback: Resend API
+  if (resendKey && resendFrom) {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: resendFrom,
+          to: [params.toEmail],
+          subject: `Invitation: Ethio Concept Admin (${params.roleLabel})`,
+          html,
+          text,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) {
+        return {
+          sent: false,
+          provider: 'resend',
+          reason: `Email delivery failed (${res.status}). Share the invite link manually.`,
+        };
+      }
+      return {sent: true, provider: 'resend'};
+    } catch {
+      return {
+        sent: false,
+        provider: 'resend',
+        reason: 'Email service unreachable. Share the invite link manually.',
+      };
+    }
+  }
+
+  return {
+    sent: false,
+    reason:
+      'Gmail SMTP not configured yet (add GMAIL_USER and GMAIL_APP_PASSWORD in Vercel). Copy and send the one-time link manually.',
+  };
+}
+
+export async function sendTestEmail(params: {
+  toEmail: string;
+  actorName: string;
+}): Promise<{sent: boolean; provider?: 'gmail' | 'resend'; error?: string}> {
+  const gmailCreds = getGmailCredentials();
+  if (gmailCreds) {
+    try {
+      const transporter = createSmtpTransporter(gmailCreds);
+      await transporter.sendMail({
+        from: `"Ethio Concept Admin" <${gmailCreds.user}>`,
+        to: params.toEmail,
+        subject: 'Gmail SMTP Test — Ethio Concept Admin',
+        text: `Success! Your Gmail SMTP configuration works. Triggered by ${params.actorName} at ${new Date().toISOString()}.`,
+        html: `<div style="font-family:system-ui,sans-serif;max-width:480px;padding:20px;border:1px solid #e2e8f0;border-radius:12px;"><h3 style="margin:0 0 8px;color:#059669;">Gmail SMTP Connected</h3><p style="font-size:14px;color:#334155;line-height:1.6;">Your Ethio Concept Admin Dashboard can now send one-time team invitations directly from <strong>${escapeHtmlEmail(gmailCreds.user)}</strong>.</p></div>`,
+      });
+      return {sent: true, provider: 'gmail'};
+    } catch (err) {
+      return {
+        sent: false,
+        provider: 'gmail',
+        error:
+          err instanceof Error
+            ? `Gmail SMTP error: ${err.message}`
+            : 'Failed to send test email via Gmail SMTP.',
+      };
+    }
+  }
+
+  return {
+    sent: false,
+    error:
+      'Add GMAIL_USER and GMAIL_APP_PASSWORD (16-character Google App Password) in Vercel Environment Variables and Redeploy.',
+  };
 }

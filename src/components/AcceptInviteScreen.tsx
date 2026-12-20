@@ -180,7 +180,7 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
                 Welcome, {invite.full_name}
               </h1>
               <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Create your new password to activate your admin dashboard account.
+                Create your new password to activate your account. This one-time link expires immediately after submission.
               </p>
 
               {/* Assignment Summary */}

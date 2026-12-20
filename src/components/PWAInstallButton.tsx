@@ -5,6 +5,7 @@ import {usePWAInstall} from '../hooks/usePWAInstall';
 interface PWAInstallButtonProps {
   compact?: boolean;
   label?: string;
+  showInstalledLabel?: boolean;
 }
 
 export const InstallGuideModal: React.FC<{
@@ -104,12 +105,18 @@ export const InstallGuideModal: React.FC<{
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   compact = false,
   label,
+  showInstalledLabel = false,
 }) => {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
   if (isInstalled) {
-    return null;
+    if (!showInstalledLabel) return null;
+    return (
+      <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
+        Installed
+      </span>
+    );
   }
 
   const handleClick = async () => {

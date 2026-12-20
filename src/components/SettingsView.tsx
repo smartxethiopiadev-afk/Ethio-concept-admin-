@@ -57,12 +57,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         : 'Optional token for private dataset verification',
     },
     {
-      name: 'Invitation Email Service',
-      env: 'RESEND_API_KEY + INVITE_FROM_EMAIL',
+      name: 'Invitation Email Service (Gmail SMTP)',
+      env: 'GMAIL_USER + GMAIL_APP_PASSWORD',
       ready: authStatus.integrations.email,
       detail: authStatus.integrations.email
-        ? 'Sending automated email invite links via Resend'
-        : 'Optional — without Resend, copyable one-time invite links are generated manually',
+        ? authStatus.integrations.emailProvider === 'gmail'
+          ? 'Sending one-time invite links directly via Gmail SMTP'
+          : 'Sending one-time invite links via Resend fallback'
+        : 'Add your Gmail & 16-char Google App Password in Vercel to send from the dashboard (manual links always work)',
     },
   ];
 
@@ -125,16 +127,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             type="button"
             onClick={onToggleTheme}
-            className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
           >
             {theme === 'dark' ? (
               <>
-                <Sun className="w-4 h-4" />
+                <Sun className="w-4 h-4 shrink-0" />
                 <span>Light Mode</span>
               </>
             ) : (
               <>
-                <Moon className="w-4 h-4" />
+                <Moon className="w-4 h-4 shrink-0" />
                 <span>Dark Mode</span>
               </>
             )}
@@ -142,7 +144,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
-          <div>
+          <div className="min-w-0">
             <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Install Mobile / Desktop App
             </div>
@@ -150,7 +152,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Run EthioAdmin as a standalone PWA with offline shell caching
             </div>
           </div>
-          <PWAInstallButton />
+          <PWAInstallButton showInstalledLabel />
         </div>
 
         <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
@@ -159,7 +161,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Administrator Session
             </div>
             {currentUser ? (
-              <div className="text-xs text-slate-500 dark:text-slate-400 space-y-0.5">
+              <div className="text-xs text-slate-500 dark:text-slate-400 space-y-0.5 break-words">
                 <div>
                   <strong className="font-medium text-slate-700 dark:text-slate-200">
                     {currentUser.fullName}
@@ -182,9 +184,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             type="button"
             onClick={onSignOut}
-            className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-lg border border-red-300 dark:border-red-900 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-lg border border-red-300 dark:border-red-900 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 whitespace-nowrap shrink-0"
           >
-            <LogOut className="w-4 h-4" />
+            <LogOut className="w-4 h-4 shrink-0" />
             <span>Sign Out</span>
           </button>
         </div>

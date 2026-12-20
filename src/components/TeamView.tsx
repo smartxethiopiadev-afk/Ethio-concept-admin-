@@ -25,6 +25,7 @@ interface TeamResponse {
   storage: 'supabase' | 'memory';
   needsSqlMigration: boolean;
   emailConfigured: boolean;
+  emailProvider?: 'gmail' | 'resend' | null;
   members: AdminMember[];
   invites: AdminInvite[];
 }
@@ -97,6 +98,36 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
   const [editError, setEditError] = useState<string | null>(null);
 
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [testEmailResult, setTestEmailResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const handleTestEmail = async () => {
+    setTestingEmail(true);
+    setTestEmailResult(null);
+    try {
+      const res = await apiRequest<{ok: boolean; toEmail: string; provider: string}>(
+        '/api/team/test-email',
+        {method: 'POST', body: JSON.stringify({})}
+      );
+      setTestEmailResult({
+        ok: true,
+        message: `Test email sent to ${res.toEmail} via ${
+          res.provider === 'gmail' ? 'Gmail SMTP' : res.provider
+        }.`,
+      });
+    } catch (err) {
+      setTestEmailResult({
+        ok: false,
+        message:
+          err instanceof Error ? err.message : 'Unable to send test email.',
+      });
+    } finally {
+      setTestingEmail(false);
+    }
+  };
 
   const loadTeam = useCallback(async () => {
     setLoading(true);
@@ -339,21 +370,57 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
         </div>
       )}
 
-      {/* Email Provider Notice */}
-      {data && !data.emailConfigured && (
+      {/* Email Provider Notice / Gmail SMTP Ready */}
+      {data && !data.emailConfigured ? (
         <div className="flex items-start gap-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/70 p-3.5 text-xs text-sky-900 dark:text-sky-200">
           <Mail className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
           <div className="leading-relaxed">
-            <strong>Manual invite link mode (optional email):</strong> To send emails
-            automatically, create a free key at{' '}
-            <span className="font-mono">resend.com</span> and add{' '}
-            <span className="font-mono">RESEND_API_KEY</span> (starts with{' '}
-            <span className="font-mono">re_...</span>) and{' '}
-            <span className="font-mono">INVITE_FROM_EMAIL</span> (e.g.{' '}
-            <span className="font-mono">onboarding@resend.dev</span> or your verified
-            domain) in Vercel Environment Variables. Without it, copyable one-time
-            links still work 100%.
+            <strong>Gmail SMTP setup (send invites directly):</strong> Add{' '}
+            <span className="font-mono">GMAIL_USER</span> (your Gmail) and{' '}
+            <span className="font-mono">GMAIL_APP_PASSWORD</span> (16-char Google App
+            Password from Google Account → Security → 2-Step Verification → App
+            passwords) in Vercel Environment Variables and Redeploy. Until then,
+            one-time invite links are still generated for manual sharing.
           </div>
+        </div>
+      ) : (
+        data && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/70 p-3.5 text-xs text-emerald-900 dark:text-emerald-200">
+            <div className="flex items-start sm:items-center gap-2.5">
+              <Mail className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+              <div className="leading-relaxed">
+                <strong>
+                  {data.emailProvider === 'gmail'
+                    ? 'Gmail SMTP Active:'
+                    : 'Email Sending Active:'}
+                </strong>{' '}
+                Invitations are sent straight from the dashboard. Every link works{' '}
+                <strong>once only</strong> and expires immediately after password
+                creation.
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={testingEmail}
+              onClick={handleTestEmail}
+              className="min-h-[36px] px-3 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-950 disabled:opacity-60 whitespace-nowrap shrink-0 self-start sm:self-auto"
+            >
+              {testingEmail ? 'Sending...' : 'Send Test Email'}
+            </button>
+          </div>
+        )
+      )}
+
+      {testEmailResult && (
+        <div
+          role={testEmailResult.ok ? 'status' : 'alert'}
+          className={`rounded-xl border p-3.5 text-xs ${
+            testEmailResult.ok
+              ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+              : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+          }`}
+        >
+          {testEmailResult.message}
         </div>
       )}
 
@@ -566,13 +633,17 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
                           displayStatus
                         )}`}
                       >
-                        {displayStatus}
+                        {displayStatus === 'accepted'
+                          ? 'Used & Expired'
+                          : displayStatus}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">
                         {displayStatus === 'accepted' && inv.accepted_at
                           ? `Joined ${formatDateTime(inv.accepted_at)}`
-                          : `Expires ${formatDateTime(inv.expires_at)}`}
+                          : displayStatus === 'revoked'
+                            ? 'Revoked'
+                            : `Expires ${formatDateTime(inv.expires_at)}`}
                       </span>
                     </div>
                     {inv.work_scope && (
@@ -607,7 +678,7 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
         title={createdInvite ? 'Invitation Link Ready' : 'Invite Team Member'}
         subtitle={
           createdInvite
-            ? `One-time 72-hour password setup link for ${createdInvite.email}`
+            ? `One-time link for ${createdInvite.email} — expires right after use (max 24h)`
             : 'Assign a role and choose which modules this person can access'
         }
         maxWidthClass="md:max-w-xl"
@@ -665,8 +736,9 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
                 </button>
               </div>
               <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                This link works once and expires in 72 hours. Only its secure
-                hash is stored on the server.
+                This link works strictly once — the instant they create their
+                password it expires permanently (or after 24 hours if unused). Only
+                its secure hash is stored on the server.
               </p>
             </div>
 

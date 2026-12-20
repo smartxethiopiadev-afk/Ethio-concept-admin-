@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -97,6 +97,7 @@ export default function App() {
   const [installDismissed, setInstallDismissed] = useState(false);
   const [resettingDemo, setResettingDemo] = useState(false);
   const [demoRefreshKey, setDemoRefreshKey] = useState(0);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
 
   // Auto-open Install App modal right when the website loads (unless already installed, dismissed this visit, or accepting an invite)
   useEffect(() => {
@@ -231,6 +232,9 @@ export default function App() {
       }
       setActiveTab(tab);
       setMenuOpen(false);
+      if (mainScrollRef.current) {
+        mainScrollRef.current.scrollTo({top: 0, behavior: 'instant' as ScrollBehavior});
+      }
       window.scrollTo({top: 0, behavior: 'instant' as ScrollBehavior});
     },
     [canAccessTab]
@@ -289,14 +293,14 @@ export default function App() {
       <div
         className={
           phoneMode
-            ? 'min-h-dvh bg-slate-200 dark:bg-slate-950 flex justify-center'
+            ? 'phone-mode-backdrop fixed inset-0 h-dvh w-full flex justify-center overflow-hidden'
             : 'min-h-dvh'
         }
       >
         <div
           className={
             phoneMode
-              ? 'phone-mode-shell w-full max-w-[430px] min-h-dvh bg-slate-50 dark:bg-slate-950 sm:border-x sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl overflow-hidden'
+              ? 'phone-mode-shell w-full h-full flex flex-col bg-slate-50 dark:bg-slate-950 overflow-y-auto overscroll-contain'
               : 'min-h-dvh'
           }
         >
@@ -324,14 +328,14 @@ export default function App() {
         <div
           className={
             phoneMode
-              ? 'min-h-dvh bg-slate-200 dark:bg-slate-950 flex justify-center'
+              ? 'phone-mode-backdrop fixed inset-0 h-dvh w-full flex justify-center overflow-hidden'
               : 'min-h-dvh'
           }
         >
           <div
             className={
               phoneMode
-                ? 'phone-mode-shell w-full max-w-[430px] min-h-dvh bg-slate-50 dark:bg-slate-950 sm:border-x sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl overflow-hidden'
+                ? 'phone-mode-shell w-full h-full flex flex-col bg-slate-50 dark:bg-slate-950 overflow-y-auto overscroll-contain'
                 : 'min-h-dvh'
             }
           >
@@ -356,19 +360,23 @@ export default function App() {
     <div
       className={
         phoneMode
-          ? 'min-h-dvh bg-slate-200/70 dark:bg-black/80 flex justify-center'
+          ? 'phone-mode-backdrop fixed inset-0 h-dvh w-full flex justify-center overflow-hidden'
           : 'min-h-dvh flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
       }
     >
       <div
         className={
           phoneMode
-            ? 'phone-mode-shell w-full max-w-[430px] min-h-dvh flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 sm:border-x sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl relative'
+            ? 'phone-mode-shell w-full h-full flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative'
             : 'flex-1 flex flex-col'
         }
       >
-      {/* Unified Top Bar (Simplified Mobile App Bar in Phone Mode, Full Top Menu Bar in Standard Mode) */}
-      <header className="sticky top-0 z-40 pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+      {/* Unified Top Bar (Pinned Mobile App Bar in Phone Mode, Full Top Menu Bar in Standard Mode) */}
+      <header
+        className={`${
+          phoneMode ? 'shrink-0 z-40' : 'sticky top-0 z-40'
+        } pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800`}
+      >
         <div
           className={`h-14 flex items-center justify-between gap-3 ${
             phoneMode ? 'px-3.5' : 'max-w-7xl mx-auto px-4 sm:px-6'
@@ -501,9 +509,10 @@ export default function App() {
 
       {/* Main Content */}
       <main
+        ref={mainScrollRef}
         className={
           phoneMode
-            ? 'flex-1 w-full px-3.5 py-4 pb-6 space-y-4'
+            ? 'flex-1 min-h-0 overflow-y-auto overscroll-contain w-full px-4 py-4 pb-6 space-y-4'
             : 'flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5'
         }
       >
@@ -577,11 +586,11 @@ export default function App() {
         </div>
       </main>
 
-      {/* Native Mobile App Bottom Tab Bar (Shown only when "Use as a Phone" mode is ON) */}
+      {/* Native Mobile App Bottom Tab Bar (Pinned flush at bottom in Phone Mode) */}
       {phoneMode && (
         <nav
           aria-label="Mobile app navigation"
-          className="sticky bottom-0 z-40 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-lg border-t border-slate-200/90 dark:border-slate-800 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
+          className="shrink-0 z-40 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-lg border-t border-slate-200/90 dark:border-slate-800 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
         >
           <div className="grid grid-cols-5 h-[68px] px-1">
             {phoneBottomItems.map((item) => {

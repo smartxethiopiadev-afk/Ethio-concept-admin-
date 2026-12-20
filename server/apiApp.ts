@@ -15,6 +15,7 @@ import {
   createInitialSampleTeam,
   defaultModulesForRole,
   generateInviteToken,
+  getEmailProvider,
   hashInviteToken,
   hashPassword,
   isValidEmail,
@@ -22,6 +23,7 @@ import {
   sanitizeInvite,
   sanitizeModules,
   sendInvitationEmail,
+  sendTestEmail,
   verifyPasswordHash,
   type StoredAdminInvite,
   type StoredAdminUser,
@@ -51,7 +53,7 @@ function getSessionSecret(): string {
 }
 
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
+const INVITE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours max (expires immediately after first use)
 
 // In-memory first-run claimed password hash (used only when ADMIN_SECRET_PASSWORD is unset)
 let claimedCredential: {salt: string; hash: string} | null = null;
@@ -110,15 +112,13 @@ function getIntegrationsStatus() {
   const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const hfToken = (process.env.HF_TOKEN || '').trim();
-  const emailReady = Boolean(
-    (process.env.RESEND_API_KEY || '').trim() &&
-      (process.env.INVITE_FROM_EMAIL || '').trim()
-  );
+  const emailProvider = getEmailProvider();
   return {
     supabase: Boolean(supabaseUrl && supabaseKey),
     telegram: Boolean(tgToken),
     huggingface: Boolean(hfToken),
-    email: emailReady,
+    email: Boolean(emailProvider),
+    emailProvider,
   };
 }
 
@@ -1126,15 +1126,37 @@ export function createApiApp() {
 
     if (usingSupabase && supabase) {
       try {
+        // Atomically claim & immediately expire the one-time invite BEFORE creating the account
+        // so concurrent/repeated requests can NEVER reuse the same link.
+        const originalExpiresAt = invite.expires_at;
+        const {data: claimed, error: claimErr} = await supabase
+          .from('admin_invites')
+          .update({status: 'accepted', accepted_at: nowIso, expires_at: nowIso})
+          .eq('id', invite.id)
+          .eq('status', 'pending')
+          .gt('expires_at', nowIso)
+          .select()
+          .maybeSingle();
+        if (claimErr) throw claimErr;
+        if (!claimed) {
+          res.status(410).json({
+            error:
+              'This one-time invitation link has already been used and is now expired.',
+          });
+          return;
+        }
+
         const {error: upsertErr} = await supabase
           .from('admin_users')
           .upsert(newUser, {onConflict: 'email'});
-        if (upsertErr) throw upsertErr;
-        const {error: invErr} = await supabase
-          .from('admin_invites')
-          .update({status: 'accepted', accepted_at: nowIso})
-          .eq('id', invite.id);
-        if (invErr) throw invErr;
+        if (upsertErr) {
+          // Roll back invite if account creation failed unexpectedly
+          await supabase
+            .from('admin_invites')
+            .update({status: 'pending', accepted_at: null, expires_at: originalExpiresAt})
+            .eq('id', invite.id);
+          throw upsertErr;
+        }
       } catch (err) {
         res.status(502).json({
           error: formatServerError(err, 'Failed to activate account.'),
@@ -1151,8 +1173,10 @@ export function createApiApp() {
       } else {
         sampleTeamUsers.unshift(newUser);
       }
+      // Permanently burn & expire the link the instant it is used
       invite.status = 'accepted';
       invite.accepted_at = nowIso;
+      invite.expires_at = nowIso;
     }
 
     const sessionUser: AdminSessionUser = {
@@ -1208,6 +1232,7 @@ export function createApiApp() {
               storage: 'supabase',
               needsSqlMigration: false,
               emailConfigured: integrations.email,
+              emailProvider: integrations.emailProvider,
               members: (usersRes.data || []).map((u) =>
                 sanitizeAdminUser(u as StoredAdminUser)
               ),
@@ -1229,6 +1254,7 @@ export function createApiApp() {
         storage: 'memory',
         needsSqlMigration: dbFallback,
         emailConfigured: integrations.email,
+        emailProvider: integrations.emailProvider,
         members: sampleTeamUsers.map(sanitizeAdminUser),
         invites: sampleTeamInvites.map(sanitizeInvite),
       });
@@ -1289,6 +1315,13 @@ export function createApiApp() {
 
       if (supabase) {
         try {
+          // Immediately revoke & expire any older pending invite links for the same email
+          await supabase
+            .from('admin_invites')
+            .update({status: 'revoked', expires_at: nowIso})
+            .eq('email', email)
+            .eq('status', 'pending');
+
           const {error} = await supabase.from('admin_invites').insert(newInvite);
           if (error) {
             if (!isMissingTableError(error)) throw error;
@@ -1304,6 +1337,12 @@ export function createApiApp() {
       }
 
       if (!persisted) {
+        for (const oldInv of sampleTeamInvites) {
+          if (oldInv.email.toLowerCase() === email && oldInv.status === 'pending') {
+            oldInv.status = 'revoked';
+            oldInv.expires_at = nowIso;
+          }
+        }
         sampleTeamInvites.unshift(newInvite);
       }
 
@@ -1331,9 +1370,36 @@ export function createApiApp() {
         invite: sanitizeInvite(newInvite),
         inviteLink,
         emailSent: emailResult.sent,
+        emailProvider: emailResult.provider || null,
         emailNote: emailResult.reason || null,
         storage: persisted ? 'supabase' : 'memory',
       });
+    }
+  );
+
+  // Super Admin: Test Gmail SMTP configuration without exposing any secret to the UI
+  app.post(
+    '/api/team/test-email',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const actor = (req as AuthedRequest).adminUser!;
+      const rawTo =
+        typeof req.body?.toEmail === 'string' ? req.body.toEmail.trim().toLowerCase() : '';
+      const toEmail = rawTo || actor.email;
+      if (!isValidEmail(toEmail)) {
+        res.status(400).json({error: 'Enter a valid recipient email address.'});
+        return;
+      }
+      const result = await sendTestEmail({
+        toEmail,
+        actorName: actor.fullName || actor.email,
+      });
+      if (!result.sent) {
+        res.status(400).json({error: result.error || 'Email test failed.'});
+        return;
+      }
+      res.json({ok: true, toEmail, provider: result.provider || 'gmail'});
     }
   );
 
@@ -1348,12 +1414,13 @@ export function createApiApp() {
         return;
       }
 
+      const nowIso = new Date().toISOString();
       const supabase = getSupabase();
       if (supabase) {
         try {
           const {error} = await supabase
             .from('admin_invites')
-            .update({status: 'revoked'})
+            .update({status: 'revoked', expires_at: nowIso})
             .eq('id', id);
           if (error && !isMissingTableError(error)) throw error;
         } catch (err) {
@@ -1365,7 +1432,10 @@ export function createApiApp() {
       }
 
       const mem = sampleTeamInvites.find((i) => i.id === id);
-      if (mem) mem.status = 'revoked';
+      if (mem) {
+        mem.status = 'revoked';
+        mem.expires_at = nowIso;
+      }
       res.json({ok: true});
     }
   );
