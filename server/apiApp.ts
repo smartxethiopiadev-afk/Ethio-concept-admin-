@@ -308,6 +308,67 @@ function parseQuestionCounts(description: string | null | undefined) {
   return null;
 }
 
+function formatPackageLabel(
+  packageType: unknown,
+  grade: unknown
+): string {
+  const raw = String(packageType ?? '').trim();
+  const p = raw.toLowerCase();
+  const g = grade ?? '';
+  if (p === 'pkg_all_grades' || p.includes('all_grades')) {
+    return 'All Grades VIP (9–12)';
+  }
+  if (p === 'pkg_exam_12') return 'Grade 12 Entrance Exam (All)';
+  if (p === 'pkg_exam_12_natural') return 'Grade 12 Exam (Natural)';
+  if (p === 'pkg_exam_12_social') return 'Grade 12 Exam (Social)';
+  if (p === 'pkg_note_all') return 'All Grades Short Notes';
+  if (p === 'pkg_quiz_all') return 'All Grades Quiz Bank';
+  if (p.endsWith('_note')) return `Short Note (${raw})`;
+  if (p.endsWith('_quiz')) return `Quiz Bank (${raw})`;
+  if (p.startsWith('pkg_grade_')) return `Grade ${g} Full Package`;
+  return raw || (g ? `Grade ${g} Package` : 'Package');
+}
+
+function normalizePaymentRow(row: Record<string, unknown>) {
+  const submittedAt = String(row.submitted_at || row.created_at || '');
+  const phone = String(row.user_phone || row.student_phone || '');
+  const amount = Number(row.amount_paid ?? row.amount ?? 0);
+  const pkgName = row.package_name
+    ? String(row.package_name)
+    : formatPackageLabel(row.package_type, row.grade);
+  return {
+    ...row,
+    id: String(row.id ?? ''),
+    student_id: row.student_id ? String(row.student_id) : null,
+    student_name: String(row.student_name || (phone ? `Student (${phone})` : 'Student')),
+    student_phone: phone,
+    grade: row.grade !== undefined && row.grade !== null ? Number(row.grade) : null,
+    stream: row.stream ? String(row.stream) : null,
+    amount: Number.isFinite(amount) ? amount : 0,
+    payment_method: row.payment_method ? String(row.payment_method) : null,
+    transaction_ref: row.transaction_ref ? String(row.transaction_ref) : null,
+    package_name: pkgName,
+    duration_minutes:
+      row.duration_minutes !== undefined && row.duration_minutes !== null
+        ? Number(row.duration_minutes)
+        : null,
+    status: String(row.status || 'pending'),
+    telegram_file_id: row.telegram_file_id ? String(row.telegram_file_id) : null,
+    receipt_image_url: row.receipt_image_url ? String(row.receipt_image_url) : null,
+    rejection_reason: row.rejection_reason
+      ? String(row.rejection_reason)
+      : row.status === 'rejected' && row.admin_notes
+        ? String(row.admin_notes)
+        : null,
+    created_at: submittedAt,
+    reviewed_at: row.reviewed_at
+      ? String(row.reviewed_at)
+      : row.updated_at
+        ? String(row.updated_at)
+        : null,
+  };
+}
+
 function isAllowedReceiptHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   if (
@@ -1243,10 +1304,7 @@ export function createApiApp() {
           .select('id, created_at, package_expires_at, is_active'),
         supabase
           .from('payment_submissions')
-          .select(
-            'id, student_id, student_name, student_phone, amount, status, created_at, reviewed_at, telegram_file_id, receipt_image_url, package_name, duration_minutes, payment_method, transaction_ref, grade, stream'
-          )
-          .order('created_at', {ascending: false}),
+          .select('*'),
         supabase
           .from('learning_contents')
           .select('id, content_type, is_active'),
@@ -1256,13 +1314,17 @@ export function createApiApp() {
       if (paymentsRes.error) throw paymentsRes.error;
       if (contentsRes.error) throw contentsRes.error;
 
+      const normalizedPayments = (paymentsRes.data || [])
+        .map((r) => normalizePaymentRow(r as Record<string, unknown>))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
       res.json({
         configured: true,
         demoMode: false,
         missing: [],
         ...computeSummary(
           studentsRes.data || [],
-          (paymentsRes.data || []) as unknown as Array<{
+          normalizedPayments as unknown as Array<{
             id: string;
             amount: number;
             status: string;
@@ -1491,9 +1553,7 @@ export function createApiApp() {
         supabase
           .from('students')
           .select('grade, stream, package_expires_at, created_at'),
-        supabase
-          .from('payment_submissions')
-          .select('amount, status, payment_method, created_at, reviewed_at'),
+        supabase.from('payment_submissions').select('*'),
         supabase.from('learning_contents').select('content_type, is_active'),
         supabase.from('student_progress').select('subject, score_percentage').limit(500),
       ]);
@@ -1502,12 +1562,16 @@ export function createApiApp() {
       if (paymentsRes.error) throw paymentsRes.error;
       if (contentsRes.error) throw contentsRes.error;
 
+      const normalizedPayments = (paymentsRes.data || []).map((r) =>
+        normalizePaymentRow(r as Record<string, unknown>)
+      );
+
       res.json({
         configured: true,
         demoMode: false,
         analytics: computeAnalytics(
           studentsRes.data || [],
-          paymentsRes.data || [],
+          normalizedPayments,
           contentsRes.data || [],
           progressRes.data || []
         ),
@@ -1558,8 +1622,7 @@ export function createApiApp() {
       let query = supabase
         .from('payment_submissions')
         .select('*')
-        .order('created_at', {ascending: false})
-        .limit(250);
+        .limit(300);
 
       if (status && status !== 'all') {
         query = query.eq('status', status);
@@ -1568,20 +1631,23 @@ export function createApiApp() {
       const {data, error} = await query;
       if (error) throw error;
 
-      const rows = (data || []).filter((item) => {
-        if (!q) return true;
-        const hay = [
-          item.student_name,
-          item.student_phone,
-          item.transaction_ref,
-          item.package_name,
-          item.payment_method,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        return hay.includes(q);
-      });
+      const rows = (data || [])
+        .map((r) => normalizePaymentRow(r as Record<string, unknown>))
+        .filter((item) => {
+          if (!q) return true;
+          const hay = [
+            item.student_name,
+            item.student_phone,
+            item.transaction_ref,
+            item.package_name,
+            item.payment_method,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        })
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
 
       res.json({configured: true, demoMode: false, items: rows});
     } catch (err) {
@@ -1636,9 +1702,15 @@ export function createApiApp() {
       }
 
       try {
+        const actor = (req as AuthedRequest).adminUser;
+        const adminLabel = actor?.fullName || actor?.email || 'Admin';
+        const roundedMinutes = Math.round(durationMinutes);
+
+        // Match Cloudflare Worker (workers.js) 3-arg signature first, then fall back
         let rpcResult = await supabase.rpc('approve_payment_submission', {
           p_submission_id: id,
-          p_duration_minutes: Math.round(durationMinutes),
+          p_duration_minutes: roundedMinutes,
+          p_admin_notes: `Approved (${roundedMinutes} min) via Admin Dashboard by ${adminLabel}`,
         });
 
         if (
@@ -1647,12 +1719,36 @@ export function createApiApp() {
             rpcResult.error.message?.includes('Could not find the function'))
         ) {
           rpcResult = await supabase.rpc('approve_payment_submission', {
+            p_submission_id: id,
+            p_duration_minutes: roundedMinutes,
+          });
+        }
+
+        if (
+          rpcResult.error &&
+          (rpcResult.error.code === 'PGRST202' ||
+            rpcResult.error.message?.includes('Could not find the function'))
+        ) {
+          rpcResult = await supabase.rpc('approve_payment_submission', {
             submission_id: id,
-            duration_minutes: Math.round(durationMinutes),
+            duration_minutes: roundedMinutes,
           });
         }
 
         if (rpcResult.error) throw rpcResult.error;
+        if (
+          rpcResult.data &&
+          typeof rpcResult.data === 'object' &&
+          'success' in rpcResult.data &&
+          (rpcResult.data as {success?: boolean; message?: string}).success === false
+        ) {
+          res.status(400).json({
+            error:
+              (rpcResult.data as {message?: string}).message ||
+              'Failed to approve payment submission.',
+          });
+          return;
+        }
         res.json({ok: true, data: rpcResult.data});
       } catch (err) {
         const msg =
@@ -1690,9 +1786,13 @@ export function createApiApp() {
       }
 
       try {
+        const actor = (req as AuthedRequest).adminUser;
+        const adminLabel = actor?.fullName || actor?.email || 'Admin';
+        const fullReason = `${reason} (by ${adminLabel})`;
+
         let rpcResult = await supabase.rpc('reject_payment_submission', {
           p_submission_id: id,
-          p_reason: reason,
+          p_reason: fullReason,
         });
 
         if (
@@ -1702,11 +1802,24 @@ export function createApiApp() {
         ) {
           rpcResult = await supabase.rpc('reject_payment_submission', {
             submission_id: id,
-            reason,
+            reason: fullReason,
           });
         }
 
         if (rpcResult.error) throw rpcResult.error;
+        if (
+          rpcResult.data &&
+          typeof rpcResult.data === 'object' &&
+          'success' in rpcResult.data &&
+          (rpcResult.data as {success?: boolean; message?: string}).success === false
+        ) {
+          res.status(400).json({
+            error:
+              (rpcResult.data as {message?: string}).message ||
+              'Failed to reject payment submission.',
+          });
+          return;
+        }
         res.json({ok: true, data: rpcResult.data});
       } catch (err) {
         const msg =
