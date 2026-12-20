@@ -216,9 +216,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
       setSelected(null);
       await loadPayments();
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to approve payment.'
-      );
+      const msg = err instanceof Error ? err.message : 'Failed to approve payment.';
+      setActionError(msg);
+      if (msg.toLowerCase().includes('already')) {
+        loadPayments().catch(() => {});
+      }
     } finally {
       setSubmitting(false);
     }
@@ -243,9 +245,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
       setSelected(null);
       await loadPayments();
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Failed to reject payment.'
-      );
+      const msg = err instanceof Error ? err.message : 'Failed to reject payment.';
+      setActionError(msg);
+      if (msg.toLowerCase().includes('already')) {
+        loadPayments().catch(() => {});
+      }
     } finally {
       setSubmitting(false);
     }

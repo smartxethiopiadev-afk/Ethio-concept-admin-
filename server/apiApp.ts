@@ -432,6 +432,119 @@ function normalizePaymentRow(row: Record<string, unknown>) {
   };
 }
 
+function escapeHtmlTg(str: unknown): string {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function formatDurationHuman(minutes: number): string {
+  const m = Number(minutes) || 0;
+  if (m >= 525600) return '1 Year';
+  if (m >= 43200) return `${Math.round(m / 43200)} Month(s)`;
+  if (m >= 1440) return `${Math.round(m / 1440)} Day(s)`;
+  if (m >= 60) return `${Math.round(m / 60)} Hour(s)`;
+  return `${m} Min(s)`;
+}
+
+/**
+ * Syncs a Dashboard Approve/Reject back to the original Telegram Admin message:
+ * removes the inline Approve/Reject buttons and appends the final status caption
+ * so admins cannot accidentally approve a rejected receipt (or vice versa) in Telegram.
+ */
+async function syncTelegramMessageAfterReview(params: {
+  payment: Record<string, unknown> | null;
+  action: 'approved' | 'rejected';
+  adminLabel: string;
+  durationMinutes?: number;
+  reason?: string;
+}): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = (process.env.TELEGRAM_ADMIN_CHAT_ID || '').trim();
+  const rawMessageId = params.payment?.telegram_message_id;
+  const messageId = rawMessageId !== undefined && rawMessageId !== null ? Number(rawMessageId) : NaN;
+
+  if (!botToken || !chatId || !Number.isFinite(messageId)) {
+    return false;
+  }
+
+  const tgBase = `https://api.telegram.org/bot${botToken}`;
+  const nowIso = new Date().toISOString();
+  const p = params.payment || {};
+  const studentName = String(p.student_name || 'Student');
+  const phone = String(p.user_phone || p.student_phone || '');
+  const pkgLabel = p.package_name
+    ? String(p.package_name)
+    : formatPackageLabel(p.package_type, p.grade);
+  const ref = String(p.transaction_ref || p.id || '');
+  const amount = Number(p.amount_paid ?? p.amount ?? 0);
+
+  const statusLine =
+    params.action === 'approved'
+      ? `✅ <b>APPROVED (${escapeHtmlTg(formatDurationHuman(params.durationMinutes || 0))})</b> via Admin Dashboard by ${escapeHtmlTg(params.adminLabel)}`
+      : `❌ <b>REJECTED</b> via Admin Dashboard by ${escapeHtmlTg(params.adminLabel)}\n📝 <b>Reason:</b> ${escapeHtmlTg(params.reason || 'Rejected')}`;
+
+  const updatedCaption = [
+    '🧾 <b>PAYMENT RECEIPT</b>',
+    '',
+    `👤 <b>Student:</b> ${escapeHtmlTg(studentName)}`,
+    phone ? `📱 <b>Phone:</b> <code>${escapeHtmlTg(phone)}</code>` : null,
+    `📦 <b>Package:</b> ${escapeHtmlTg(pkgLabel)}`,
+    amount > 0 ? `💰 <b>Amount:</b> ${escapeHtmlTg(amount)} ETB` : null,
+    ref ? `🆔 <b>Ref:</b> <code>${escapeHtmlTg(ref)}</code>` : null,
+    '',
+    statusLine,
+    `🕒 ${escapeHtmlTg(nowIso)}`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 1020);
+
+  try {
+    // 1. Update caption AND strip inline buttons atomically
+    const capRes = await fetch(`${tgBase}/editMessageCaption`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        caption: updatedCaption,
+        parse_mode: 'HTML',
+        reply_markup: {inline_keyboard: []},
+      }),
+    });
+    const capJson = (await capRes.json().catch(() => null)) as {ok?: boolean} | null;
+    if (capJson?.ok) return true;
+
+    // 2. Fallback: explicitly strip buttons + send short reply notice
+    await fetch(`${tgBase}/editMessageReplyMarkup`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: {inline_keyboard: []},
+      }),
+    }).catch(() => {});
+
+    await fetch(`${tgBase}/sendMessage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        chat_id: chatId,
+        reply_to_message_id: messageId,
+        text: `${statusLine}\n🕒 ${escapeHtmlTg(nowIso)}`,
+        parse_mode: 'HTML',
+      }),
+    }).catch(() => {});
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedReceiptHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   if (
@@ -1822,6 +1935,14 @@ export function createApiApp() {
           res.status(404).json({error: 'Payment submission not found.'});
           return;
         }
+        const curStatus = String(payment.status || '').toLowerCase();
+        if (curStatus !== 'pending') {
+          res.status(409).json({
+            error: `This receipt has already been ${curStatus}. Refreshing list to stay in sync.`,
+            status: curStatus,
+          });
+          return;
+        }
         payment.status = 'approved';
         payment.duration_minutes = Math.round(durationMinutes);
         payment.reviewed_at = new Date().toISOString();
@@ -1837,20 +1958,43 @@ export function createApiApp() {
             },
           ];
         }
-        res.json({ok: true, demoMode: true, data: payment});
+        res.json({ok: true, demoMode: true, telegramSynced: false, data: payment});
         return;
       }
 
       try {
+        // 1. Verify current status so a Telegram-rejected/approved receipt cannot be overwritten
+        const existingRes = await supabase
+          .from('payment_submissions')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+
+        if (existingRes.error) throw existingRes.error;
+        if (!existingRes.data) {
+          res.status(404).json({error: 'Payment submission not found.'});
+          return;
+        }
+        const currentStatus = String(
+          (existingRes.data as Record<string, unknown>).status || ''
+        ).toLowerCase();
+        if (currentStatus !== 'pending') {
+          res.status(409).json({
+            error: `This receipt was already ${currentStatus} (likely in Telegram or by another admin).`,
+            status: currentStatus,
+          });
+          return;
+        }
+
         const actor = (req as AuthedRequest).adminUser;
         const adminLabel = actor?.fullName || actor?.email || 'Admin';
         const roundedMinutes = Math.round(durationMinutes);
 
-        // Match Cloudflare Worker (workers.js) 3-arg signature first, then fall back
+        // 2. Match Cloudflare Worker (workers.js) 3-arg signature first, then fall back
         let rpcResult = await supabase.rpc('approve_payment_submission', {
           p_submission_id: id,
           p_duration_minutes: roundedMinutes,
-          p_admin_notes: `Approved (${roundedMinutes} min) via Admin Dashboard by ${adminLabel}`,
+          p_admin_notes: `Approved (${formatDurationHuman(roundedMinutes)}) via Admin Dashboard by ${adminLabel}`,
         });
 
         if (
@@ -1882,17 +2026,25 @@ export function createApiApp() {
           'success' in rpcResult.data &&
           (rpcResult.data as {success?: boolean; message?: string}).success === false
         ) {
-          res.status(400).json({
+          res.status(409).json({
             error:
               (rpcResult.data as {message?: string}).message ||
               'Failed to approve payment submission.',
           });
           return;
         }
-        res.json({ok: true, data: rpcResult.data});
+
+        // 3. Remove Approve/Reject buttons in Telegram & update caption so both sides match
+        const telegramSynced = await syncTelegramMessageAfterReview({
+          payment: existingRes.data as Record<string, unknown>,
+          action: 'approved',
+          adminLabel,
+          durationMinutes: roundedMinutes,
+        });
+
+        res.json({ok: true, telegramSynced, data: rpcResult.data});
       } catch (err) {
-        const msg =
-          formatServerError(err, 'Failed to approve payment.');
+        const msg = formatServerError(err, 'Failed to approve payment.');
         res.status(502).json({error: msg});
       }
     }
@@ -1918,14 +2070,45 @@ export function createApiApp() {
           res.status(404).json({error: 'Payment submission not found.'});
           return;
         }
+        const curStatus = String(payment.status || '').toLowerCase();
+        if (curStatus !== 'pending') {
+          res.status(409).json({
+            error: `This receipt has already been ${curStatus}. Refreshing list to stay in sync.`,
+            status: curStatus,
+          });
+          return;
+        }
         payment.status = 'rejected';
         payment.rejection_reason = reason;
         payment.reviewed_at = new Date().toISOString();
-        res.json({ok: true, demoMode: true, data: payment});
+        res.json({ok: true, demoMode: true, telegramSynced: false, data: payment});
         return;
       }
 
       try {
+        // 1. Verify current status so a Telegram-approved/rejected receipt cannot be overwritten
+        const existingRes = await supabase
+          .from('payment_submissions')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+
+        if (existingRes.error) throw existingRes.error;
+        if (!existingRes.data) {
+          res.status(404).json({error: 'Payment submission not found.'});
+          return;
+        }
+        const currentStatus = String(
+          (existingRes.data as Record<string, unknown>).status || ''
+        ).toLowerCase();
+        if (currentStatus !== 'pending') {
+          res.status(409).json({
+            error: `This receipt was already ${currentStatus} (likely in Telegram or by another admin).`,
+            status: currentStatus,
+          });
+          return;
+        }
+
         const actor = (req as AuthedRequest).adminUser;
         const adminLabel = actor?.fullName || actor?.email || 'Admin';
         const fullReason = `${reason} (by ${adminLabel})`;
@@ -1953,17 +2136,25 @@ export function createApiApp() {
           'success' in rpcResult.data &&
           (rpcResult.data as {success?: boolean; message?: string}).success === false
         ) {
-          res.status(400).json({
+          res.status(409).json({
             error:
               (rpcResult.data as {message?: string}).message ||
               'Failed to reject payment submission.',
           });
           return;
         }
-        res.json({ok: true, data: rpcResult.data});
+
+        // 2. Remove Approve/Reject buttons in Telegram & update caption so both sides match
+        const telegramSynced = await syncTelegramMessageAfterReview({
+          payment: existingRes.data as Record<string, unknown>,
+          action: 'rejected',
+          adminLabel,
+          reason,
+        });
+
+        res.json({ok: true, telegramSynced, data: rpcResult.data});
       } catch (err) {
-        const msg =
-          formatServerError(err, 'Failed to reject payment.');
+        const msg = formatServerError(err, 'Failed to reject payment.');
         res.status(502).json({error: msg});
       }
     }
