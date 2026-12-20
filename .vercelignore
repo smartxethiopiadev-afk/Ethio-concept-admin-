@@ -10,3 +10,7 @@
 coverage/
 *.log
 README.md
+
+# Cloudflare Telegram Worker (kept local only)
+cloudflare/
+
