@@ -1,5 +1,5 @@
 import React from 'react';
-import {CheckCircle2, Clock, LogOut, Moon, Sun} from 'lucide-react';
+import {CheckCircle2, Clock, LogOut, Moon, Smartphone, Sun} from 'lucide-react';
 import {getRoleLabel} from '../lib/roles';
 import type {AdminSessionUser, AuthStatus} from '../types/admin';
 import {PWAInstallButton} from './PWAInstallButton';
@@ -8,6 +8,8 @@ interface SettingsViewProps {
   authStatus: AuthStatus;
   currentUser: AdminSessionUser | null;
   theme: 'light' | 'dark';
+  phoneMode: boolean;
+  onTogglePhoneMode: () => void;
   onToggleTheme: () => void;
   onSignOut: () => void;
 }
@@ -16,6 +18,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   authStatus,
   currentUser,
   theme,
+  phoneMode,
+  onTogglePhoneMode,
   onToggleTheme,
   onSignOut,
 }) => {
@@ -75,6 +79,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Preferences */}
       <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
+        <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-emerald-600/10 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
+              <Smartphone className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Use as a Phone (App Mode)
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Simplifies the layout into a clean mobile app with stacked cards and bottom navigation every time you open the site
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={phoneMode}
+            aria-label="Use as a Phone app mode"
+            onClick={onTogglePhoneMode}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 ${
+              phoneMode
+                ? 'bg-emerald-600'
+                : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                phoneMode ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
         <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
           <div>
             <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">

@@ -45,6 +45,9 @@
           if (saved === 'dark' || (!saved && prefersDark)) {
             document.documentElement.classList.add('dark');
           }
+          if (localStorage.getItem('ethio_phone_mode') === '1') {
+            document.documentElement.setAttribute('data-phone-mode', 'true');
+          }
         } catch (e) {}
 
         // Capture beforeinstallprompt immediately before React mounts
