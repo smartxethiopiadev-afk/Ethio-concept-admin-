@@ -91,7 +91,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       await onRefreshStatus();
       onAuthenticated(res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      const msg = err instanceof Error ? err.message : 'Authentication failed.';
+      setError(msg);
+      if (
+        msg.toLowerCase().includes('not configured') ||
+        msg.toLowerCase().includes('not been completed')
+      ) {
+        onRefreshStatus().catch(() => {});
+      }
     } finally {
       setLoading(false);
     }

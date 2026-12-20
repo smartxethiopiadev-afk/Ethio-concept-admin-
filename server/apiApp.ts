@@ -28,9 +28,27 @@ import {
 } from './teamAuth.ts';
 import type {AdminRole, AdminSessionUser, AdminTab} from '../src/types/admin.ts';
 
-// Ephemeral HMAC key fallback so secrets are never hardcoded
-const SESSION_SECRET =
-  process.env.JWT_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+// Per-process random fallback only when zero server secrets exist
+const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  const jwt = (process.env.JWT_SECRET || '').trim();
+  if (jwt) return jwt;
+  const seed = (
+    process.env.ADMIN_SECRET_PASSWORD ||
+    process.env.ADMIN_PASSWORD ||
+    process.env.ADMIN_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  if (seed) {
+    return crypto
+      .createHash('sha256')
+      .update(`ethio-concept-admin-session:${seed}`)
+      .digest('hex');
+  }
+  return EPHEMERAL_SECRET;
+}
 
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const INVITE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
@@ -79,7 +97,12 @@ function clearFailedAttempts(ip: string): void {
 }
 
 function getAdminEnvPassword(): string {
-  return (process.env.ADMIN_SECRET_PASSWORD || '').trim();
+  return (
+    process.env.ADMIN_SECRET_PASSWORD ||
+    process.env.ADMIN_PASSWORD ||
+    process.env.ADMIN_SECRET ||
+    ''
+  ).trim();
 }
 
 function getIntegrationsStatus() {
@@ -137,7 +160,7 @@ function signToken(user: AdminSessionUser): {token: string; expiresAt: number} {
   };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', getSessionSecret())
     .update(payloadB64)
     .digest('base64url');
   return {token: `${payloadB64}.${sig}`, expiresAt};
@@ -152,7 +175,7 @@ function verifyToken(
   if (!payloadB64 || !sigB64) return {valid: false};
 
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', getSessionSecret())
     .update(payloadB64)
     .digest();
   let providedSig: Buffer;
@@ -630,7 +653,9 @@ export function createApiApp() {
       );
     } else {
       res.status(409).json({
-        error: 'Initial admin password setup has not been completed yet.',
+        error:
+          'Master passcode is not configured on Vercel yet. Add ADMIN_SECRET_PASSWORD in Vercel Settings → Environment Variables (Production) and Redeploy, or click "Open with Sample Data (Demo)".',
+        code: 'PASSWORD_NOT_SET',
       });
       return;
     }
