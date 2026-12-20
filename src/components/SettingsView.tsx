@@ -1,5 +1,22 @@
-import React from 'react';
-import {CheckCircle2, Clock, LogOut, Moon, Smartphone, Sun} from 'lucide-react';
+import React, {useCallback, useEffect, useState} from 'react';
+import {
+  CheckCircle2,
+  Clock,
+  HardDrive,
+  LogOut,
+  Moon,
+  RefreshCw,
+  Smartphone,
+  Sun,
+  Trash2,
+} from 'lucide-react';
+import {prefetchAdminData} from '../lib/api';
+import {
+  clearOfflineApiCache,
+  formatCacheSize,
+  formatRelativeCacheTime,
+  getOfflineCacheSummary,
+} from '../lib/offlineCache';
 import {getRoleLabel} from '../lib/roles';
 import type {AdminSessionUser, AuthStatus} from '../types/admin';
 import {PWAInstallButton} from './PWAInstallButton';
@@ -23,6 +40,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onToggleTheme,
   onSignOut,
 }) => {
+  const [cacheInfo, setCacheInfo] = useState(() => getOfflineCacheSummary());
+  const [syncingCache, setSyncingCache] = useState(false);
+
+  const refreshCacheInfo = useCallback(() => {
+    setCacheInfo(getOfflineCacheSummary());
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('ethio-cache-updated', refreshCacheInfo);
+    window.addEventListener('ethio-cache-cleared', refreshCacheInfo);
+    return () => {
+      window.removeEventListener('ethio-cache-updated', refreshCacheInfo);
+      window.removeEventListener('ethio-cache-cleared', refreshCacheInfo);
+    };
+  }, [refreshCacheInfo]);
+
+  const handleSyncOffline = async () => {
+    if (!currentUser) return;
+    setSyncingCache(true);
+    try {
+      await prefetchAdminData(currentUser, true);
+      refreshCacheInfo();
+    } finally {
+      setSyncingCache(false);
+    }
+  };
+
+  const handleClearOffline = async () => {
+    await clearOfflineApiCache();
+    refreshCacheInfo();
+  };
+
   const integrations = [
     {
       name: 'Admin Passcode Secret',
@@ -155,6 +204,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <PWAInstallButton showInstalledLabel />
         </div>
 
+        <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-sky-600/10 text-sky-700 dark:text-sky-400 flex items-center justify-center shrink-0 mt-0.5">
+              <HardDrive className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Offline Data Cache
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                {cacheInfo.entryCount > 0
+                  ? `${cacheInfo.entryCount} saved snapshots (${formatCacheSize(cacheInfo.approxBytes)}) · Synced ${formatRelativeCacheTime(cacheInfo.lastUpdatedAt)}`
+                  : 'Automatically caches past views and receipts as you browse so you can view them offline'}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleSyncOffline}
+              disabled={syncingCache || !currentUser}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${syncingCache ? 'animate-spin' : ''}`}
+              />
+              <span>{syncingCache ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleClearOffline}
+              disabled={cacheInfo.entryCount === 0}
+              aria-label="Clear offline cache"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear</span>
+            </button>
+          </div>
+        </div>
+
         <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -177,7 +267,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             ) : (
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Bearer session stays strictly in memory and locks on sign out
+                Session saved securely for offline PWA launch and cleared on sign out
               </div>
             )}
           </div>

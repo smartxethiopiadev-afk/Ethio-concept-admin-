@@ -10,6 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import {apiRequest, setAuthToken} from '../lib/api';
+import {savePersistedSession} from '../lib/offlineCache';
 import type {AdminSessionUser, AuthStatus} from '../types/admin';
 
 interface LoginScreenProps {
@@ -88,6 +89,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         body: JSON.stringify(payload),
       });
       setAuthToken(res.token);
+      savePersistedSession({
+        token: res.token,
+        user: res.user,
+        expiresAt: res.expiresAt,
+      });
       await onRefreshStatus();
       onAuthenticated(res.user);
     } catch (err) {
@@ -114,6 +120,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         user: AdminSessionUser;
       }>('/api/auth/demo', {method: 'POST'});
       setAuthToken(res.token);
+      savePersistedSession({
+        token: res.token,
+        user: res.user,
+        expiresAt: res.expiresAt,
+      });
       await onRefreshStatus();
       onAuthenticated(res.user);
     } catch (err) {

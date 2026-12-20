@@ -10,6 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import {apiRequest, setAuthToken} from '../lib/api';
+import {savePersistedSession} from '../lib/offlineCache';
 import {ALL_ADMIN_MODULES, getRoleLabel} from '../lib/roles';
 import type {AdminRole, AdminSessionUser, AdminTab} from '../types/admin';
 
@@ -100,6 +101,11 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
         body: JSON.stringify({token: inviteToken, password}),
       });
       setAuthToken(res.token);
+      savePersistedSession({
+        token: res.token,
+        user: res.user,
+        expiresAt: res.expiresAt,
+      });
       window.history.replaceState({}, '', window.location.pathname);
       onAccepted(res.user);
     } catch (err) {

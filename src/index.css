@@ -59,12 +59,19 @@
 
 /* =====================================================================
    "Use as a Phone" (Full Mobile App Mode)
-   - On phones, tablets, portrait screens & touch devices (including
-     Android Chrome with "Desktop site" ON): fills 100% width & height
-     edge-to-edge with zero sidebars and pinned header + bottom tab bar.
-   - On landscape mouse desktops: shows a centered 460px full-height
-     mobile app frame.
+   - Works identically on mobile web, Android Chrome "Desktop site",
+     installed PWAs (standalone), and desktop websites.
+   - On phones, tablets, portrait screens & touch devices: fills 100%
+     width & height edge-to-edge with pinned header + bottom tab bar.
+   - On landscape mouse desktops (non-touch): shows a centered 460px
+     full-height mobile app frame with drawers & sheets contained inside.
    ===================================================================== */
+html[data-phone-mode="true"],
+html[data-phone-mode="true"] body {
+  overflow: hidden;
+  height: 100%;
+  overscroll-behavior: none;
+}
 html[data-phone-mode="true"] .phone-mode-backdrop {
   background-color: #f8fafc;
 }
@@ -78,18 +85,20 @@ html[data-phone-mode="true"] .phone-mode-shell {
   -webkit-overflow-scrolling: touch;
 }
 
-@media (min-width: 1024px) and (pointer: fine) and (orientation: landscape) {
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) and (orientation: landscape) {
   html[data-phone-mode="true"] .phone-mode-backdrop {
-    background-color: #e2e8f0;
+    background: linear-gradient(180deg, #e2e8f0 0%, #cbd5e1 100%);
   }
   html.dark[data-phone-mode="true"] .phone-mode-backdrop {
-    background-color: #020617;
+    background: linear-gradient(180deg, #0b1120 0%, #020617 100%);
   }
   html[data-phone-mode="true"] .phone-mode-shell {
     max-width: 460px;
     border-left: 1px solid #cbd5e1;
     border-right: 1px solid #cbd5e1;
-    box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.25);
+    box-shadow: 0 25px 60px -12px rgba(15, 23, 42, 0.28);
+    /* Creates containing block so fixed drawers, modals & offline banner stay inside the phone frame */
+    transform: translateZ(0);
   }
   html.dark[data-phone-mode="true"] .phone-mode-shell {
     border-left-color: #1e293b;
@@ -122,6 +131,12 @@ html[data-phone-mode="true"] .phone-mode-shell .sm\:self-auto {
 html[data-phone-mode="true"] .phone-mode-shell .sm\:w-56,
 html[data-phone-mode="true"] .phone-mode-shell .sm\:w-auto {
   width: 100% !important;
+}
+
+/* Keep small top action buttons & header row horizontal inside Phone Mode */
+html[data-phone-mode="true"] .phone-mode-shell header .flex {
+  flex-direction: row !important;
+  align-items: center !important;
 }
 
 /* 2-column compact KPI tiles; 1-column forms, filters & charts */
@@ -180,7 +195,7 @@ html[data-phone-mode="true"] [role="dialog"] > div {
   border-radius: 1.5rem 1.5rem 0 0 !important;
   max-height: 92dvh !important;
 }
-@media (min-width: 1024px) and (pointer: fine) and (orientation: landscape) {
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) and (orientation: landscape) {
   html[data-phone-mode="true"] [role="dialog"] > div {
     max-width: 460px !important;
   }
@@ -194,12 +209,8 @@ html[data-phone-mode="true"] [role="dialog"][aria-label="Navigation menu"] > div
   max-width: 300px !important;
   max-height: 100dvh !important;
 }
-@media (min-width: 1024px) and (pointer: fine) and (orientation: landscape) {
-  html[data-phone-mode="true"] [role="dialog"][aria-label="Navigation menu"] {
-    justify-content: center !important;
-  }
-}
 html[data-phone-mode="true"] [role="dialog"] .md\:hidden {
   display: block !important;
 }
+
 

@@ -34,7 +34,18 @@ import {StudentsView} from './components/StudentsView';
 import {TeamView} from './components/TeamView';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
-import {apiRequest, setAuthToken, setOnUnauthorized} from './lib/api';
+import {
+  apiRequest,
+  clearSessionAndOfflineData,
+  prefetchAdminData,
+  restoreAuthTokenFromCache,
+  setOnUnauthorized,
+} from './lib/api';
+import {
+  formatRelativeCacheTime,
+  loadCachedAuthStatus,
+  saveCachedAuthStatus,
+} from './lib/offlineCache';
 import {getRoleLabel} from './lib/roles';
 import type {AdminSessionUser, AdminTab, AuthStatus} from './types/admin';
 
@@ -97,7 +108,10 @@ export default function App() {
   const [installDismissed, setInstallDismissed] = useState(false);
   const [resettingDemo, setResettingDemo] = useState(false);
   const [demoRefreshKey, setDemoRefreshKey] = useState(0);
+  const [lastCachedAt, setLastCachedAt] = useState<number | null>(null);
+  const [usingCachedData, setUsingCachedData] = useState(false);
   const mainScrollRef = useRef<HTMLElement | null>(null);
+  const prevOnlineRef = useRef<boolean>(isOnline);
 
   // Auto-open Install App modal right when the website loads (unless already installed, dismissed this visit, or accepting an invite)
   useEffect(() => {
@@ -131,6 +145,10 @@ export default function App() {
       } else {
         document.documentElement.classList.remove('dark');
       }
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) {
+        metaTheme.setAttribute('content', next === 'dark' ? '#020617' : '#FFFFFF');
+      }
       try {
         localStorage.setItem('ethio_theme', next);
       } catch {
@@ -162,8 +180,15 @@ export default function App() {
     setBootError(null);
     try {
       const status = await apiRequest<AuthStatus>('/api/auth/status');
+      saveCachedAuthStatus(status);
       setAuthStatus(status);
     } catch (err) {
+      const cachedStatus = loadCachedAuthStatus();
+      if (cachedStatus) {
+        setAuthStatus(cachedStatus);
+        setUsingCachedData(true);
+        return;
+      }
       setBootError(
         err instanceof Error ? err.message : 'Unable to reach admin server.'
       );
@@ -175,8 +200,62 @@ export default function App() {
       setAuthenticated(false);
       setCurrentUser(null);
     });
+
+    // Restore persisted PWA session so opening the installed app offline
+    // immediately displays cached dashboard data instead of locking the screen.
+    const restoredUser = restoreAuthTokenFromCache();
+    if (restoredUser) {
+      setCurrentUser(restoredUser);
+      setAuthenticated(true);
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        apiRequest<{user?: AdminSessionUser}>('/api/auth/me')
+          .then((res) => {
+            if (res?.user) setCurrentUser(res.user);
+            prefetchAdminData(res?.user || restoredUser).catch(() => {});
+          })
+          .catch(() => {
+            // Keep restored session when offline or on transient network failure
+          });
+      }
+    }
+
     fetchAuthStatus();
   }, [fetchAuthStatus]);
+
+  // Listen for offline cache events so the banner shows accurate sync status
+  useEffect(() => {
+    const onCacheServed = (e: Event) => {
+      const detail = (e as CustomEvent<{cachedAt?: number}>).detail;
+      setUsingCachedData(true);
+      if (detail?.cachedAt) setLastCachedAt(detail.cachedAt);
+    };
+    const onCacheUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{cachedAt?: number}>).detail;
+      if (navigator.onLine) setUsingCachedData(false);
+      if (detail?.cachedAt) setLastCachedAt(detail.cachedAt);
+    };
+    window.addEventListener('ethio-cache-served', onCacheServed);
+    window.addEventListener('ethio-cache-updated', onCacheUpdated);
+    return () => {
+      window.removeEventListener('ethio-cache-served', onCacheServed);
+      window.removeEventListener('ethio-cache-updated', onCacheUpdated);
+    };
+  }, []);
+
+  // Re-sync live data automatically when connectivity returns
+  useEffect(() => {
+    const wasOffline = !prevOnlineRef.current;
+    prevOnlineRef.current = isOnline;
+    if (isOnline && wasOffline) {
+      setUsingCachedData(false);
+      fetchAuthStatus();
+      if (authenticated && currentUser) {
+        prefetchAdminData(currentUser, true)
+          .then(() => setDemoRefreshKey((k) => k + 1))
+          .catch(() => {});
+      }
+    }
+  }, [isOnline, authenticated, currentUser, fetchAuthStatus]);
 
   const canAccessTab = useCallback(
     (tab: AdminTab): boolean => {
@@ -222,6 +301,7 @@ export default function App() {
         ? 'overview'
         : user.assignedModules[0] || 'overview';
     setActiveTab(firstAllowed);
+    prefetchAdminData(user, true).catch(() => {});
   }, []);
 
   const handleNavigate = useCallback(
@@ -241,9 +321,11 @@ export default function App() {
   );
 
   const handleSignOut = useCallback(() => {
-    setAuthToken(null);
+    clearSessionAndOfflineData().catch(() => {});
     setAuthenticated(false);
     setCurrentUser(null);
+    setUsingCachedData(false);
+    setLastCachedAt(null);
     setMenuOpen(false);
   }, []);
 
@@ -744,7 +826,7 @@ export default function App() {
       />
 
       {/* Offline Connectivity Banner */}
-      {!isOnline && (
+      {(!isOnline || usingCachedData) && (
         <div
           role="status"
           className={`fixed ${
@@ -752,7 +834,11 @@ export default function App() {
           } z-50 flex items-center gap-2.5 rounded-xl bg-amber-600 text-white px-4 py-2.5 text-xs font-medium shadow-lg`}
         >
           <WifiOff className="w-4 h-4 shrink-0" />
-          <span>Offline Mode — Reconnect to verify live database changes.</span>
+          <span className="truncate">
+            {!isOnline
+              ? `Offline Mode — Showing cached data${lastCachedAt ? ` (synced ${formatRelativeCacheTime(lastCachedAt)})` : ''}.`
+              : `Connection weak — Showing cached data${lastCachedAt ? ` (${formatRelativeCacheTime(lastCachedAt)})` : ''}.`}
+          </span>
         </div>
       )}
       </div>

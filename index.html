@@ -42,10 +42,28 @@
           var prefersDark =
             window.matchMedia &&
             window.matchMedia('(prefers-color-scheme: dark)').matches;
-          if (saved === 'dark' || (!saved && prefersDark)) {
+          var isDark = saved === 'dark' || (!saved && prefersDark);
+          if (isDark) {
             document.documentElement.classList.add('dark');
           }
-          if (localStorage.getItem('ethio_phone_mode') === '1') {
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', isDark ? '#020617' : '#FFFFFF');
+          }
+          var savedPhone = localStorage.getItem('ethio_phone_mode');
+          var isStandalone =
+            (window.matchMedia &&
+              window.matchMedia('(display-mode: standalone)').matches) ||
+            window.navigator.standalone === true;
+          var isTouchOrNarrow =
+            window.innerWidth < 1024 ||
+            (window.matchMedia &&
+              window.matchMedia('(pointer: coarse)').matches) ||
+            /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
+          if (
+            savedPhone === '1' ||
+            (savedPhone === null && isStandalone && isTouchOrNarrow)
+          ) {
             document.documentElement.setAttribute('data-phone-mode', 'true');
           }
         } catch (e) {}
