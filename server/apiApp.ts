@@ -134,6 +134,46 @@ function getSupabase(): SupabaseClient | null {
   });
 }
 
+function formatServerError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as {
+      message?: unknown;
+      code?: unknown;
+      details?: unknown;
+      hint?: unknown;
+      error?: unknown;
+    };
+    const parts: string[] = [];
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      parts.push(rec.message.trim());
+    } else if (typeof rec.error === 'string' && rec.error.trim()) {
+      parts.push(rec.error.trim());
+    }
+    if (typeof rec.code === 'string' && rec.code.trim()) {
+      parts.push(`[${rec.code.trim()}]`);
+    }
+    if (typeof rec.hint === 'string' && rec.hint.trim()) {
+      parts.push(`Hint: ${rec.hint.trim()}`);
+    } else if (typeof rec.details === 'string' && rec.details.trim()) {
+      parts.push(rec.details.trim());
+    }
+    if (parts.length > 0) return parts.join(' ');
+    try {
+      const json = JSON.stringify(err);
+      if (json && json !== '{}') return `${fallback}: ${json}`;
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof err === 'string' && err.trim()) {
+    return err.trim();
+  }
+  return fallback;
+}
+
 function getSuperAdminSessionUser(): AdminSessionUser {
   return {
     id: 'master-super-admin',
@@ -593,7 +633,7 @@ export function createApiApp() {
             usedSupabase = true;
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Login error.';
+          const msg = formatServerError(err, 'Login error.');
           res.status(502).json({error: msg});
           return;
         }
@@ -732,7 +772,7 @@ export function createApiApp() {
         }
       } catch (err) {
         res.status(502).json({
-          error: err instanceof Error ? err.message : 'Unable to verify invite.',
+          error: formatServerError(err, 'Unable to verify invite.'),
         });
         return;
       }
@@ -811,7 +851,7 @@ export function createApiApp() {
         }
       } catch (err) {
         res.status(502).json({
-          error: err instanceof Error ? err.message : 'Unable to process invite.',
+          error: formatServerError(err, 'Unable to process invite.'),
         });
         return;
       }
@@ -866,7 +906,7 @@ export function createApiApp() {
         if (invErr) throw invErr;
       } catch (err) {
         res.status(502).json({
-          error: err instanceof Error ? err.message : 'Failed to activate account.',
+          error: formatServerError(err, 'Failed to activate account.'),
         });
         return;
       }
@@ -948,7 +988,7 @@ export function createApiApp() {
           }
         } catch (err) {
           res.status(502).json({
-            error: err instanceof Error ? err.message : 'Failed to load team.',
+            error: formatServerError(err, 'Failed to load team.'),
           });
           return;
         }
@@ -1026,7 +1066,7 @@ export function createApiApp() {
           }
         } catch (err) {
           res.status(502).json({
-            error: err instanceof Error ? err.message : 'Failed to create invite.',
+            error: formatServerError(err, 'Failed to create invite.'),
           });
           return;
         }
@@ -1087,7 +1127,7 @@ export function createApiApp() {
           if (error && !isMissingTableError(error)) throw error;
         } catch (err) {
           res.status(502).json({
-            error: err instanceof Error ? err.message : 'Failed to revoke invite.',
+            error: formatServerError(err, 'Failed to revoke invite.'),
           });
           return;
         }
@@ -1172,7 +1212,7 @@ export function createApiApp() {
           }
         } catch (err) {
           res.status(502).json({
-            error: err instanceof Error ? err.message : 'Failed to update member.',
+            error: formatServerError(err, 'Failed to update member.'),
           });
           return;
         }
@@ -1324,31 +1364,64 @@ export function createApiApp() {
 
     try {
       const [studentsRes, paymentsRes, contentsRes] = await Promise.all([
-        supabase
-          .from('students')
-          .select('id, created_at, package_expires_at, is_active'),
-        supabase
-          .from('payment_submissions')
-          .select('*'),
-        supabase
-          .from('learning_contents')
-          .select('id, content_type, is_active'),
+        supabase.from('students').select('*'),
+        supabase.from('payment_submissions').select('*'),
+        supabase.from('learning_contents').select('*'),
       ]);
 
-      if (studentsRes.error) throw studentsRes.error;
-      if (paymentsRes.error) throw paymentsRes.error;
-      if (contentsRes.error) throw contentsRes.error;
+      const warnings: string[] = [];
+      if (studentsRes.error) {
+        warnings.push(`students: ${formatServerError(studentsRes.error, 'Query failed')}`);
+      }
+      if (paymentsRes.error) {
+        warnings.push(`payment_submissions: ${formatServerError(paymentsRes.error, 'Query failed')}`);
+      }
+      if (contentsRes.error) {
+        warnings.push(`learning_contents: ${formatServerError(contentsRes.error, 'Query failed')}`);
+      }
 
-      const normalizedPayments = (paymentsRes.data || [])
+      if (studentsRes.error && paymentsRes.error && contentsRes.error) {
+        res.status(502).json({
+          error: `Unable to read Supabase tables. ${warnings.join(' | ')}`,
+          warnings,
+        });
+        return;
+      }
+
+      const normalizedPayments = (paymentsRes.error ? [] : paymentsRes.data || [])
         .map((r) => normalizePaymentRow(r as Record<string, unknown>))
         .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+      const normalizedStudents = (studentsRes.error ? [] : studentsRes.data || []).map(
+        (s) => {
+          const rec = s as Record<string, unknown>;
+          return {
+            ...rec,
+            created_at: String(rec.created_at || rec.inserted_at || ''),
+            package_expires_at: rec.package_expires_at
+              ? String(rec.package_expires_at)
+              : null,
+          };
+        }
+      );
+
+      const normalizedContents = (contentsRes.error ? [] : contentsRes.data || []).map(
+        (c) => {
+          const rec = c as Record<string, unknown>;
+          return {
+            content_type: String(rec.content_type || ''),
+            is_active: rec.is_active !== false,
+          };
+        }
+      );
 
       res.json({
         configured: true,
         demoMode: false,
         missing: [],
+        warnings,
         ...computeSummary(
-          studentsRes.data || [],
+          normalizedStudents,
           normalizedPayments as unknown as Array<{
             id: string;
             amount: number;
@@ -1357,11 +1430,11 @@ export function createApiApp() {
             reviewed_at: string | null;
             [key: string]: unknown;
           }>,
-          contentsRes.data || []
+          normalizedContents
         ),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load stats.';
+      const msg = formatServerError(err, 'Failed to load stats.');
       res.status(502).json({error: msg});
     }
   });
@@ -1575,34 +1648,76 @@ export function createApiApp() {
 
     try {
       const [studentsRes, paymentsRes, contentsRes, progressRes] = await Promise.all([
-        supabase
-          .from('students')
-          .select('grade, stream, package_expires_at, created_at'),
+        supabase.from('students').select('*'),
         supabase.from('payment_submissions').select('*'),
-        supabase.from('learning_contents').select('content_type, is_active'),
-        supabase.from('student_progress').select('subject, score_percentage').limit(500),
+        supabase.from('learning_contents').select('*'),
+        supabase.from('student_progress').select('*').limit(500),
       ]);
 
-      if (studentsRes.error) throw studentsRes.error;
-      if (paymentsRes.error) throw paymentsRes.error;
-      if (contentsRes.error) throw contentsRes.error;
+      const warnings: string[] = [];
+      if (studentsRes.error) {
+        warnings.push(`students: ${formatServerError(studentsRes.error, 'Query failed')}`);
+      }
+      if (paymentsRes.error) {
+        warnings.push(`payment_submissions: ${formatServerError(paymentsRes.error, 'Query failed')}`);
+      }
+      if (contentsRes.error) {
+        warnings.push(`learning_contents: ${formatServerError(contentsRes.error, 'Query failed')}`);
+      }
+      if (progressRes.error) {
+        warnings.push(`student_progress: ${formatServerError(progressRes.error, 'Query failed')}`);
+      }
 
-      const normalizedPayments = (paymentsRes.data || []).map((r) =>
+      if (studentsRes.error && paymentsRes.error && contentsRes.error) {
+        res.status(502).json({
+          error: `Unable to read Supabase tables. ${warnings.join(' | ')}`,
+          warnings,
+        });
+        return;
+      }
+
+      const normalizedPayments = (paymentsRes.error ? [] : paymentsRes.data || []).map((r) =>
         normalizePaymentRow(r as Record<string, unknown>)
+      );
+
+      const normalizedStudents = (studentsRes.error ? [] : studentsRes.data || []).map(
+        (s) => {
+          const rec = s as Record<string, unknown>;
+          return {
+            grade:
+              rec.grade !== undefined && rec.grade !== null ? Number(rec.grade) : null,
+            stream: rec.stream ? String(rec.stream) : null,
+            package_expires_at: rec.package_expires_at
+              ? String(rec.package_expires_at)
+              : null,
+            created_at: String(rec.created_at || rec.inserted_at || ''),
+          };
+        }
+      );
+
+      const normalizedContents = (contentsRes.error ? [] : contentsRes.data || []).map(
+        (c) => {
+          const rec = c as Record<string, unknown>;
+          return {
+            content_type: String(rec.content_type || ''),
+            is_active: rec.is_active !== false,
+          };
+        }
       );
 
       res.json({
         configured: true,
         demoMode: false,
+        warnings,
         analytics: computeAnalytics(
-          studentsRes.data || [],
+          normalizedStudents,
           normalizedPayments,
-          contentsRes.data || [],
-          progressRes.data || []
+          normalizedContents,
+          progressRes.error ? [] : progressRes.data || []
         ),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to compute analytics.';
+      const msg = formatServerError(err, 'Failed to compute analytics.');
       res.status(502).json({error: msg});
     }
   });
@@ -1676,7 +1791,7 @@ export function createApiApp() {
 
       res.json({configured: true, demoMode: false, items: rows});
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load payments.';
+      const msg = formatServerError(err, 'Failed to load payments.');
       res.status(502).json({error: msg});
     }
   });
@@ -1777,7 +1892,7 @@ export function createApiApp() {
         res.json({ok: true, data: rpcResult.data});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to approve payment.';
+          formatServerError(err, 'Failed to approve payment.');
         res.status(502).json({error: msg});
       }
     }
@@ -1848,7 +1963,7 @@ export function createApiApp() {
         res.json({ok: true, data: rpcResult.data});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to reject payment.';
+          formatServerError(err, 'Failed to reject payment.');
         res.status(502).json({error: msg});
       }
     }
@@ -1993,7 +2108,7 @@ export function createApiApp() {
         res.status(400).json({error: 'Provide telegram_file_id or url.'});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Error loading receipt image.';
+          formatServerError(err, 'Error loading receipt image.');
         res.status(502).json({error: msg});
       }
     }
@@ -2059,7 +2174,7 @@ export function createApiApp() {
 
       res.json({configured: true, demoMode: false, items});
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load students.';
+      const msg = formatServerError(err, 'Failed to load students.');
       res.status(502).json({error: msg});
     }
   });
@@ -2099,7 +2214,7 @@ export function createApiApp() {
         res.json({ok: true, student: data});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to reset device lock.';
+          formatServerError(err, 'Failed to reset device lock.');
         res.status(502).json({error: msg});
       }
     }
@@ -2157,7 +2272,7 @@ export function createApiApp() {
         res.json({ok: true, student: data});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to grant package.';
+          formatServerError(err, 'Failed to grant package.');
         res.status(502).json({error: msg});
       }
     }
@@ -2198,7 +2313,7 @@ export function createApiApp() {
         res.json({ok: true, student: data});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to update student status.';
+          formatServerError(err, 'Failed to update student status.');
         res.status(502).json({error: msg});
       }
     }
@@ -2279,7 +2394,7 @@ export function createApiApp() {
 
       res.json({configured: true, demoMode: false, items});
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load contents.';
+      const msg = formatServerError(err, 'Failed to load contents.');
       res.status(502).json({error: msg});
     }
   });
@@ -2366,7 +2481,7 @@ export function createApiApp() {
       if (error) throw error;
       res.status(201).json({ok: true, item: data});
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to create content.';
+      const msg = formatServerError(err, 'Failed to create content.');
       res.status(502).json({error: msg});
     }
   });
@@ -2454,7 +2569,7 @@ export function createApiApp() {
         if (error) throw error;
         res.json({ok: true, item: data});
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to update content.';
+        const msg = formatServerError(err, 'Failed to update content.');
         res.status(502).json({error: msg});
       }
     }
@@ -2486,7 +2601,7 @@ export function createApiApp() {
         if (error) throw error;
         res.json({ok: true});
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to delete content.';
+        const msg = formatServerError(err, 'Failed to delete content.');
         res.status(502).json({error: msg});
       }
     }
@@ -2592,7 +2707,7 @@ export function createApiApp() {
         res.json({configured: true, demoMode: false, items: filtered});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to load leaderboard.';
+          formatServerError(err, 'Failed to load leaderboard.');
         res.status(502).json({error: msg});
       }
     }
@@ -2632,7 +2747,7 @@ export function createApiApp() {
       if (error) throw error;
       res.json({configured: true, demoMode: false, items: data || []});
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load feedback.';
+      const msg = formatServerError(err, 'Failed to load feedback.');
       res.status(502).json({error: msg});
     }
   });
@@ -2674,7 +2789,7 @@ export function createApiApp() {
         res.json({ok: true, item: data});
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to update feedback status.';
+          formatServerError(err, 'Failed to update feedback status.');
         res.status(502).json({error: msg});
       }
     }

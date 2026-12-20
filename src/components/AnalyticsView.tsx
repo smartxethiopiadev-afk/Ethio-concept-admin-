@@ -27,6 +27,7 @@ interface AnalyticsViewProps {
 interface AnalyticsResponse {
   configured: boolean;
   missing?: string[];
+  warnings?: string[];
   analytics: AnalyticsData | null;
 }
 
@@ -103,9 +104,26 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({onNavigate}) => {
 
   const analytics = data?.analytics;
   if (!analytics) return null;
+  const warnings = data?.warnings || [];
 
   return (
     <div className="space-y-6">
+      {warnings.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 p-4 space-y-1"
+        >
+          <div className="text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200">
+            Some Supabase tables reported errors:
+          </div>
+          <ul className="list-disc pl-5 space-y-0.5 text-xs font-mono text-amber-800 dark:text-amber-300 break-all">
+            {warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>

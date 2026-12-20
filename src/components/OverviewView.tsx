@@ -36,6 +36,7 @@ interface StatsResponse {
   configured: boolean;
   demoMode?: boolean;
   missing: string[];
+  warnings?: string[];
   stats: DashboardStats | null;
   trends?: DailyTrendPoint[];
   recentPending: PaymentSubmission[];
@@ -110,9 +111,27 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
 
   const stats = data?.stats;
   const recentPending = data?.recentPending || [];
+  const warnings = data?.warnings || [];
 
   return (
     <div className="space-y-6">
+      {warnings.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 p-4 space-y-1.5"
+        >
+          <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>Some Supabase tables reported errors:</span>
+          </div>
+          <ul className="list-disc pl-6 space-y-0.5 text-xs font-mono text-amber-800 dark:text-amber-300 break-all">
+            {warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100">
