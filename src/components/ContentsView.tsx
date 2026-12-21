@@ -221,12 +221,19 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
             Audit missing Short Note PDFs, question JSON counts, and Hugging Face links
           </p>
         </div>
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+          <button
+            type="button"
+            onClick={() => onNavigate('questions')}
+            className="inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap"
+          >
+            Question Bank
+          </button>
           <button
             type="button"
             onClick={loadContents}
             disabled={loading}
-            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
             aria-label="Refresh curriculum"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -234,7 +241,7 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
           <button
             type="button"
             onClick={() => openCreate()}
-            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
             <span>Add Content</span>

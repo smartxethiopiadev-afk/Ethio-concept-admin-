@@ -2,6 +2,7 @@ import type {
   FeedbackReport,
   LearningContent,
   PaymentSubmission,
+  QuestionItem,
   StudentRecord,
 } from '../src/types/admin.ts';
 
@@ -26,6 +27,7 @@ export interface SampleStore {
   contents: LearningContent[];
   leaderboard: SampleLeaderboardRow[];
   feedback: FeedbackReport[];
+  questions: QuestionItem[];
 }
 
 function hoursAgo(h: number): string {
@@ -686,7 +688,194 @@ export function createInitialSampleStore(): SampleStore {
     },
   ];
 
-  return {students, payments, contents, leaderboard, feedback};
+  const questions: QuestionItem[] = [
+    {
+      id: 'q-1001',
+      grade: 12,
+      subject: 'Physics',
+      unit: 3,
+      stream: 'Natural',
+      category: 'exam',
+      exam_year: 2016,
+      question_text:
+        'A point charge of +4 μC is placed 0.2 m away from a charge of -2 μC in a vacuum. What is the magnitude of the electrostatic force between them? (k = 9 × 10⁹ N·m²/C²)',
+      options: {
+        A: '0.9 N',
+        B: '1.8 N',
+        C: '3.6 N',
+        D: '7.2 N',
+      },
+      correct_answer: 'B',
+      explanation:
+        'Using Coulomb’s Law: F = k|q₁q₂|/r² = (9×10⁹ × 4×10⁻⁶ × 2×10⁻⁶) / (0.2)² = 0.072 / 0.04 = 1.8 N.',
+      difficulty: 'medium',
+      source_file: 'g12/physics/entrance-2016.json',
+      created_at: hoursAgo(240),
+    },
+    {
+      id: 'q-1002',
+      grade: 12,
+      subject: 'Mathematics',
+      unit: 1,
+      stream: 'Natural',
+      category: 'exam',
+      exam_year: 2016,
+      question_text:
+        'If the first term of an arithmetic progression is 5 and the 10th term is 32, what is the sum of the first 10 terms?',
+      options: {
+        A: '175',
+        B: '185',
+        C: '195',
+        D: '210',
+      },
+      correct_answer: 'B',
+      explanation:
+        'S₁₀ = (n/2)(a₁ + a₁₀) = (10/2)(5 + 32) = 5 × 37 = 185.',
+      difficulty: 'easy',
+      source_file: 'g12/math/entrance-2016.json',
+      created_at: hoursAgo(220),
+    },
+    {
+      id: 'q-1003',
+      grade: 12,
+      subject: 'Chemistry',
+      unit: 1,
+      stream: 'Natural',
+      category: 'exam',
+      exam_year: 2015,
+      question_text:
+        'What is the pH of a 0.001 M aqueous solution of HCl at 25°C?',
+      options: {
+        A: '1.0',
+        B: '2.0',
+        C: '3.0',
+        D: '11.0',
+      },
+      correct_answer: 'C',
+      explanation:
+        'HCl is a strong acid that dissociates completely, so [H⁺] = 10⁻³ M. pH = -log₁₀(10⁻³) = 3.0.',
+      difficulty: 'easy',
+      source_file: 'g12/chemistry/entrance-2015.json',
+      created_at: hoursAgo(200),
+    },
+    {
+      id: 'q-1004',
+      grade: 12,
+      subject: 'Biology',
+      unit: 4,
+      stream: 'Natural',
+      category: 'exam',
+      exam_year: 2016,
+      question_text:
+        'Which enzyme is responsible for unwinding the DNA double helix at the replication fork?',
+      options: {
+        A: 'DNA ligase',
+        B: 'DNA helicase',
+        C: 'DNA polymerase III',
+        D: 'RNA primase',
+      },
+      correct_answer: 'B',
+      explanation:
+        'DNA helicase breaks hydrogen bonds between complementary nitrogenous bases to unwind the double helix during replication.',
+      difficulty: 'easy',
+      source_file: 'g12/biology/entrance-2016.json',
+      created_at: hoursAgo(180),
+    },
+    {
+      id: 'q-1005',
+      grade: 12,
+      subject: 'Economics',
+      unit: 2,
+      stream: 'Social',
+      category: 'exam',
+      exam_year: 2015,
+      question_text:
+        'When the price elasticity of demand for a good is greater than 1 (|Ed| > 1), demand is classified as:',
+      options: {
+        A: 'Perfectly inelastic',
+        B: 'Inelastic',
+        C: 'Unitary elastic',
+        D: 'Elastic',
+      },
+      correct_answer: 'D',
+      explanation:
+        'A good has elastic demand when the percentage change in quantity demanded exceeds the percentage change in price (|Ed| > 1).',
+      difficulty: 'easy',
+      source_file: 'g12/economics/entrance-2015.json',
+      created_at: hoursAgo(160),
+    },
+    {
+      id: 'q-1006',
+      grade: 12,
+      subject: 'English',
+      unit: 2,
+      stream: 'Common',
+      category: 'exam',
+      exam_year: 2016,
+      question_text:
+        'Had Selam studied harder during the semester, she _______ the national entrance examination with distinction.',
+      options: {
+        A: 'will pass',
+        B: 'would pass',
+        C: 'would have passed',
+        D: 'passed',
+      },
+      correct_answer: 'C',
+      explanation:
+        'This is a Type 3 (inverted) conditional referring to an unreal past condition, so the main clause uses "would have + past participle".',
+      difficulty: 'medium',
+      source_file: 'g12/english/entrance-2016.json',
+      created_at: hoursAgo(140),
+    },
+    {
+      id: 'q-1007',
+      grade: 12,
+      subject: 'History',
+      unit: 5,
+      stream: 'Social',
+      category: 'practice',
+      exam_year: null,
+      question_text:
+        'The Battle of Adwa, where Ethiopian forces decisively defeated the Italian army, took place in:',
+      options: {
+        A: 'March 1889',
+        B: 'March 1896',
+        C: 'May 1936',
+        D: 'May 1941',
+      },
+      correct_answer: 'B',
+      explanation:
+        'The Battle of Adwa occurred on March 1, 1896 (Yekatit 23, 1888 E.C.), safeguarding Ethiopia’s sovereignty.',
+      difficulty: 'easy',
+      source_file: 'g12/history/u5-practice.json',
+      created_at: hoursAgo(110),
+    },
+    {
+      id: 'q-1008',
+      grade: 11,
+      subject: 'Physics',
+      unit: 2,
+      stream: 'Natural',
+      category: 'practice',
+      exam_year: null,
+      question_text:
+        'A projectile is launched horizontally from a 45 m high cliff with speed 20 m/s. Ignoring air resistance, how long does it take to hit the ground? (g = 10 m/s²)',
+      options: {
+        A: '2 s',
+        B: '3 s',
+        C: '4.5 s',
+        D: '9 s',
+      },
+      correct_answer: 'B',
+      explanation:
+        'Vertical displacement: h = ½gt² → 45 = 5t² → t² = 9 → t = 3 s.',
+      difficulty: 'medium',
+      source_file: 'g11/physics/u2-practice.json',
+      created_at: hoursAgo(90),
+    },
+  ];
+
+  return {students, payments, contents, leaderboard, feedback, questions};
 }
 
 function escapeXml(str: string): string {

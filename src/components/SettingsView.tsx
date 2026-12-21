@@ -98,12 +98,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         : 'Pending bot token for Telegram receipt previews',
     },
     {
-      name: 'Hugging Face Media Dataset',
-      env: 'HF_TOKEN',
+      name: 'Hugging Face Question Dataset',
+      env: 'HF_TOKEN + HF_DATASET_REPO',
       ready: authStatus.integrations.huggingface,
       detail: authStatus.integrations.huggingface
-        ? 'Token configured for private dataset checks'
-        : 'Optional token for private dataset verification',
+        ? `Token configured for live counting & direct pushes${authStatus.integrations.huggingfaceRepo ? ` (${authStatus.integrations.huggingfaceRepo})` : ''}`
+        : 'Add HF_TOKEN (write token) and optional HF_DATASET_REPO in Vercel to count & push question JSONs directly',
     },
     {
       name: 'Invitation Email Service (Gmail SMTP)',
@@ -215,8 +215,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 {cacheInfo.entryCount > 0
-                  ? `${cacheInfo.entryCount} saved snapshots (${formatCacheSize(cacheInfo.approxBytes)}) · Synced ${formatRelativeCacheTime(cacheInfo.lastUpdatedAt)}`
-                  : 'Automatically caches past views and receipts as you browse so you can view them offline'}
+                  ? `${cacheInfo.entryCount} saved snapshots (${formatCacheSize(cacheInfo.approxBytes)}) · Synced ${formatRelativeCacheTime(cacheInfo.lastUpdatedAt)}. Passwords, hashes, and secrets are never cached offline.`
+                  : 'Caches past views and receipts for offline use. Passwords, hashes, invite links, and secrets are never cached offline.'}
               </div>
             </div>
           </div>

@@ -1,0 +1,1680 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CloudUpload,
+  Download,
+  Edit3,
+  ExternalLink,
+  FileSpreadsheet,
+  FileText,
+  FileUp,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {apiRequest} from '../lib/api';
+import {
+  ENTRANCE_EXAM_SAMPLES,
+  PRACTICE_QUIZ_SAMPLES,
+  downloadQuestionsAsCsv,
+  downloadQuestionsAsExcel,
+  downloadQuestionsAsJson,
+  parseQuestionsFile,
+  type ParsedImportResult,
+  type ParsedQuestionDraft,
+} from '../lib/questionIO';
+import type {
+  AdminTab,
+  HuggingFaceFileStat,
+  HuggingFaceOverview,
+  QuestionItem,
+} from '../types/admin';
+import {BottomSheetModal} from './BottomSheetModal';
+
+interface QuestionsViewProps {
+  onNavigate?: (tab: AdminTab) => void;
+}
+
+interface QuestionsResponse {
+  configured: boolean;
+  demoMode?: boolean;
+  needsSqlMigration?: boolean;
+  items: QuestionItem[];
+}
+
+interface BulkImportResponse {
+  ok: boolean;
+  inserted: number;
+  skipped: number;
+  storage?: string;
+  needsSqlMigration?: boolean;
+  errors?: Array<{row: number; message: string}>;
+}
+
+interface HfImportResponse {
+  ok: boolean;
+  sourceFile: string;
+  total?: number;
+  practice?: number;
+  exam?: number;
+  inserted?: number;
+  needsSqlMigration?: boolean;
+  items?: ParsedQuestionDraft[];
+}
+
+interface HfPushResponse {
+  ok: boolean;
+  repo: string;
+  path: string;
+  total: number;
+  practice: number;
+  exam: number;
+  fileUrl: string;
+  commitUrl: string;
+}
+
+type WorkspaceTab = 'bank' | 'huggingface' | 'io';
+
+const SUBJECT_SUGGESTIONS = [
+  'Mathematics',
+  'Physics',
+  'Chemistry',
+  'Biology',
+  'English',
+  'Economics',
+  'History',
+  'Geography',
+  'Citizenship',
+  'ICT',
+  'Amharic',
+];
+
+const EMPTY_FORM = {
+  grade: 12,
+  subject: 'Physics',
+  unit: 1,
+  stream: 'Natural',
+  category: 'exam' as 'practice' | 'exam' | 'quiz',
+  exam_year: '2016',
+  difficulty: 'medium' as 'easy' | 'medium' | 'hard',
+  question_text: '',
+  optionA: '',
+  optionB: '',
+  optionC: '',
+  optionD: '',
+  correct_answer: 'A' as 'A' | 'B' | 'C' | 'D',
+  explanation: '',
+};
+
+function formatFileBytes(bytes: number | null): string {
+  if (!bytes || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export const QuestionsView: React.FC<QuestionsViewProps> = () => {
+  const [subTab, setSubTab] = useState<WorkspaceTab>('bank');
+
+  // Question bank state
+  const [questions, setQuestions] = useState<QuestionItem[]>([]);
+  const [needsSqlMigration, setNeedsSqlMigration] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Filters
+  const [searchQuery, setSearchQuery] = useState('');
+  const [gradeFilter, setGradeFilter] = useState('all');
+  const [subjectFilter, setSubjectFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [streamFilter, setStreamFilter] = useState('all');
+
+  // Expanded preview + inline delete confirm
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Add / Edit modal
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Hugging Face state
+  const [hfOverview, setHfOverview] = useState<HuggingFaceOverview | null>(null);
+  const [hfLoading, setHfLoading] = useState(false);
+  const [hfError, setHfError] = useState<string | null>(null);
+  const [hfImportUrl, setHfImportUrl] = useState('');
+  const [hfImporting, setHfImporting] = useState<string | null>(null);
+  const [hfPreview, setHfPreview] = useState<HfImportResponse | null>(null);
+  const [hfPushPath, setHfPushPath] = useState('questions/ethio_concept_bank.json');
+  const [hfCommitMsg, setHfCommitMsg] = useState('');
+  const [hfPushing, setHfPushing] = useState(false);
+  const [hfPushResult, setHfPushResult] = useState<HfPushResponse | null>(null);
+
+  // Import / Export state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [importFileName, setImportFileName] = useState<string | null>(null);
+  const [importPreview, setImportPreview] = useState<ParsedImportResult | null>(null);
+  const [parsingFile, setParsingFile] = useState(false);
+  const [committingImport, setCommittingImport] = useState(false);
+
+  const loadQuestions = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<QuestionsResponse>('/api/questions');
+      setQuestions(res.items || []);
+      setNeedsSqlMigration(Boolean(res.needsSqlMigration));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load questions.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadHfOverview = useCallback(async () => {
+    setHfLoading(true);
+    setHfError(null);
+    try {
+      const res = await apiRequest<HuggingFaceOverview>('/api/huggingface/overview');
+      setHfOverview(res);
+    } catch (err) {
+      setHfError(
+        err instanceof Error ? err.message : 'Could not load Hugging Face overview.'
+      );
+    } finally {
+      setHfLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadQuestions();
+    loadHfOverview();
+  }, [loadQuestions, loadHfOverview]);
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    setTimeout(() => {
+      setNotice((prev) => (prev === msg ? null : prev));
+    }, 5500);
+  }, []);
+
+  const subjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const q of questions) {
+      if (q.subject) set.add(q.subject);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [questions]);
+
+  const filteredQuestions = useMemo(() => {
+    const needle = searchQuery.trim().toLowerCase();
+    return questions.filter((item) => {
+      if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) return false;
+      if (
+        subjectFilter !== 'all' &&
+        item.subject.toLowerCase() !== subjectFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
+      if (
+        streamFilter !== 'all' &&
+        (item.stream || 'Common').toLowerCase() !== streamFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (!needle) return true;
+      return `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`
+        .toLowerCase()
+        .includes(needle);
+    });
+  }, [questions, searchQuery, gradeFilter, subjectFilter, categoryFilter, streamFilter]);
+
+  const counts = useMemo(() => {
+    let exam = 0;
+    let practice = 0;
+    for (const q of questions) {
+      if (q.category === 'exam') exam += 1;
+      else practice += 1;
+    }
+    return {total: questions.length, exam, practice};
+  }, [questions]);
+
+  const openCreateModal = () => {
+    setEditingId(null);
+    setForm(EMPTY_FORM);
+    setFormError(null);
+    setEditorOpen(true);
+  };
+
+  const openEditModal = (item: QuestionItem) => {
+    setEditingId(item.id);
+    setForm({
+      grade: item.grade,
+      subject: item.subject,
+      unit: item.unit,
+      stream: item.stream || 'Common',
+      category:
+        item.category === 'exam' || item.category === 'quiz' ? item.category : 'practice',
+      exam_year: item.exam_year ? String(item.exam_year) : '',
+      difficulty:
+        item.difficulty === 'easy' || item.difficulty === 'hard'
+          ? item.difficulty
+          : 'medium',
+      question_text: item.question_text,
+      optionA: item.options.A || '',
+      optionB: item.options.B || '',
+      optionC: item.options.C || '',
+      optionD: item.options.D || '',
+      correct_answer: (['A', 'B', 'C', 'D'].includes(item.correct_answer)
+        ? item.correct_answer
+        : 'A') as 'A' | 'B' | 'C' | 'D',
+      explanation: item.explanation || '',
+    });
+    setFormError(null);
+    setEditorOpen(true);
+  };
+
+  const handleSaveQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setFormError(null);
+    const payload = {
+      grade: Number(form.grade),
+      subject: form.subject.trim(),
+      unit: Number(form.unit),
+      stream: form.stream,
+      category: form.category,
+      exam_year:
+        form.category === 'exam' && /^\d{4}$/.test(form.exam_year.trim())
+          ? Number(form.exam_year.trim())
+          : null,
+      difficulty: form.difficulty,
+      question_text: form.question_text.trim(),
+      options: {
+        A: form.optionA.trim(),
+        B: form.optionB.trim(),
+        C: form.optionC.trim(),
+        D: form.optionD.trim(),
+      },
+      correct_answer: form.correct_answer,
+      explanation: form.explanation.trim() || null,
+    };
+
+    try {
+      if (editingId) {
+        await apiRequest(`/api/questions/${encodeURIComponent(editingId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        showNotice('Question updated.');
+      } else {
+        await apiRequest('/api/questions', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        showNotice('New question added to the bank.');
+      }
+      setEditorOpen(false);
+      await loadQuestions();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save question.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteQuestion = async (id: string) => {
+    setDeletingId(id);
+    setError(null);
+    try {
+      await apiRequest(`/api/questions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      setQuestions((prev) => prev.filter((q) => q.id !== id));
+      setConfirmDeleteId(null);
+      if (expandedId === id) setExpandedId(null);
+      showNotice('Question deleted.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete question.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  // File Import Handlers
+  const handleFileSelected = async (file: File | null) => {
+    if (!file) return;
+    setParsingFile(true);
+    setError(null);
+    setImportFileName(file.name);
+    try {
+      const parsed = await parseQuestionsFile(file);
+      setImportPreview(parsed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not parse uploaded file.');
+      setImportPreview(null);
+    } finally {
+      setParsingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleCommitBulkImport = async () => {
+    if (!importPreview || importPreview.valid.length === 0) return;
+    setCommittingImport(true);
+    setError(null);
+    try {
+      const res = await apiRequest<BulkImportResponse>('/api/questions/bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_file: importFileName || 'bulk-upload',
+          items: importPreview.valid,
+        }),
+      });
+      if (res.needsSqlMigration) setNeedsSqlMigration(true);
+      showNotice(
+        `Imported ${res.inserted} questions${res.skipped > 0 ? ` (${res.skipped} skipped)` : ''}.`
+      );
+      setImportPreview(null);
+      setImportFileName(null);
+      await loadQuestions();
+      setSubTab('bank');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk import failed.');
+    } finally {
+      setCommittingImport(false);
+    }
+  };
+
+  // Hugging Face Handlers
+  const handleHfAction = async (url: string, mode: 'preview' | 'import') => {
+    const clean = url.trim();
+    if (!clean) return;
+    setHfImporting(clean);
+    setHfError(null);
+    try {
+      const res = await apiRequest<HfImportResponse>('/api/huggingface/import', {
+        method: 'POST',
+        body: JSON.stringify({url: clean, mode}),
+      });
+      if (mode === 'preview') {
+        setHfPreview(res);
+      } else {
+        if (res.needsSqlMigration) setNeedsSqlMigration(true);
+        showNotice(`Imported ${res.inserted || 0} questions from ${res.sourceFile}.`);
+        setHfPreview(null);
+        await loadQuestions();
+        setSubTab('bank');
+      }
+    } catch (err) {
+      setHfError(
+        err instanceof Error ? err.message : 'Failed to read Hugging Face JSON.'
+      );
+    } finally {
+      setHfImporting(null);
+    }
+  };
+
+  const handlePushToHf = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (filteredQuestions.length === 0) {
+      setHfError('No questions match your current filter to push.');
+      return;
+    }
+    setHfPushing(true);
+    setHfError(null);
+    setHfPushResult(null);
+    try {
+      const res = await apiRequest<HfPushResponse>('/api/huggingface/push', {
+        method: 'POST',
+        body: JSON.stringify({
+          path: hfPushPath.trim(),
+          commitMessage: hfCommitMsg.trim() || undefined,
+          items: filteredQuestions,
+        }),
+      });
+      setHfPushResult(res);
+      showNotice(`Pushed ${res.total} questions to ${res.repo}/${res.path}.`);
+      loadHfOverview();
+    } catch (err) {
+      setHfError(
+        err instanceof Error ? err.message : 'Failed to push JSON to Hugging Face.'
+      );
+    } finally {
+      setHfPushing(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Page Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+            Question Bank
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+            Manage practice &amp; entrance exam items, sync with Hugging Face, or import CSV, Excel, and JSON
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              loadQuestions();
+              loadHfOverview();
+            }}
+            disabled={loading || hfLoading}
+            aria-label="Refresh questions and Hugging Face counts"
+            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors"
+          >
+            <RefreshCw
+              className={`w-4 h-4 ${loading || hfLoading ? 'animate-spin' : ''}`}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('io')}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap transition-colors"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Import / Samples</span>
+          </button>
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Question</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Notices */}
+      {needsSqlMigration && (
+        <div
+          role="alert"
+          className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            Showing sample memory store because the{' '}
+            <span className="font-mono font-semibold">public.questions</span> table does not exist yet in Supabase. Run{' '}
+            <span className="font-mono font-semibold">supabase_questions_table.sql</span> once in Supabase SQL Editor to persist changes permanently.
+          </span>
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-4 py-3 text-xs text-red-700 dark:text-red-300"
+        >
+          {error}
+        </div>
+      )}
+
+      {/* 4-Column Flat KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
+        <div className="p-4 border-r lg:border-r-0 border-slate-200 dark:border-slate-800">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Question Bank
+          </div>
+          <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+            {counts.total.toLocaleString()}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {subjects.length} {subjects.length === 1 ? 'subject' : 'subjects'}
+          </div>
+        </div>
+        <div className="p-4">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Entrance Exam
+          </div>
+          <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+            {counts.exam.toLocaleString()}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Grade 12 national prep
+          </div>
+        </div>
+        <div className="p-4 border-r lg:border-r-0 border-slate-200 dark:border-slate-800">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Practice &amp; Quiz
+          </div>
+          <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+            {counts.practice.toLocaleString()}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Unit-level exercises
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setSubTab('huggingface')}
+          className="p-4 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+        >
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Hugging Face Live
+          </div>
+          <div className="mt-1.5 font-display text-2xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+            {hfLoading && !hfOverview
+              ? '...'
+              : (hfOverview?.totalQuestions ?? 0).toLocaleString()}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
+            {hfOverview
+              ? `${hfOverview.totalJsonFiles} JSON files · ${hfOverview.examCount}E / ${hfOverview.practiceCount}P`
+              : 'Inspect dataset repo'}
+          </div>
+        </button>
+      </div>
+
+      {/* Underline Workspace Tabs */}
+      <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-5 overflow-x-auto no-scrollbar">
+        {[
+          {id: 'bank' as const, label: `All Questions (${filteredQuestions.length})`},
+          {
+            id: 'huggingface' as const,
+            label: `Hugging Face Sync${hfOverview ? ` (${hfOverview.totalJsonFiles})` : ''}`,
+          },
+          {id: 'io' as const, label: 'Import / Export'},
+        ].map((tab) => {
+          const active = subTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSubTab(tab.id)}
+              className={`relative pb-3 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                active
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              {tab.label}
+              {active && (
+                <span
+                  aria-hidden="true"
+                  className="absolute left-0 right-0 bottom-0 h-0.5 bg-emerald-600 dark:bg-emerald-400"
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ==================== TAB 1: QUESTION BANK CRUD ==================== */}
+      {subTab === 'bank' && (
+        <div className="space-y-4">
+          {/* Filters */}
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-2.5">
+            <div className="col-span-2 relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search question, option, or explanation..."
+                className="w-full min-h-[42px] pl-9 pr-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
+              />
+            </div>
+            <select
+              aria-label="Filter by grade"
+              value={gradeFilter}
+              onChange={(e) => setGradeFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
+            >
+              <option value="all">All Grades</option>
+              <option value="9">Grade 9</option>
+              <option value="10">Grade 10</option>
+              <option value="11">Grade 11</option>
+              <option value="12">Grade 12</option>
+            </select>
+            <select
+              aria-label="Filter by subject"
+              value={subjectFilter}
+              onChange={(e) => setSubjectFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
+            >
+              <option value="all">All Subjects</option>
+              {subjects.map((sub) => (
+                <option key={sub} value={sub}>
+                  {sub}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by category"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
+            >
+              <option value="all">All Categories</option>
+              <option value="exam">Entrance Exam</option>
+              <option value="practice">Practice</option>
+              <option value="quiz">Quiz</option>
+            </select>
+            <select
+              aria-label="Filter by stream"
+              value={streamFilter}
+              onChange={(e) => setStreamFilter(e.target.value)}
+              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
+            >
+              <option value="all">All Streams</option>
+              <option value="Natural">Natural</option>
+              <option value="Social">Social</option>
+              <option value="Common">Common</option>
+            </select>
+          </div>
+
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+            {loading && questions.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                Loading questions...
+              </div>
+            ) : filteredQuestions.length === 0 ? (
+              <div className="p-10 text-center space-y-3">
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  No questions match your current filters.
+                </p>
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={openCreateModal}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-lg bg-emerald-600 text-white text-xs font-semibold"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add Question</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('io')}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Import CSV / Excel / JSON</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                {filteredQuestions.map((item) => {
+                  const isExpanded = expandedId === item.id;
+                  const isConfirming = confirmDeleteId === item.id;
+                  return (
+                    <div key={item.id} className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                      <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedId((prev) => (prev === item.id ? null : item.id))
+                          }
+                          className="text-left flex-1 min-w-0 space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                              G{item.grade}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-slate-700 dark:text-slate-300">
+                              {item.subject}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">Unit {item.unit}</span>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                item.category === 'exam'
+                                  ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                                  : 'font-medium text-slate-600 dark:text-slate-400'
+                              }
+                            >
+                              {item.category === 'exam'
+                                ? `Entrance${item.exam_year ? ` ${item.exam_year}` : ''}`
+                                : item.category === 'quiz'
+                                  ? 'Quiz'
+                                  : 'Practice'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.stream || 'Common'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                              Ans: {item.correct_answer}
+                            </span>
+                          </div>
+                          <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+                            {item.question_text}
+                          </p>
+                        </button>
+
+                        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedId((prev) => (prev === item.id ? null : item.id))
+                            }
+                            aria-label={isExpanded ? 'Collapse preview' : 'Preview options'}
+                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="w-4 h-4" />
+                            ) : (
+                              <ChevronDown className="w-4 h-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(item)}
+                            aria-label="Edit question"
+                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          {isConfirming ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={deletingId === item.id}
+                                onClick={() => handleDeleteQuestion(item.id)}
+                                className="min-h-[36px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                              >
+                                {deletingId === item.id ? '...' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(item.id)}
+                              aria-label="Delete question"
+                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/40 space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+                            {(['A', 'B', 'C', 'D'] as const).map((key) => {
+                              const optText = item.options[key];
+                              if (!optText) return null;
+                              const isRight = item.correct_answer === key;
+                              return (
+                                <div
+                                  key={key}
+                                  className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
+                                    isRight
+                                      ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
+                                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  <span className="font-mono font-bold shrink-0">
+                                    {key}.
+                                  </span>
+                                  <span className="flex-1">{optText}</span>
+                                  {isRight && (
+                                    <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {item.explanation && (
+                            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                              <strong className="font-semibold text-slate-800 dark:text-slate-200">
+                                Explanation:{' '}
+                              </strong>
+                              {item.explanation}
+                            </p>
+                          )}
+                          {item.source_file && (
+                            <p className="text-[11px] font-mono text-slate-400">
+                              Source: {item.source_file}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 2: HUGGING FACE SYNC ==================== */}
+      {subTab === 'huggingface' && (
+        <div className="space-y-4">
+          {hfError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-4 py-3 text-xs text-red-700 dark:text-red-300"
+            >
+              {hfError}
+            </div>
+          )}
+
+          {/* Repo Summary Bar */}
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Connected Dataset Repository
+              </div>
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 break-all">
+                  {hfOverview?.repo || 'schoolpage/ethio-concept-media'}
+                </span>
+                <span
+                  className={`text-xs font-medium ${
+                    hfOverview?.repoReachable
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {hfLoading && !hfOverview
+                    ? 'Scanning...'
+                    : hfOverview?.repoReachable
+                      ? 'Connected'
+                      : 'Fallback / Link mode'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {hfOverview?.repoError
+                  ? hfOverview.repoError
+                  : hfOverview?.hasWriteToken
+                    ? 'HF_TOKEN is configured server-side — direct dataset push enabled.'
+                    : 'Add HF_TOKEN (write token) and optional HF_DATASET_REPO in Vercel to push JSONs directly.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadHfOverview}
+              disabled={hfLoading}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${hfLoading ? 'animate-spin' : ''}`} />
+              <span>Rescan HF</span>
+            </button>
+          </div>
+
+          {/* Push & Import Side by Side */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Import by HF URL */}
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Import JSON from Hugging Face URL
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Reads JSON server-side from huggingface.co or *.hf.co
+                </p>
+              </div>
+              <input
+                type="url"
+                value={hfImportUrl}
+                onChange={(e) => setHfImportUrl(e.target.value)}
+                placeholder="https://huggingface.co/datasets/.../resolve/main/questions.json"
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950 text-xs font-mono"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!hfImportUrl.trim() || hfImporting !== null}
+                  onClick={() => handleHfAction(hfImportUrl, 'preview')}
+                  className="min-h-[38px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {hfImporting === hfImportUrl.trim() ? 'Loading...' : 'Preview Count'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!hfImportUrl.trim() || hfImporting !== null}
+                  onClick={() => handleHfAction(hfImportUrl, 'import')}
+                  className="min-h-[38px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  Import to Bank
+                </button>
+              </div>
+              {hfPreview && (
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+                  <span className="tabular-nums">
+                    Found <strong>{hfPreview.total}</strong> questions in{' '}
+                    <span className="font-mono">{hfPreview.sourceFile}</span> ({hfPreview.practice}P /{' '}
+                    {hfPreview.exam}E)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleHfAction(hfImportUrl, 'import')}
+                    className="font-semibold underline shrink-0"
+                  >
+                    Import Now
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Push Filtered Questions to HF */}
+            <form
+              onSubmit={handlePushToHf}
+              className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
+            >
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Push Filtered Bank to Hugging Face
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  Uploads {filteredQuestions.length} filtered questions as structured JSON via HF Hub API
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  required
+                  value={hfPushPath}
+                  onChange={(e) => setHfPushPath(e.target.value)}
+                  placeholder="questions/g12_physics.json"
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950 text-xs font-mono"
+                />
+                <input
+                  type="text"
+                  value={hfCommitMsg}
+                  onChange={(e) => setHfCommitMsg(e.target.value)}
+                  placeholder="Commit note (optional)"
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950 text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={hfPushing || filteredQuestions.length === 0}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-50"
+              >
+                <CloudUpload className="w-4 h-4" />
+                <span>
+                  {hfPushing
+                    ? 'Pushing to Hugging Face...'
+                    : `Push ${filteredQuestions.length} Questions`}
+                </span>
+              </button>
+              {hfPushResult && (
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+                  <span>
+                    Committed {hfPushResult.total} Q to{' '}
+                    <span className="font-mono">{hfPushResult.path}</span>
+                  </span>
+                  <a
+                    href={hfPushResult.commitUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold underline shrink-0"
+                  >
+                    <span>View</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
+            </form>
+          </div>
+
+          {/* Per-File Live Counts Table */}
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Dataset JSON Files &amp; Live Counts
+              </h3>
+              <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {hfOverview?.totalQuestions ?? 0} total questions
+              </span>
+            </div>
+
+            {!hfOverview || hfOverview.files.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                {hfLoading
+                  ? 'Scanning Hugging Face repository...'
+                  : 'No JSON question files discovered yet.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 text-xs font-medium text-slate-500 dark:text-slate-400">
+                      <th className="py-2.5 px-4">File Path</th>
+                      <th className="py-2.5 px-4">Scope</th>
+                      <th className="py-2.5 px-4 text-right">Total</th>
+                      <th className="py-2.5 px-4 text-right">Practice</th>
+                      <th className="py-2.5 px-4 text-right">Exam</th>
+                      <th className="py-2.5 px-4 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-sm">
+                    {hfOverview.files.map((f: HuggingFaceFileStat) => (
+                      <tr
+                        key={`${f.url}-${f.path}`}
+                        className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                      >
+                        <td className="py-2.5 px-4 max-w-[280px]">
+                          <div className="font-mono text-xs text-slate-900 dark:text-slate-100 truncate">
+                            {f.path}
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            {f.error
+                              ? f.error
+                              : f.size
+                                ? formatFileBytes(f.size)
+                                : f.status === 'linked'
+                                  ? 'Linked content'
+                                  : 'Verified JSON'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          {f.grade ? `G${f.grade}` : '—'} · {f.subject || 'General'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                          {f.total.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                          {f.practice.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                          {f.exam.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={hfImporting !== null}
+                            onClick={() => {
+                              setHfImportUrl(f.url);
+                              handleHfAction(f.url, 'import');
+                            }}
+                            className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            {hfImporting === f.url ? '...' : 'Import'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: IMPORT / EXPORT & SAMPLES ==================== */}
+      {subTab === 'io' && (
+        <div className="space-y-4">
+          {/* Drag & Drop File Upload */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              const file = e.dataTransfer.files?.[0] || null;
+              handleFileSelected(file);
+            }}
+            className={`rounded-xl border-2 border-dashed p-6 sm:p-8 text-center transition-colors ${
+              dragActive
+                ? 'border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30'
+                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900'
+            }`}
+          >
+            <FileUp className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
+            <h3 className="mt-2 font-display text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
+              Upload Questions File (CSV, Excel, or JSON)
+            </h3>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+              Supports <span className="font-mono">.xlsx</span>,{' '}
+              <span className="font-mono">.xls</span>,{' '}
+              <span className="font-mono">.csv</span>, and Hugging Face{' '}
+              <span className="font-mono">.json</span> formats with automatic column mapping &amp; validation preview.
+            </p>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.csv,.xlsx,.xls"
+              className="hidden"
+              onChange={(e) => handleFileSelected(e.target.files?.[0] || null)}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={parsingFile}
+              className="mt-4 inline-flex items-center justify-center gap-2 min-h-[42px] px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-60"
+            >
+              <Upload className="w-4 h-4" />
+              <span>{parsingFile ? 'Reading file...' : 'Choose File'}</span>
+            </button>
+          </div>
+
+          {/* Live Import Preview */}
+          {importPreview && (
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Validation Preview · <span className="font-mono">{importFileName}</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    <strong className="text-emerald-700 dark:text-emerald-400">
+                      {importPreview.valid.length} valid
+                    </strong>{' '}
+                    ·{' '}
+                    <strong
+                      className={
+                        importPreview.errors.length > 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-slate-500'
+                      }
+                    >
+                      {importPreview.errors.length} errors
+                    </strong>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportPreview(null);
+                      setImportFileName(null);
+                    }}
+                    className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
+                  >
+                    Discard
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importPreview.valid.length === 0 || committingImport}
+                    onClick={handleCommitBulkImport}
+                    className="min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    {committingImport
+                      ? 'Importing...'
+                      : `Import ${importPreview.valid.length} Questions`}
+                  </button>
+                </div>
+              </div>
+
+              {importPreview.errors.length > 0 && (
+                <div className="px-4 sm:px-5 py-3 bg-red-50/60 dark:bg-red-950/30 border-b border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 space-y-1">
+                  <div className="font-semibold">Rows with issues (will be skipped):</div>
+                  <ul className="list-disc pl-5 space-y-0.5">
+                    {importPreview.errors.slice(0, 8).map((err, i) => (
+                      <li key={i}>
+                        Row {err.row}: {err.message}
+                      </li>
+                    ))}
+                    {importPreview.errors.length > 8 && (
+                      <li>...and {importPreview.errors.length - 8} more</li>
+                    )}
+                  </ul>
+                </div>
+              )}
+
+              {importPreview.valid.length > 0 && (
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-80 overflow-y-auto">
+                  {importPreview.valid.slice(0, 25).map((q, idx) => (
+                    <div key={idx} className="px-4 sm:px-5 py-3 space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                          G{q.grade}
+                        </span>
+                        <span>·</span>
+                        <span>{q.subject}</span>
+                        <span>·</span>
+                        <span>Unit {q.unit}</span>
+                        <span>·</span>
+                        <span>{q.category}</span>
+                        <span>·</span>
+                        <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
+                          Ans: {q.correct_answer}
+                        </span>
+                      </div>
+                      <p className="text-xs sm:text-sm text-slate-900 dark:text-slate-100">
+                        {q.question_text}
+                      </p>
+                    </div>
+                  ))}
+                  {importPreview.valid.length > 25 && (
+                    <div className="px-5 py-2.5 text-xs text-slate-500 dark:text-slate-400 text-center">
+                      Showing first 25 of {importPreview.valid.length} valid questions
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Sample Templates & Export */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Download Sample Templates
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Ready-to-edit Entrance Exam &amp; Practice Quiz examples
+                </p>
+              </div>
+
+              <div className="space-y-3 divide-y divide-slate-200 dark:divide-slate-800">
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Grade 12 Entrance Exam Samples ({ENTRANCE_EXAM_SAMPLES.length} items)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsJson(
+                          ENTRANCE_EXAM_SAMPLES,
+                          'entrance_exam_sample.json'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsExcel(
+                          ENTRANCE_EXAM_SAMPLES,
+                          'entrance_exam_sample.xlsx'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Excel (.xlsx)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsCsv(
+                          ENTRANCE_EXAM_SAMPLES,
+                          'entrance_exam_sample.csv'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>CSV</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pt-3 space-y-2">
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Practice &amp; Unit Quiz Samples ({PRACTICE_QUIZ_SAMPLES.length} items)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsJson(
+                          PRACTICE_QUIZ_SAMPLES,
+                          'practice_quiz_sample.json'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsExcel(
+                          PRACTICE_QUIZ_SAMPLES,
+                          'practice_quiz_sample.xlsx'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Excel (.xlsx)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsCsv(
+                          PRACTICE_QUIZ_SAMPLES,
+                          'practice_quiz_sample.csv'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>CSV</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Export Current Question Bank
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  Downloads the {filteredQuestions.length} currently filtered questions
+                </p>
+              </div>
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={filteredQuestions.length === 0}
+                  onClick={() =>
+                    downloadQuestionsAsJson(
+                      filteredQuestions,
+                      'ethio_concept_questions_hf.json'
+                    )
+                  }
+                  className="w-full flex items-center justify-between min-h-[44px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-50"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    Export Hugging Face JSON
+                  </span>
+                  <Download className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+                <button
+                  type="button"
+                  disabled={filteredQuestions.length === 0}
+                  onClick={() =>
+                    downloadQuestionsAsExcel(
+                      filteredQuestions,
+                      'ethio_concept_questions.xlsx'
+                    )
+                  }
+                  className="w-full flex items-center justify-between min-h-[44px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-50"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    Export Excel Spreadsheet (.xlsx)
+                  </span>
+                  <Download className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+                <button
+                  type="button"
+                  disabled={filteredQuestions.length === 0}
+                  onClick={() =>
+                    downloadQuestionsAsCsv(
+                      filteredQuestions,
+                      'ethio_concept_questions.csv'
+                    )
+                  }
+                  className="w-full flex items-center justify-between min-h-[44px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-50"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    Export CSV
+                  </span>
+                  <Download className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== ADD / EDIT QUESTION MODAL ==================== */}
+      <BottomSheetModal
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        title={editingId ? 'Edit Question' : 'Add Question'}
+        subtitle="Add Grade 9–12 practice or entrance exam multiple-choice items"
+      >
+        <form onSubmit={handleSaveQuestion} className="space-y-4">
+          {formError && (
+            <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+              {formError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Grade
+              </label>
+              <select
+                value={form.grade}
+                onChange={(e) => setForm({...form, grade: Number(e.target.value)})}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value={9}>Grade 9</option>
+                <option value={10}>Grade 10</option>
+                <option value={11}>Grade 11</option>
+                <option value={12}>Grade 12</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Subject
+              </label>
+              <input
+                type="text"
+                required
+                list="subject-suggestions"
+                value={form.subject}
+                onChange={(e) => setForm({...form, subject: e.target.value})}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              />
+              <datalist id="subject-suggestions">
+                {SUBJECT_SUGGESTIONS.map((s) => (
+                  <option key={s} value={s} />
+                ))}
+              </datalist>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Unit
+              </label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={form.unit}
+                onChange={(e) => setForm({...form, unit: Number(e.target.value)})}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Category
+              </label>
+              <select
+                value={form.category}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    category: e.target.value as 'practice' | 'exam' | 'quiz',
+                  })
+                }
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="exam">Entrance Exam</option>
+                <option value="practice">Practice</option>
+                <option value="quiz">Quiz</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Stream
+              </label>
+              <select
+                value={form.stream}
+                onChange={(e) => setForm({...form, stream: e.target.value})}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="Common">Common</option>
+                <option value="Natural">Natural</option>
+                <option value="Social">Social</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Exam Year
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={4}
+                placeholder="2016"
+                disabled={form.category !== 'exam'}
+                value={form.exam_year}
+                onChange={(e) =>
+                  setForm({...form, exam_year: e.target.value.replace(/\D/g, '')})
+                }
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono disabled:opacity-50"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Difficulty
+              </label>
+              <select
+                value={form.difficulty}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    difficulty: e.target.value as 'easy' | 'medium' | 'hard',
+                  })
+                }
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Question Text
+            </label>
+            <textarea
+              required
+              rows={3}
+              value={form.question_text}
+              onChange={(e) => setForm({...form, question_text: e.target.value})}
+              placeholder="Write the question prompt clearly..."
+              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {([
+              ['A', 'optionA', true],
+              ['B', 'optionB', true],
+              ['C', 'optionC', false],
+              ['D', 'optionD', false],
+            ] as const).map(([letter, key, req]) => (
+              <div key={letter}>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  <span>Option {letter}</span>
+                  <button
+                    type="button"
+                    onClick={() => setForm({...form, correct_answer: letter})}
+                    className={`text-[11px] font-semibold ${
+                      form.correct_answer === letter
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-400 hover:text-slate-600'
+                    }`}
+                  >
+                    {form.correct_answer === letter ? '✓ Correct' : 'Mark correct'}
+                  </button>
+                </label>
+                <input
+                  type="text"
+                  required={req}
+                  value={form[key]}
+                  onChange={(e) => setForm({...form, [key]: e.target.value})}
+                  placeholder={`Choice ${letter}`}
+                  className={`w-full min-h-[42px] px-3 rounded-lg border text-sm bg-white dark:bg-slate-950 ${
+                    form.correct_answer === letter
+                      ? 'border-emerald-500 ring-1 ring-emerald-500/30'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                />
+              </div>
+            ))}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Explanation (Optional)
+            </label>
+            <textarea
+              rows={2}
+              value={form.explanation}
+              onChange={(e) => setForm({...form, explanation: e.target.value})}
+              placeholder="Step-by-step solution shown after student answers..."
+              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setEditorOpen(false)}
+              className="min-h-[42px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="min-h-[42px] px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+            >
+              {saving ? 'Saving...' : editingId ? 'Save Changes' : 'Create Question'}
+            </button>
+          </div>
+        </form>
+      </BottomSheetModal>
+    </div>
+  );
+};

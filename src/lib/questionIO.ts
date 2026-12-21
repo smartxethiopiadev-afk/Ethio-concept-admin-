@@ -1,0 +1,489 @@
+import * as XLSX from 'xlsx';
+import type {QuestionItem} from '../types/admin';
+
+export interface ParsedQuestionDraft {
+  grade: number;
+  subject: string;
+  unit: number;
+  stream: string | null;
+  category: 'practice' | 'exam' | 'quiz';
+  exam_year: number | null;
+  question_text: string;
+  options: {
+    A: string;
+    B: string;
+    C: string;
+    D: string;
+  };
+  correct_answer: 'A' | 'B' | 'C' | 'D';
+  explanation: string | null;
+  difficulty: 'easy' | 'medium' | 'hard';
+  source_file?: string | null;
+}
+
+export interface ParsedImportResult {
+  valid: ParsedQuestionDraft[];
+  errors: Array<{row: number; message: string}>;
+  sourceType: 'json' | 'csv' | 'excel';
+}
+
+export const ENTRANCE_EXAM_SAMPLES: ParsedQuestionDraft[] = [
+  {
+    grade: 12,
+    subject: 'Physics',
+    unit: 3,
+    stream: 'Natural',
+    category: 'exam',
+    exam_year: 2016,
+    question_text:
+      'Two resistors of 6 Ω and 3 Ω are connected in parallel across a 12 V battery. What is the total current drawn from the battery?',
+    options: {A: '2 A', B: '4 A', C: '6 A', D: '8 A'},
+    correct_answer: 'C',
+    explanation:
+      'Equivalent resistance Rp = (6 × 3) / (6 + 3) = 2 Ω. Total current I = V / Rp = 12 / 2 = 6 A.',
+    difficulty: 'medium',
+  },
+  {
+    grade: 12,
+    subject: 'Mathematics',
+    unit: 2,
+    stream: 'Natural',
+    category: 'exam',
+    exam_year: 2016,
+    question_text:
+      'What is the derivative of f(x) = 3x⁴ − 5x² + 7 with respect to x?',
+    options: {
+      A: '12x³ − 10x',
+      B: '12x³ − 5x + 7',
+      C: '3x³ − 10x',
+      D: '12x⁴ − 10x',
+    },
+    correct_answer: 'A',
+    explanation:
+      'Applying the power rule term-by-term: f′(x) = 12x³ − 10x + 0 = 12x³ − 10x.',
+    difficulty: 'easy',
+  },
+  {
+    grade: 12,
+    subject: 'Chemistry',
+    unit: 2,
+    stream: 'Natural',
+    category: 'exam',
+    exam_year: 2015,
+    question_text:
+      'Which of the following represents the conjugate base of HSO₄⁻ in aqueous solution?',
+    options: {A: 'H₂SO₄', B: 'SO₄²⁻', C: 'H₃O⁺', D: 'OH⁻'},
+    correct_answer: 'B',
+    explanation:
+      'Removing one proton (H⁺) from HSO₄⁻ produces its conjugate base, the sulfate ion SO₄²⁻.',
+    difficulty: 'easy',
+  },
+  {
+    grade: 12,
+    subject: 'English',
+    unit: 1,
+    stream: 'Common',
+    category: 'exam',
+    exam_year: 2016,
+    question_text:
+      'Choose the word closest in meaning to "meticulous": The researcher kept meticulous records of every trial.',
+    options: {A: 'careless', B: 'thorough', C: 'hurried', D: 'incomplete'},
+    correct_answer: 'B',
+    explanation:
+      '"Meticulous" means showing great attention to detail; very careful and thorough.',
+    difficulty: 'easy',
+  },
+  {
+    grade: 12,
+    subject: 'Economics',
+    unit: 3,
+    stream: 'Social',
+    category: 'exam',
+    exam_year: 2015,
+    question_text:
+      'Which of the following is included when calculating Gross Domestic Product (GDP) by the expenditure approach?',
+    options: {
+      A: 'Transfer payments',
+      B: 'Second-hand car sales',
+      C: 'Government spending on new roads',
+      D: 'Purely financial stock trades',
+    },
+    correct_answer: 'C',
+    explanation:
+      'GDP = C + I + G + (X − M). Government purchases of newly produced goods/services (like roads) are counted in G.',
+    difficulty: 'medium',
+  },
+];
+
+export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
+  {
+    grade: 10,
+    subject: 'Biology',
+    unit: 1,
+    stream: 'Common',
+    category: 'practice',
+    exam_year: null,
+    question_text:
+      'Which organelle is primarily responsible for ATP synthesis during aerobic cellular respiration?',
+    options: {A: 'Ribosome', B: 'Mitochondrion', C: 'Golgi apparatus', D: 'Lysosome'},
+    correct_answer: 'B',
+    explanation:
+      'Mitochondria carry out the Krebs cycle and oxidative phosphorylation to produce ATP.',
+    difficulty: 'easy',
+  },
+  {
+    grade: 11,
+    subject: 'Mathematics',
+    unit: 1,
+    stream: 'Natural',
+    category: 'quiz',
+    exam_year: null,
+    question_text: 'If log₂(x − 1) = 3, what is the value of x?',
+    options: {A: '7', B: '8', C: '9', D: '10'},
+    correct_answer: 'C',
+    explanation: 'Converting to exponential form: x − 1 = 2³ = 8, so x = 9.',
+    difficulty: 'easy',
+  },
+  {
+    grade: 9,
+    subject: 'Chemistry',
+    unit: 2,
+    stream: 'Common',
+    category: 'practice',
+    exam_year: null,
+    question_text:
+      'An atom with atomic number 11 and mass number 23 contains how many neutrons?',
+    options: {A: '11', B: '12', C: '23', D: '34'},
+    correct_answer: 'B',
+    explanation: 'Neutrons = Mass number − Atomic number = 23 − 11 = 12.',
+    difficulty: 'easy',
+  },
+];
+
+function getField(row: Record<string, unknown>, candidates: string[]): unknown {
+  const lowerMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(row)) {
+    lowerMap.set(k.trim().toLowerCase().replace(/[\s-]+/g, '_'), v);
+  }
+  for (const cand of candidates) {
+    const key = cand.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (lowerMap.has(key) && lowerMap.get(key) !== undefined && lowerMap.get(key) !== '') {
+      return lowerMap.get(key);
+    }
+  }
+  return undefined;
+}
+
+function normalizeAnswerLetter(raw: unknown): 'A' | 'B' | 'C' | 'D' | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim().toUpperCase();
+  if (['A', 'B', 'C', 'D'].includes(s)) return s as 'A' | 'B' | 'C' | 'D';
+  if (s === '0' || s === '1ST' || s === 'OPTION A' || s === 'CHOICE A') return 'A';
+  if (s === '1' || s === '2ND' || s === 'OPTION B' || s === 'CHOICE B') return 'B';
+  if (s === '2' || s === '3RD' || s === 'OPTION C' || s === 'CHOICE C') return 'C';
+  if (s === '3' || s === '4TH' || s === 'OPTION D' || s === 'CHOICE D') return 'D';
+  const lead = s.match(/^([ABCD])[).:\s]/);
+  if (lead) return lead[1] as 'A' | 'B' | 'C' | 'D';
+  return null;
+}
+
+function normalizeSingleRow(
+  raw: Record<string, unknown>,
+  fallbackCategory: 'practice' | 'exam' | 'quiz' = 'practice',
+  fallbackSource?: string
+): {item?: ParsedQuestionDraft; error?: string} {
+  const qText = String(
+    getField(raw, ['question_text', 'question', 'stem', 'prompt', 'text']) ?? ''
+  ).trim();
+  if (!qText || qText.length < 4) {
+    return {error: 'Missing question text'};
+  }
+
+  // Extract options from object `{ A, B, C, D }`, array `[a, b, c, d]`, or flat columns
+  let optA = '';
+  let optB = '';
+  let optC = '';
+  let optD = '';
+
+  const nestedOpts = getField(raw, ['options', 'choices']);
+  if (nestedOpts && typeof nestedOpts === 'object' && !Array.isArray(nestedOpts)) {
+    const o = nestedOpts as Record<string, unknown>;
+    optA = String(o.A ?? o.a ?? '').trim();
+    optB = String(o.B ?? o.b ?? '').trim();
+    optC = String(o.C ?? o.c ?? '').trim();
+    optD = String(o.D ?? o.d ?? '').trim();
+  } else if (Array.isArray(nestedOpts)) {
+    optA = String(nestedOpts[0] ?? '').trim();
+    optB = String(nestedOpts[1] ?? '').trim();
+    optC = String(nestedOpts[2] ?? '').trim();
+    optD = String(nestedOpts[3] ?? '').trim();
+  } else {
+    optA = String(getField(raw, ['option_a', 'a', 'choice_a', 'opt_a']) ?? '').trim();
+    optB = String(getField(raw, ['option_b', 'b', 'choice_b', 'opt_b']) ?? '').trim();
+    optC = String(getField(raw, ['option_c', 'c', 'choice_c', 'opt_c']) ?? '').trim();
+    optD = String(getField(raw, ['option_d', 'd', 'choice_d', 'opt_d']) ?? '').trim();
+  }
+
+  if (!optA || !optB) {
+    return {error: 'At least Option A and Option B are required'};
+  }
+
+  const ansRaw = getField(raw, [
+    'correct_answer',
+    'answer',
+    'correct',
+    'correct_option',
+    'correctindex',
+    'correct_index',
+    'key',
+  ]);
+  let ans = normalizeAnswerLetter(ansRaw);
+  // Match text answer to option value if provided as exact option string
+  if (!ans && ansRaw !== undefined) {
+    const ansText = String(ansRaw).trim().toLowerCase();
+    if (ansText && ansText === optA.toLowerCase()) ans = 'A';
+    else if (ansText && ansText === optB.toLowerCase()) ans = 'B';
+    else if (ansText && ansText === optC.toLowerCase()) ans = 'C';
+    else if (ansText && ansText === optD.toLowerCase()) ans = 'D';
+  }
+  if (!ans) {
+    return {error: `Invalid correct_answer (${String(ansRaw ?? 'empty')}); expected A, B, C, or D`};
+  }
+
+  const gradeRaw = Number(getField(raw, ['grade', 'level', 'class']) ?? 12);
+  const grade = [9, 10, 11, 12].includes(gradeRaw) ? gradeRaw : 12;
+
+  const subject = String(getField(raw, ['subject', 'course']) ?? 'General').trim() || 'General';
+  const unitRaw = Number(getField(raw, ['unit', 'chapter', 'topic_unit']) ?? 1);
+  const unit = Number.isFinite(unitRaw) && unitRaw >= 1 ? Math.round(unitRaw) : 1;
+
+  const streamRaw = String(getField(raw, ['stream', 'track']) ?? '').trim();
+  const stream = streamRaw
+    ? /^nat/i.test(streamRaw)
+      ? 'Natural'
+      : /^soc/i.test(streamRaw)
+        ? 'Social'
+        : 'Common'
+    : grade === 11 || grade === 12
+      ? 'Common'
+      : 'Common';
+
+  const catRaw = String(
+    getField(raw, ['category', 'type', 'question_type', 'mode']) ?? fallbackCategory
+  )
+    .trim()
+    .toLowerCase();
+  const category: 'practice' | 'exam' | 'quiz' = catRaw.includes('exam') || catRaw.includes('entrance')
+    ? 'exam'
+    : catRaw.includes('quiz')
+      ? 'quiz'
+      : 'practice';
+
+  const yearVal = getField(raw, ['exam_year', 'year']);
+  const examYear =
+    yearVal !== undefined && /^\d{4}$/.test(String(yearVal).trim())
+      ? Number(String(yearVal).trim())
+      : null;
+
+  const diffRaw = String(getField(raw, ['difficulty', 'level_difficulty']) ?? 'medium')
+    .trim()
+    .toLowerCase();
+  const difficulty: 'easy' | 'medium' | 'hard' =
+    diffRaw === 'easy' || diffRaw === 'hard' ? diffRaw : 'medium';
+
+  const explanationRaw = getField(raw, ['explanation', 'solution', 'rationale', 'note']);
+  const explanation = explanationRaw ? String(explanationRaw).trim() : null;
+
+  return {
+    item: {
+      grade,
+      subject,
+      unit,
+      stream,
+      category,
+      exam_year: examYear,
+      question_text: qText,
+      options: {A: optA, B: optB, C: optC, D: optD},
+      correct_answer: ans,
+      explanation,
+      difficulty,
+      source_file: fallbackSource || null,
+    },
+  };
+}
+
+export function parseQuestionsFromJsonObject(
+  parsed: unknown,
+  sourceName?: string
+): ParsedImportResult {
+  const valid: ParsedQuestionDraft[] = [];
+  const errors: Array<{row: number; message: string}> = [];
+
+  const pushRows = (rows: unknown[], fallbackCategory: 'practice' | 'exam' | 'quiz') => {
+    rows.forEach((row, idx) => {
+      if (!row || typeof row !== 'object') {
+        errors.push({row: idx + 1, message: 'Row is not a JSON object'});
+        return;
+      }
+      const res = normalizeSingleRow(
+        row as Record<string, unknown>,
+        fallbackCategory,
+        sourceName
+      );
+      if (res.item) valid.push(res.item);
+      else errors.push({row: idx + 1, message: res.error || 'Invalid row'});
+    });
+  };
+
+  if (Array.isArray(parsed)) {
+    pushRows(parsed, 'practice');
+  } else if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.practice)) pushRows(obj.practice, 'practice');
+    if (Array.isArray(obj.exam)) pushRows(obj.exam, 'exam');
+    if (Array.isArray(obj.entrance)) pushRows(obj.entrance, 'exam');
+    if (Array.isArray(obj.quiz)) pushRows(obj.quiz, 'quiz');
+    if (Array.isArray(obj.questions)) pushRows(obj.questions, 'practice');
+    if (Array.isArray(obj.data)) pushRows(obj.data, 'practice');
+    if (valid.length === 0 && errors.length === 0 && ('question' in obj || 'question_text' in obj)) {
+      pushRows([obj], 'practice');
+    }
+  } else {
+    errors.push({row: 1, message: 'JSON must be an array or object with questions/practice/exam arrays.'});
+  }
+
+  return {valid, errors, sourceType: 'json'};
+}
+
+export async function parseQuestionsFile(file: File): Promise<ParsedImportResult> {
+  const lowerName = file.name.toLowerCase();
+
+  if (lowerName.endsWith('.json')) {
+    const text = await file.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return {
+        valid: [],
+        errors: [{row: 1, message: 'Invalid JSON syntax. Check commas, quotes, and brackets.'}],
+        sourceType: 'json',
+      };
+    }
+    return parseQuestionsFromJsonObject(parsed, file.name);
+  }
+
+  if (lowerName.endsWith('.csv') || lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, {type: 'array'});
+    const firstSheetName = workbook.SheetNames[0];
+    if (!firstSheetName) {
+      return {
+        valid: [],
+        errors: [{row: 1, message: 'The spreadsheet has no worksheets.'}],
+        sourceType: lowerName.endsWith('.csv') ? 'csv' : 'excel',
+      };
+    }
+    const sheet = workbook.Sheets[firstSheetName];
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {defval: ''});
+    const valid: ParsedQuestionDraft[] = [];
+    const errors: Array<{row: number; message: string}> = [];
+
+    rows.forEach((row, idx) => {
+      const res = normalizeSingleRow(row, 'practice', file.name);
+      if (res.item) valid.push(res.item);
+      else errors.push({row: idx + 2, message: res.error || 'Invalid row'});
+    });
+
+    return {
+      valid,
+      errors,
+      sourceType: lowerName.endsWith('.csv') ? 'csv' : 'excel',
+    };
+  }
+
+  return {
+    valid: [],
+    errors: [{row: 1, message: 'Unsupported file format. Upload .json, .csv, .xlsx, or .xls.'}],
+    sourceType: 'json',
+  };
+}
+
+function toFlatRows(items: Array<ParsedQuestionDraft | QuestionItem>) {
+  return items.map((q) => ({
+    grade: q.grade,
+    subject: q.subject,
+    unit: q.unit,
+    stream: q.stream || 'Common',
+    category: q.category,
+    exam_year: q.exam_year ?? '',
+    difficulty: q.difficulty || 'medium',
+    question_text: q.question_text,
+    option_a: q.options.A,
+    option_b: q.options.B,
+    option_c: q.options.C,
+    option_d: q.options.D,
+    correct_answer: q.correct_answer,
+    explanation: q.explanation || '',
+  }));
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function downloadQuestionsAsJson(
+  items: Array<ParsedQuestionDraft | QuestionItem>,
+  filename: string
+): void {
+  const practice = items.filter((q) => q.category !== 'exam');
+  const exam = items.filter((q) => q.category === 'exam');
+  const payload = {
+    metadata: {
+      source: 'Ethio Concept Center Admin',
+      exported_at: new Date().toISOString(),
+      total: items.length,
+      practice_count: practice.length,
+      exam_count: exam.length,
+    },
+    practice,
+    exam,
+    questions: items,
+  };
+  triggerDownload(
+    new Blob([JSON.stringify(payload, null, 2)], {type: 'application/json'}),
+    filename
+  );
+}
+
+export function downloadQuestionsAsCsv(
+  items: Array<ParsedQuestionDraft | QuestionItem>,
+  filename: string
+): void {
+  const ws = XLSX.utils.json_to_sheet(toFlatRows(items));
+  const csv = XLSX.utils.sheet_to_csv(ws);
+  triggerDownload(new Blob([csv], {type: 'text/csv;charset=utf-8;'}), filename);
+}
+
+export function downloadQuestionsAsExcel(
+  items: Array<ParsedQuestionDraft | QuestionItem>,
+  filename: string
+): void {
+  const ws = XLSX.utils.json_to_sheet(toFlatRows(items));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Questions');
+  const out = XLSX.write(wb, {bookType: 'xlsx', type: 'array'});
+  triggerDownload(
+    new Blob([out], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }),
+    filename
+  );
+}

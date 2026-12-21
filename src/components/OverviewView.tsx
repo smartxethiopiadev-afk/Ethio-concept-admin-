@@ -146,19 +146,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             Enrollment, payment verification queue, live chart trend, and curriculum health
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
           <button
             type="button"
-            onClick={() => onNavigate('analytics')}
-            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap"
+            onClick={() => onNavigate('questions')}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap"
           >
-            <BarChart3 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span>Full Analytics</span>
+            <BookOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <span>Question Bank</span>
           </button>
           <button
             type="button"
             onClick={() => onNavigate('payments', {paymentStatus: 'pending'})}
-            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
           >
             <span>Verify Receipts</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -168,7 +168,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             onClick={loadStats}
             disabled={loading}
             aria-label="Refresh overview"
-            className="inline-flex items-center justify-center min-h-[42px] min-w-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors"
+            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -199,11 +199,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
       )}
 
       {stats && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
           <button
             type="button"
             onClick={() => onNavigate('students')}
-            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+            className="text-left p-4 sm:p-5 border-r lg:border-r-0 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
           >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Total Students</span>
@@ -212,7 +212,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             <div className="mt-2 font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
               {stats.totalStudents.toLocaleString()}
             </div>
-            <div className="mt-1.5 text-xs text-emerald-700 dark:text-emerald-400 tabular-nums">
+            <div className="mt-1 text-xs text-emerald-700 dark:text-emerald-400 tabular-nums">
               +{stats.newStudents24h} in last 24h
             </div>
           </button>
@@ -220,7 +220,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
           <button
             type="button"
             onClick={() => onNavigate('students')}
-            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+            className="text-left p-4 sm:p-5 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
           >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Active Plans</span>
@@ -229,7 +229,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             <div className="mt-2 font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
               {stats.activeSubscriptions.toLocaleString()}
             </div>
-            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {stats.freeOrExpiredTiers.toLocaleString()} free or expired
             </div>
           </button>
@@ -237,7 +237,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
           <button
             type="button"
             onClick={() => onNavigate('payments', {paymentStatus: 'pending'})}
-            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-500/60 p-4 sm:p-5 transition-colors"
+            className="text-left p-4 sm:p-5 border-r lg:border-r-0 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
           >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Pending Receipts</span>
@@ -246,7 +246,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             <div className="mt-2 font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
               {stats.pendingPayments.toLocaleString()}
             </div>
-            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {stats.overduePayments12h > 0
                 ? `${stats.overduePayments12h} overdue (>12h)`
                 : 'Within 12h SLA'}
@@ -256,7 +256,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
           <button
             type="button"
             onClick={() => onNavigate('payments', {paymentStatus: 'approved'})}
-            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/60 p-4 sm:p-5 transition-colors"
+            className="text-left p-4 sm:p-5 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
           >
             <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>Today&apos;s Revenue</span>
@@ -265,7 +265,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
             <div className="mt-2 font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
               {formatEtb(stats.todayRevenueEtb)}
             </div>
-            <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {formatEtb(stats.totalRevenueEtb)} total ({stats.approvedPaymentsTotal})
             </div>
           </button>
@@ -403,13 +403,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
                 ))}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('contents')}
-              className="mt-4 w-full min-h-[42px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
-            >
-              Open Health Matrix &rarr;
-            </button>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('questions')}
+                className="min-h-[40px] rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors"
+              >
+                Question Bank
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('contents')}
+                className="min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
+              >
+                Health Matrix
+              </button>
+            </div>
           </div>
         )}
       </div>

@@ -4,6 +4,7 @@ import {
   BookOpen,
   CreditCard,
   Database,
+  FileQuestion,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -29,6 +30,7 @@ import {LoginScreen} from './components/LoginScreen';
 import {OverviewView} from './components/OverviewView';
 import {PWAInstallModal} from './components/PWAInstallModal';
 import {PaymentsView} from './components/PaymentsView';
+import {QuestionsView} from './components/QuestionsView';
 import {SettingsView} from './components/SettingsView';
 import {StudentsView} from './components/StudentsView';
 import {TeamView} from './components/TeamView';
@@ -49,27 +51,46 @@ import {
 import {getRoleLabel} from './lib/roles';
 import type {AdminSessionUser, AdminTab, AuthStatus} from './types/admin';
 
+type NavGroup = 'Workspace' | 'Operations' | 'Curriculum' | 'Admin';
+
 const NAV_ITEMS: Array<{
   id: AdminTab;
   label: string;
   shortLabel: string;
+  group: NavGroup;
   icon: typeof LayoutDashboard;
 }> = [
-  {id: 'overview', label: 'Overview', shortLabel: 'Overview', icon: LayoutDashboard},
-  {id: 'analytics', label: 'Analytics', shortLabel: 'Analytics', icon: BarChart3},
-  {id: 'payments', label: 'Payments', shortLabel: 'Payments', icon: CreditCard},
-  {id: 'students', label: 'Students', shortLabel: 'Students', icon: Users},
-  {id: 'contents', label: 'Content Health', shortLabel: 'Content', icon: BookOpen},
-  {id: 'leaderboard', label: 'G12 Leaderboard', shortLabel: 'Rankings', icon: Trophy},
+  {id: 'overview', label: 'Overview', shortLabel: 'Home', group: 'Workspace', icon: LayoutDashboard},
+  {id: 'analytics', label: 'Analytics', shortLabel: 'Analytics', group: 'Workspace', icon: BarChart3},
+  {id: 'payments', label: 'Payments', shortLabel: 'Payments', group: 'Operations', icon: CreditCard},
+  {id: 'students', label: 'Students', shortLabel: 'Students', group: 'Operations', icon: Users},
+  {id: 'leaderboard', label: 'G12 Leaderboard', shortLabel: 'Rankings', group: 'Operations', icon: Trophy},
   {
     id: 'feedback',
     label: 'Feedback Reports',
     shortLabel: 'Feedback',
+    group: 'Operations',
     icon: MessageSquareWarning,
   },
-  {id: 'team', label: 'Team & Invites', shortLabel: 'Team', icon: UserCog},
-  {id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings},
+  {
+    id: 'questions',
+    label: 'Question Bank',
+    shortLabel: 'Questions',
+    group: 'Curriculum',
+    icon: FileQuestion,
+  },
+  {
+    id: 'contents',
+    label: 'Content Health',
+    shortLabel: 'Content',
+    group: 'Curriculum',
+    icon: BookOpen,
+  },
+  {id: 'team', label: 'Team & Invites', shortLabel: 'Team', group: 'Admin', icon: UserCog},
+  {id: 'settings', label: 'Settings', shortLabel: 'Settings', group: 'Admin', icon: Settings},
 ];
+
+const NAV_GROUPS: NavGroup[] = ['Workspace', 'Operations', 'Curriculum', 'Admin'];
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -262,6 +283,9 @@ export default function App() {
       if (!currentUser) return false;
       if (currentUser.role === 'super_admin') return true;
       if (tab === 'team') return false;
+      if (tab === 'questions' && currentUser.assignedModules.includes('contents')) {
+        return true;
+      }
       return currentUser.assignedModules.includes(tab);
     },
     [currentUser]
@@ -272,6 +296,7 @@ export default function App() {
   const phonePrimaryOrder: AdminTab[] = [
     'overview',
     'payments',
+    'questions',
     'students',
     'analytics',
     'contents',
@@ -450,95 +475,154 @@ export default function App() {
         className={
           phoneMode
             ? 'phone-mode-shell w-full h-full flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 relative'
-            : 'flex-1 flex flex-col'
+            : 'flex-1 flex min-h-dvh'
         }
       >
-      {/* Unified Top Bar (Pinned Mobile App Bar in Phone Mode, Full Top Menu Bar in Standard Mode) */}
+      {/* Modern Desktop Fixed Sidebar (Hidden in Phone Mode & Mobile Viewports) */}
+      {!phoneMode && (
+        <aside
+          aria-label="Sidebar navigation"
+          className="hidden lg:flex flex-col w-[248px] shrink-0 sticky top-0 h-dvh bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800"
+        >
+          <div className="h-14 px-5 flex items-center gap-2.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-display text-xs font-extrabold tracking-tight shrink-0">
+              EC
+            </div>
+            <button
+              type="button"
+              onClick={() => handleNavigate(visibleNavItems[0]?.id || 'overview')}
+              className="font-display text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate text-left"
+            >
+              Ethio Concept
+            </button>
+          </div>
+
+          <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+            {NAV_GROUPS.map((group) => {
+              const items = visibleNavItems.filter((it) => it.group === group);
+              if (items.length === 0) return null;
+              return (
+                <div key={group} className="space-y-1">
+                  <div className="px-2.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    {group}
+                  </div>
+                  {items.map((item) => {
+                    const Icon = item.icon;
+                    const active = activeTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleNavigate(item.id)}
+                        className={`w-full flex items-center gap-2.5 min-h-[38px] px-2.5 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-emerald-600/10 text-emerald-700 dark:text-emerald-400 font-semibold'
+                            : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" strokeWidth={active ? 2.2 : 1.8} />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </nav>
+
+          <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 shrink-0">
+            {currentUser && (
+              <div className="px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {currentUser.fullName}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {getRoleLabel(currentUser.role)}
+                </div>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full flex items-center justify-center gap-2 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-700 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Right Workspace Column (Top Bar + Main + Phone Bottom Bar) */}
+      <div className="flex-1 min-w-0 flex flex-col">
+      {/* Unified Top Bar (Pinned Mobile App Bar in Phone Mode, Crisp Header in Desktop Mode) */}
       <header
         className={`${
-          phoneMode ? 'shrink-0 z-40' : 'sticky top-0 z-40'
+          phoneMode ? 'shrink-0 z-40' : 'sticky top-0 z-30'
         } pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800`}
       >
         <div
           className={`h-14 flex items-center justify-between gap-3 ${
-            phoneMode ? 'px-3.5' : 'max-w-7xl mx-auto px-4 sm:px-6'
+            phoneMode ? 'px-3.5' : 'px-4 sm:px-6 lg:px-8'
           }`}
         >
-          {/* Left: Hamburger + Brand / Active Page Title */}
-          <div className="flex items-center gap-2 min-w-0 shrink-0">
+          {/* Left: Hamburger + Active Page / Breadcrumb */}
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setMenuOpen(true)}
               aria-label="Open navigation menu"
               className={`${
                 phoneMode ? '' : 'lg:hidden'
-              } min-h-[40px] min-w-[40px] -ml-1.5 flex items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors`}
+              } min-h-[38px] min-w-[38px] -ml-1.5 flex items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors`}
             >
               <Menu className="w-5 h-5" />
             </button>
-            <button
-              type="button"
-              onClick={() => handleNavigate(visibleNavItems[0]?.id || 'overview')}
-              className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate"
-            >
-              {phoneMode ? activeNavItem?.label || 'Ethio Concept' : 'Ethio Concept'}
-            </button>
+            <div className="flex items-center gap-2 min-w-0">
+              {!phoneMode && activeNavItem && (
+                <>
+                  <span className="hidden lg:inline text-xs font-medium text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                    {activeNavItem.group}
+                  </span>
+                  <span className="hidden lg:inline text-xs text-slate-300 dark:text-slate-700">
+                    /
+                  </span>
+                </>
+              )}
+              <span className="font-display text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
+                {activeNavItem?.label || 'Ethio Concept'}
+              </span>
+            </div>
           </div>
 
-          {/* Center: Full Desktop Top Menu Navigation (Hidden in Phone Mode) */}
-          {!phoneMode && (
-            <nav
-              aria-label="Primary navigation"
-              className="hidden lg:flex items-center gap-1 overflow-x-auto no-scrollbar"
-            >
-              {visibleNavItems.map((item) => {
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleNavigate(item.id)}
-                    className={`relative min-h-[40px] px-3 py-1.5 text-sm font-medium whitespace-nowrap shrink-0 transition-colors ${
-                      active
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    <span>{item.shortLabel}</span>
-                    {active && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute left-3 right-3 -bottom-[9px] h-0.5 rounded-full bg-emerald-600 dark:bg-emerald-400"
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </nav>
-          )}
-
-          {/* Right: Theme Toggle (+ Desktop toggle in Phone Mode / Sign Out in Standard Mode) */}
+          {/* Right: Phone/Desktop Switcher + Theme Toggle */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {phoneMode && (
-              <button
-                type="button"
-                onClick={togglePhoneMode}
-                title="Switch to Desktop view"
-                aria-label="Switch to Desktop view"
-                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              >
-                <Monitor className="w-4 h-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={togglePhoneMode}
+              title={phoneMode ? 'Switch to Desktop view' : 'Use as a Phone (App Mode)'}
+              aria-label={phoneMode ? 'Switch to Desktop view' : 'Switch to Phone mode'}
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              {phoneMode ? (
+                <>
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Desktop</span>
+                </>
+              ) : (
+                <>
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Phone Mode</span>
+                </>
+              )}
+            </button>
             <button
               type="button"
               onClick={toggleTheme}
               aria-label={
                 theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
               }
-              className={`min-h-[38px] min-w-[38px] flex items-center justify-center ${
-                phoneMode ? 'rounded-xl' : 'rounded-lg'
-              } border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors`}
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             >
               {theme === 'dark' ? (
                 <Sun className="w-4 h-4" />
@@ -546,22 +630,11 @@ export default function App() {
                 <Moon className="w-4 h-4" />
               )}
             </button>
-            {!phoneMode && (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                aria-label="Sign out"
-                className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-700 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900 transition-colors whitespace-nowrap"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
-              </button>
-            )}
           </div>
         </div>
       </header>
 
-      {/* Mobile Non-Sticky Scrollable Top Quick Menu (Only in Standard Mode — Phone Mode uses clean Bottom Bar) */}
+      {/* Mobile/Tablet Non-Sticky Scrollable Quick Menu (Standard Mode only) */}
       {!phoneMode && (
         <nav
           aria-label="Mobile section links"
@@ -575,7 +648,7 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => handleNavigate(item.id)}
-                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                     active
                       ? 'bg-emerald-600/10 text-emerald-700 dark:text-emerald-400'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -595,7 +668,7 @@ export default function App() {
         className={
           phoneMode
             ? 'flex-1 min-h-0 overflow-y-auto overscroll-contain w-full px-4 py-4 pb-6 space-y-4'
-            : 'flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5'
+            : 'flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5'
         }
       >
         {authStatus.demoMode && (
@@ -641,6 +714,9 @@ export default function App() {
           )}
           {activeTab === 'students' && canAccessTab('students') && (
             <StudentsView onNavigate={handleNavigate} />
+          )}
+          {activeTab === 'questions' && canAccessTab('questions') && (
+            <QuestionsView onNavigate={handleNavigate} />
           )}
           {activeTab === 'contents' && canAccessTab('contents') && (
             <ContentsView onNavigate={handleNavigate} />
@@ -841,6 +917,7 @@ export default function App() {
           </span>
         </div>
       )}
+      </div>
       </div>
     </div>
   );

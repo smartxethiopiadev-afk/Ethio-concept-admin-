@@ -9,6 +9,7 @@ export type AdminTab =
   | 'analytics'
   | 'payments'
   | 'students'
+  | 'questions'
   | 'contents'
   | 'leaderboard'
   | 'feedback'
@@ -61,6 +62,7 @@ export interface AuthStatus {
     supabase: boolean;
     telegram: boolean;
     huggingface: boolean;
+    huggingfaceRepo?: string | null;
     email: boolean;
     emailProvider?: 'gmail' | 'resend' | null;
   };
@@ -221,3 +223,54 @@ export interface FeedbackReport {
   status: 'open' | 'in_review' | 'resolved' | string;
   created_at: string;
 }
+
+export interface QuestionItem {
+  id: string;
+  grade: number;
+  subject: string;
+  unit: number;
+  stream: string | null;
+  category: 'practice' | 'exam' | 'quiz' | string;
+  exam_year: number | null;
+  question_text: string;
+  options: {
+    A: string;
+    B: string;
+    C: string;
+    D: string;
+  };
+  correct_answer: 'A' | 'B' | 'C' | 'D' | string;
+  explanation: string | null;
+  difficulty: 'easy' | 'medium' | 'hard' | string;
+  source_file?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface HuggingFaceFileStat {
+  path: string;
+  url: string;
+  size: number | null;
+  grade: number | null;
+  subject: string | null;
+  total: number;
+  practice: number;
+  exam: number;
+  status: 'ok' | 'error' | 'linked';
+  error?: string | null;
+}
+
+export interface HuggingFaceOverview {
+  repo: string;
+  hasWriteToken: boolean;
+  repoReachable: boolean;
+  repoError?: string | null;
+  totalFiles: number;
+  totalJsonFiles: number;
+  totalQuestions: number;
+  practiceCount: number;
+  examCount: number;
+  checkedAt: string;
+  files: HuggingFaceFileStat[];
+}
+

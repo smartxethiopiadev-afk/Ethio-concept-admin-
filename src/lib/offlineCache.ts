@@ -6,6 +6,12 @@ const SESSION_CACHE_KEY = 'ethio_offline_session_v1';
 const RECEIPT_CACHE_NAME = 'ethio-receipts-v1';
 const MAX_CACHE_ENTRIES = 50;
 
+// Keys matching this pattern are ALWAYS stripped before anything touches localStorage.
+// Passwords, password hashes, salts, secrets, invite links, and raw session tokens
+// are strictly forbidden in offline cache.
+const SENSITIVE_KEY_RE =
+  /(^|_)(password|passcode|pwd|salt|secret|token_hash|session_token|active_session_token|invite_link|raw_token|api_key|private_key|credential|authorization)(_|$)|password|passcode|passwordHash|passwordSalt|sessionToken|inviteLink|rawToken/i;
+
 export interface CachedEntry<T = unknown> {
   data: T;
   cachedAt: number;
@@ -18,6 +24,20 @@ export interface PersistedSession {
 }
 
 type CacheMap = Record<string, CachedEntry>;
+
+export function stripSensitiveFields<T>(input: T, depth = 0): T {
+  if (depth > 8 || input === null || input === undefined) return input;
+  if (typeof input !== 'object') return input;
+  if (Array.isArray(input)) {
+    return input.map((item) => stripSensitiveFields(item, depth + 1)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (SENSITIVE_KEY_RE.test(key)) continue;
+    out[key] = stripSensitiveFields(value, depth + 1);
+  }
+  return out as T;
+}
 
 function readCacheMap(): CacheMap {
   try {
@@ -57,9 +77,11 @@ function writeCacheMap(map: CacheMap): void {
 
 export function shouldCacheGetUrl(url: string): boolean {
   if (!url.startsWith('/api/')) return false;
+  // Never cache authentication endpoints, invite tokens, password forms, or receipt blobs in localStorage
   if (
-    url.startsWith('/api/invites/verify') ||
-    url.startsWith('/api/auth/me') ||
+    url.startsWith('/api/auth/') ||
+    url.startsWith('/api/invites') ||
+    url.startsWith('/api/team/test-email') ||
     url.startsWith('/api/receipt-image')
   ) {
     return false;
@@ -70,8 +92,9 @@ export function shouldCacheGetUrl(url: string): boolean {
 export function saveCachedResponse<T>(url: string, data: T): number {
   const cachedAt = Date.now();
   if (typeof window === 'undefined' || !shouldCacheGetUrl(url)) return cachedAt;
+  const sanitized = stripSensitiveFields(data);
   const map = readCacheMap();
-  map[url] = {data, cachedAt};
+  map[url] = {data: sanitized, cachedAt};
   writeCacheMap(map);
   window.dispatchEvent(
     new CustomEvent('ethio-cache-updated', {detail: {url, cachedAt}})
@@ -80,11 +103,14 @@ export function saveCachedResponse<T>(url: string, data: T): number {
 }
 
 export function getCachedResponse<T>(url: string): CachedEntry<T> | null {
-  if (typeof window === 'undefined') return null;
+  if (typeof window === 'undefined' || !shouldCacheGetUrl(url)) return null;
   const map = readCacheMap();
   const entry = map[url];
   if (!entry || entry.data === undefined) return null;
-  return entry as CachedEntry<T>;
+  return {
+    data: stripSensitiveFields(entry.data) as T,
+    cachedAt: entry.cachedAt,
+  };
 }
 
 export function notifyCacheServed(url: string, cachedAt: number): void {
@@ -147,7 +173,7 @@ export function saveCachedAuthStatus(status: AuthStatus): void {
   try {
     localStorage.setItem(
       AUTH_STATUS_CACHE_KEY,
-      JSON.stringify({data: status, cachedAt: Date.now()})
+      JSON.stringify({data: stripSensitiveFields(status), cachedAt: Date.now()})
     );
   } catch {
     // ignore
@@ -167,7 +193,22 @@ export function loadCachedAuthStatus(): AuthStatus | null {
 
 export function savePersistedSession(session: PersistedSession): void {
   try {
-    localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(session));
+    // Store ONLY the signed, expiring JWT Bearer token + sanitized profile display fields.
+    // Passwords, hashes, and secrets are NEVER persisted.
+    const safeUser: AdminSessionUser = {
+      id: session.user.id,
+      email: session.user.email,
+      fullName: session.user.fullName,
+      role: session.user.role,
+      assignedModules: session.user.assignedModules,
+      workScope: session.user.workScope || null,
+    };
+    const payload: PersistedSession = {
+      token: session.token,
+      user: safeUser,
+      expiresAt: session.expiresAt,
+    };
+    localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
   } catch {
     // ignore
   }

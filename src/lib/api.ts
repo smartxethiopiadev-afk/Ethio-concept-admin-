@@ -237,6 +237,7 @@ export async function prefetchAdminData(
     urls.push('/api/payments?status=all');
   }
   if (can('students')) urls.push('/api/students');
+  if (can('questions') || can('contents')) urls.push('/api/questions');
   if (can('contents')) urls.push('/api/contents');
   if (can('leaderboard')) urls.push('/api/leaderboard');
   if (can('feedback')) urls.push('/api/feedback?status=all');

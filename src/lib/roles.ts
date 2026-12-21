@@ -5,6 +5,7 @@ export const ALL_ADMIN_MODULES: Array<{id: AdminTab; label: string; desc: string
   {id: 'analytics', label: 'Analytics', desc: 'Revenue, student & exam charts'},
   {id: 'payments', label: 'Payments', desc: 'Verify, approve & reject receipts'},
   {id: 'students', label: 'Students', desc: 'Accounts, device locks & promo grants'},
+  {id: 'questions', label: 'Question Bank', desc: 'Add, edit, import CSV/Excel/JSON & sync Hugging Face'},
   {id: 'contents', label: 'Content Health', desc: 'PDF notes, question JSONs & videos'},
   {id: 'leaderboard', label: 'G12 Leaderboard', desc: 'National exam mock scores'},
   {id: 'feedback', label: 'Feedback', desc: 'Question error & bug reports'},
@@ -25,6 +26,7 @@ export const ROLE_TEMPLATES: Record<
       'analytics',
       'payments',
       'students',
+      'questions',
       'contents',
       'leaderboard',
       'feedback',
@@ -35,10 +37,11 @@ export const ROLE_TEMPLATES: Record<
   code_admin: {
     label: 'Code Admin',
     shortLabel: 'Code Admin',
-    description: 'Manages curriculum assets, question JSONs, analytics, rankings, and bug reports.',
+    description: 'Manages curriculum assets, question bank, Hugging Face JSONs, analytics, rankings, and bug reports.',
     defaultModules: [
       'overview',
       'analytics',
+      'questions',
       'contents',
       'leaderboard',
       'feedback',

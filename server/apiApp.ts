@@ -28,7 +28,14 @@ import {
   type StoredAdminInvite,
   type StoredAdminUser,
 } from './teamAuth.ts';
-import type {AdminRole, AdminSessionUser, AdminTab} from '../src/types/admin.ts';
+import type {
+  AdminRole,
+  AdminSessionUser,
+  AdminTab,
+  HuggingFaceFileStat,
+  HuggingFaceOverview,
+  QuestionItem,
+} from '../src/types/admin.ts';
 
 // Per-process random fallback only when zero server secrets exist
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -112,11 +119,13 @@ function getIntegrationsStatus() {
   const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const hfToken = (process.env.HF_TOKEN || '').trim();
+  const hfRepo = (process.env.HF_DATASET_REPO || '').trim() || null;
   const emailProvider = getEmailProvider();
   return {
     supabase: Boolean(supabaseUrl && supabaseKey),
     telegram: Boolean(tgToken),
     huggingface: Boolean(hfToken),
+    huggingfaceRepo: hfRepo,
     email: Boolean(emailProvider),
     emailProvider,
   };
@@ -304,7 +313,8 @@ function requireModuleAccess(moduleId: AdminTab) {
     }
     if (
       user.role === 'super_admin' ||
-      user.assignedModules.includes(moduleId)
+      user.assignedModules.includes(moduleId) ||
+      (moduleId === 'questions' && user.assignedModules.includes('contents'))
     ) {
       next();
       return;
@@ -491,7 +501,16 @@ function extractStudentExpiry(rec: Record<string, unknown>): string | null {
   return bestIso;
 }
 
+const SENSITIVE_ROW_KEY_RE =
+  /(^|_)(password|passcode|pwd|salt|secret|token_hash|session_token|active_session_token|refresh_token|invite_link|raw_token|api_key|private_key|credential|authorization)(_|$)|password|passcode|passwordHash|passwordSalt|sessionToken|refreshToken|inviteLink|rawToken/i;
+
 function normalizeStudentRow(row: Record<string, unknown>) {
+  const safeRow: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (SENSITIVE_ROW_KEY_RE.test(k)) continue;
+    safeRow[k] = v;
+  }
+
   const statusStr = typeof row.status === 'string' ? row.status.toLowerCase() : '';
   const isActive =
     typeof row.is_active === 'boolean'
@@ -509,7 +528,7 @@ function normalizeStudentRow(row: Record<string, unknown>) {
       : null;
 
   return {
-    ...row,
+    ...safeRow,
     id: String(row.id ?? ''),
     full_name: String(row.full_name || row.name || row.student_name || (phone ? `Student (${phone})` : 'Student')),
     phone_number: phone,
@@ -523,11 +542,8 @@ function normalizeStudentRow(row: Record<string, unknown>) {
         : row.bound_device_id
           ? String(row.bound_device_id)
           : null,
-    active_session_token: row.active_session_token
-      ? String(row.active_session_token)
-      : row.session_token
-        ? String(row.session_token)
-        : null,
+    // Never expose raw session tokens to the browser or offline cache
+    active_session_token: null,
     package_expires_at: extractStudentExpiry(row),
     pending_packages: pendingPackages,
     created_at: String(
@@ -2488,16 +2504,18 @@ export function createApiApp() {
     const status = typeof req.query.status === 'string' ? req.query.status : 'all';
 
     if (!supabase) {
-      const items = sampleStore.students.filter((s) => {
-        if (grade !== 'all' && String(s.grade) !== grade) return false;
-        if (stream !== 'all' && (s.stream || '').toLowerCase() !== stream.toLowerCase()) {
-          return false;
-        }
-        if (status === 'active' && !s.is_active) return false;
-        if (status === 'suspended' && s.is_active) return false;
-        if (!q) return true;
-        return `${s.full_name} ${s.phone_number}`.toLowerCase().includes(q);
-      });
+      const items = sampleStore.students
+        .map((row) => normalizeStudentRow(row as unknown as Record<string, unknown>))
+        .filter((s) => {
+          if (grade !== 'all' && String(s.grade ?? '') !== grade) return false;
+          if (stream !== 'all' && (s.stream || '').toLowerCase() !== stream.toLowerCase()) {
+            return false;
+          }
+          if (status === 'active' && !s.is_active) return false;
+          if (status === 'suspended' && s.is_active) return false;
+          if (!q) return true;
+          return `${s.full_name} ${s.phone_number}`.toLowerCase().includes(q);
+        });
       res.json({configured: true, demoMode: true, items});
       return;
     }
@@ -3035,6 +3053,1114 @@ export function createApiApp() {
         res.json({ok: true});
       } catch (err) {
         const msg = formatServerError(err, 'Failed to delete content.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Question Bank CRUD, Bulk Import & Hugging Face Sync
+  // ------------------------------------------------------------------
+  const normalizeAnswerCode = (raw: unknown): 'A' | 'B' | 'C' | 'D' | null => {
+    if (raw === null || raw === undefined) return null;
+    const s = String(raw).trim().toUpperCase();
+    if (s === 'A' || s === 'B' || s === 'C' || s === 'D') return s;
+    if (s === '0') return 'A';
+    if (s === '1') return 'B';
+    if (s === '2') return 'C';
+    if (s === '3') return 'D';
+    const lead = s.match(/^([ABCD])[).:\s]/);
+    return lead ? (lead[1] as 'A' | 'B' | 'C' | 'D') : null;
+  };
+
+  const normalizeQuestionOptions = (raw: Record<string, unknown>) => {
+    let A = '';
+    let B = '';
+    let C = '';
+    let D = '';
+    const opts = raw.options ?? raw.choices;
+    if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+      const o = opts as Record<string, unknown>;
+      A = String(o.A ?? o.a ?? '').trim();
+      B = String(o.B ?? o.b ?? '').trim();
+      C = String(o.C ?? o.c ?? '').trim();
+      D = String(o.D ?? o.d ?? '').trim();
+    } else if (Array.isArray(opts)) {
+      A = String(opts[0] ?? '').trim();
+      B = String(opts[1] ?? '').trim();
+      C = String(opts[2] ?? '').trim();
+      D = String(opts[3] ?? '').trim();
+    } else {
+      A = String(raw.option_a ?? raw.choice_a ?? raw.a ?? '').trim();
+      B = String(raw.option_b ?? raw.choice_b ?? raw.b ?? '').trim();
+      C = String(raw.option_c ?? raw.choice_c ?? raw.c ?? '').trim();
+      D = String(raw.option_d ?? raw.choice_d ?? raw.d ?? '').trim();
+    }
+    return {A, B, C, D};
+  };
+
+  const validateQuestionPayload = (
+    raw: Record<string, unknown>,
+    fallbackCategory: 'practice' | 'exam' | 'quiz' = 'practice',
+    fallbackSource?: string | null
+  ): {item?: Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>; error?: string} => {
+    const questionText = String(
+      raw.question_text ?? raw.question ?? raw.stem ?? raw.prompt ?? raw.text ?? ''
+    ).trim();
+    if (!questionText || questionText.length < 4) {
+      return {error: 'Question text must be at least 4 characters.'};
+    }
+
+    const options = normalizeQuestionOptions(raw);
+    if (!options.A || !options.B) {
+      return {error: 'At least Option A and Option B are required.'};
+    }
+
+    const rawAns =
+      raw.correct_answer ?? raw.answer ?? raw.correct ?? raw.correct_option ?? raw.correct_index ?? raw.correctIndex;
+    let correctAnswer = normalizeAnswerCode(rawAns);
+    if (!correctAnswer && rawAns !== undefined && rawAns !== null) {
+      const t = String(rawAns).trim().toLowerCase();
+      if (t && t === options.A.toLowerCase()) correctAnswer = 'A';
+      else if (t && t === options.B.toLowerCase()) correctAnswer = 'B';
+      else if (t && t === options.C.toLowerCase()) correctAnswer = 'C';
+      else if (t && t === options.D.toLowerCase()) correctAnswer = 'D';
+    }
+    if (!correctAnswer) {
+      return {error: 'correct_answer must be A, B, C, or D.'};
+    }
+
+    const gradeNum = Number(raw.grade ?? 12);
+    const grade = [9, 10, 11, 12].includes(gradeNum) ? gradeNum : 12;
+    const subject = String(raw.subject ?? 'General').trim() || 'General';
+    const unitNum = Number(raw.unit ?? raw.chapter ?? 1);
+    const unit = Number.isFinite(unitNum) && unitNum >= 1 ? Math.round(unitNum) : 1;
+
+    const streamRaw = String(raw.stream ?? '').trim().toLowerCase();
+    const stream = streamRaw.startsWith('nat')
+      ? 'Natural'
+      : streamRaw.startsWith('soc')
+        ? 'Social'
+        : 'Common';
+
+    const catRaw = String(raw.category ?? raw.type ?? raw.question_type ?? fallbackCategory)
+      .trim()
+      .toLowerCase();
+    const category: 'practice' | 'exam' | 'quiz' =
+      catRaw.includes('exam') || catRaw.includes('entrance')
+        ? 'exam'
+        : catRaw.includes('quiz')
+          ? 'quiz'
+          : 'practice';
+
+    const rawYear = raw.exam_year ?? raw.year;
+    const examYear =
+      rawYear !== null && rawYear !== undefined && /^\d{4}$/.test(String(rawYear).trim())
+        ? Number(String(rawYear).trim())
+        : null;
+
+    const diffRaw = String(raw.difficulty ?? 'medium').trim().toLowerCase();
+    const difficulty: 'easy' | 'medium' | 'hard' =
+      diffRaw === 'easy' || diffRaw === 'hard' ? diffRaw : 'medium';
+
+    const expRaw = raw.explanation ?? raw.solution ?? raw.rationale;
+    const explanation =
+      typeof expRaw === 'string' && expRaw.trim() ? expRaw.trim() : null;
+
+    const sourceFile =
+      typeof raw.source_file === 'string' && raw.source_file.trim()
+        ? raw.source_file.trim()
+        : fallbackSource || null;
+
+    return {
+      item: {
+        grade,
+        subject,
+        unit,
+        stream,
+        category,
+        exam_year: examYear,
+        question_text: questionText,
+        options,
+        correct_answer: correctAnswer,
+        explanation,
+        difficulty,
+        source_file: sourceFile,
+      },
+    };
+  };
+
+  const normalizeQuestionRow = (row: Record<string, unknown>): QuestionItem => {
+    const options = normalizeQuestionOptions(row);
+    const ans = normalizeAnswerCode(row.correct_answer ?? row.answer) || 'A';
+    return {
+      id: String(row.id ?? ''),
+      grade: Number(row.grade ?? 12),
+      subject: String(row.subject ?? 'General'),
+      unit: Number(row.unit ?? 1),
+      stream: row.stream ? String(row.stream) : 'Common',
+      category: String(row.category ?? 'practice'),
+      exam_year:
+        row.exam_year !== null && row.exam_year !== undefined && Number.isFinite(Number(row.exam_year))
+          ? Number(row.exam_year)
+          : null,
+      question_text: String(row.question_text ?? row.question ?? ''),
+      options,
+      correct_answer: ans,
+      explanation: typeof row.explanation === 'string' ? row.explanation : null,
+      difficulty: String(row.difficulty ?? 'medium'),
+      source_file: typeof row.source_file === 'string' ? row.source_file : null,
+      created_at: String(row.created_at ?? ''),
+      updated_at: typeof row.updated_at === 'string' ? row.updated_at : null,
+    };
+  };
+
+  const filterQuestions = (
+    list: QuestionItem[],
+    query: {
+      grade: string;
+      subject: string;
+      unit: string;
+      category: string;
+      stream: string;
+      exam_year: string;
+      q: string;
+    }
+  ) =>
+    list.filter((item) => {
+      if (query.grade !== 'all' && String(item.grade) !== query.grade) return false;
+      if (
+        query.subject !== 'all' &&
+        item.subject.toLowerCase() !== query.subject.toLowerCase()
+      ) {
+        return false;
+      }
+      if (query.unit !== 'all' && String(item.unit) !== query.unit) return false;
+      if (
+        query.category !== 'all' &&
+        item.category.toLowerCase() !== query.category.toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        query.stream !== 'all' &&
+        (item.stream || 'Common').toLowerCase() !== query.stream.toLowerCase()
+      ) {
+        return false;
+      }
+      if (query.exam_year !== 'all' && String(item.exam_year ?? '') !== query.exam_year) {
+        return false;
+      }
+      if (!query.q) return true;
+      return `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`
+        .toLowerCase()
+        .includes(query.q);
+    });
+
+  app.get(
+    '/api/questions',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const filters = {
+        grade: typeof req.query.grade === 'string' ? req.query.grade : 'all',
+        subject: typeof req.query.subject === 'string' ? req.query.subject : 'all',
+        unit: typeof req.query.unit === 'string' ? req.query.unit : 'all',
+        category: typeof req.query.category === 'string' ? req.query.category : 'all',
+        stream: typeof req.query.stream === 'string' ? req.query.stream : 'all',
+        exam_year: typeof req.query.exam_year === 'string' ? req.query.exam_year : 'all',
+        q: typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '',
+      };
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const items = filterQuestions(sampleStore.questions, filters);
+        res.json({
+          configured: true,
+          demoMode: true,
+          needsSqlMigration: false,
+          items,
+        });
+        return;
+      }
+
+      try {
+        let query = supabase
+          .from('questions')
+          .select('*')
+          .order('created_at', {ascending: false})
+          .limit(2000);
+
+        if (filters.grade !== 'all' && /^\d+$/.test(filters.grade)) {
+          query = query.eq('grade', Number(filters.grade));
+        }
+        if (filters.subject !== 'all') {
+          query = query.eq('subject', filters.subject);
+        }
+        if (filters.unit !== 'all' && /^\d+$/.test(filters.unit)) {
+          query = query.eq('unit', Number(filters.unit));
+        }
+        if (filters.category !== 'all') {
+          query = query.eq('category', filters.category);
+        }
+        if (filters.stream !== 'all') {
+          query = query.eq('stream', filters.stream);
+        }
+        if (filters.exam_year !== 'all' && /^\d{4}$/.test(filters.exam_year)) {
+          query = query.eq('exam_year', Number(filters.exam_year));
+        }
+
+        const {data, error} = await query;
+        if (error) {
+          if (isMissingTableError(error)) {
+            const items = filterQuestions(sampleStore.questions, filters);
+            res.json({
+              configured: true,
+              demoMode: false,
+              needsSqlMigration: true,
+              items,
+            });
+            return;
+          }
+          throw error;
+        }
+
+        const items = filterQuestions(
+          (data || []).map((row) => normalizeQuestionRow(row as Record<string, unknown>)),
+          filters
+        );
+        res.json({
+          configured: true,
+          demoMode: false,
+          needsSqlMigration: false,
+          items,
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to load questions.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  app.post(
+    '/api/questions',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const checked = validateQuestionPayload((req.body || {}) as Record<string, unknown>);
+      if (!checked.item) {
+        res.status(400).json({error: checked.error || 'Invalid question payload.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      const nowIso = new Date().toISOString();
+      if (!supabase) {
+        const item: QuestionItem = {
+          id: `q-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          ...checked.item,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        sampleStore.questions.unshift(item);
+        res.status(201).json({ok: true, demoMode: true, item});
+        return;
+      }
+
+      try {
+        const {data, error} = await supabase
+          .from('questions')
+          .insert({
+            ...checked.item,
+            updated_at: nowIso,
+          })
+          .select()
+          .single();
+        if (error) {
+          if (isMissingTableError(error)) {
+            const item: QuestionItem = {
+              id: `q-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+              ...checked.item,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            sampleStore.questions.unshift(item);
+            res.status(201).json({
+              ok: true,
+              needsSqlMigration: true,
+              item,
+            });
+            return;
+          }
+          throw error;
+        }
+        res.status(201).json({
+          ok: true,
+          item: normalizeQuestionRow(data as Record<string, unknown>),
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to create question.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  app.post(
+    '/api/questions/bulk',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0) {
+        res.status(400).json({error: 'Provide a non-empty items array.'});
+        return;
+      }
+      if (rawItems.length > 1000) {
+        res.status(400).json({error: 'Maximum 1,000 questions per bulk upload.'});
+        return;
+      }
+
+      const validItems: Array<Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>> = [];
+      const errors: Array<{row: number; message: string}> = [];
+      const sourceLabel =
+        typeof req.body?.source_file === 'string' && req.body.source_file.trim()
+          ? req.body.source_file.trim()
+          : null;
+
+      rawItems.forEach((raw: unknown, idx: number) => {
+        if (!raw || typeof raw !== 'object') {
+          errors.push({row: idx + 1, message: 'Row must be an object.'});
+          return;
+        }
+        const checked = validateQuestionPayload(
+          raw as Record<string, unknown>,
+          'practice',
+          sourceLabel
+        );
+        if (checked.item) validItems.push(checked.item);
+        else errors.push({row: idx + 1, message: checked.error || 'Invalid question.'});
+      });
+
+      if (validItems.length === 0) {
+        res.status(400).json({
+          error: 'No valid questions found in upload.',
+          inserted: 0,
+          skipped: errors.length,
+          errors: errors.slice(0, 25),
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const supabase = getSupabase();
+
+      const insertIntoSample = (needsSqlMigration: boolean) => {
+        const created = validItems.map((it, idx) => ({
+          id: `q-bulk-${Date.now()}-${idx}`,
+          ...it,
+          created_at: nowIso,
+          updated_at: nowIso,
+        }));
+        sampleStore.questions = [...created, ...sampleStore.questions];
+        res.status(201).json({
+          ok: true,
+          storage: needsSqlMigration ? 'memory' : 'demo',
+          needsSqlMigration,
+          inserted: created.length,
+          skipped: errors.length,
+          errors: errors.slice(0, 25),
+        });
+      };
+
+      if (!supabase) {
+        insertIntoSample(false);
+        return;
+      }
+
+      try {
+        const rows = validItems.map((it) => ({
+          ...it,
+          updated_at: nowIso,
+        }));
+        const chunkSize = 200;
+        let inserted = 0;
+        for (let i = 0; i < rows.length; i += chunkSize) {
+          const chunk = rows.slice(i, i + chunkSize);
+          const {data, error} = await supabase.from('questions').insert(chunk).select('id');
+          if (error) {
+            if (isMissingTableError(error) && i === 0) {
+              insertIntoSample(true);
+              return;
+            }
+            throw error;
+          }
+          inserted += (data || chunk).length;
+        }
+        res.status(201).json({
+          ok: true,
+          storage: 'supabase',
+          needsSqlMigration: false,
+          inserted,
+          skipped: errors.length,
+          errors: errors.slice(0, 25),
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to bulk import questions.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  app.patch(
+    '/api/questions/:id',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Question ID is required.'});
+        return;
+      }
+
+      const checked = validateQuestionPayload((req.body || {}) as Record<string, unknown>);
+      if (!checked.item) {
+        res.status(400).json({error: checked.error || 'Invalid question fields.'});
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const supabase = getSupabase();
+
+      const updateSample = (needsSqlMigration: boolean) => {
+        const idx = sampleStore.questions.findIndex((q) => q.id === id);
+        if (idx === -1) {
+          res.status(404).json({error: 'Question not found.'});
+          return;
+        }
+        const updated: QuestionItem = {
+          ...sampleStore.questions[idx],
+          ...checked.item!,
+          updated_at: nowIso,
+        };
+        sampleStore.questions[idx] = updated;
+        res.json({ok: true, needsSqlMigration, item: updated});
+      };
+
+      if (!supabase) {
+        updateSample(false);
+        return;
+      }
+
+      try {
+        const {data, error} = await supabase
+          .from('questions')
+          .update({...checked.item, updated_at: nowIso})
+          .eq('id', id)
+          .select()
+          .single();
+        if (error) {
+          if (isMissingTableError(error)) {
+            updateSample(true);
+            return;
+          }
+          throw error;
+        }
+        res.json({
+          ok: true,
+          item: normalizeQuestionRow(data as Record<string, unknown>),
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to update question.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  app.delete(
+    '/api/questions/:id',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Question ID is required.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        sampleStore.questions = sampleStore.questions.filter((q) => q.id !== id);
+        res.json({ok: true, demoMode: true});
+        return;
+      }
+
+      try {
+        const {error} = await supabase.from('questions').delete().eq('id', id);
+        if (error) {
+          if (isMissingTableError(error)) {
+            sampleStore.questions = sampleStore.questions.filter((q) => q.id !== id);
+            res.json({ok: true, needsSqlMigration: true});
+            return;
+          }
+          throw error;
+        }
+        res.json({ok: true});
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to delete question.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  const isAllowedHfHostname = (hostname: string): boolean => {
+    const h = hostname.toLowerCase();
+    return h === 'huggingface.co' || h.endsWith('.hf.co') || h.endsWith('.huggingface.co');
+  };
+
+  const resolveHfRepoName = async (supabase: SupabaseClient | null): Promise<string> => {
+    const envRepo = (process.env.HF_DATASET_REPO || '').trim();
+    if (envRepo && /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(envRepo)) {
+      return envRepo;
+    }
+    const candidates: string[] = [];
+    if (supabase) {
+      try {
+        const {data} = await supabase
+          .from('learning_contents')
+          .select('file_url')
+          .limit(30);
+        for (const r of data || []) {
+          if (typeof r.file_url === 'string') candidates.push(r.file_url);
+        }
+      } catch {
+        // ignore
+      }
+    } else {
+      for (const c of sampleStore.contents) candidates.push(c.file_url);
+    }
+    for (const url of candidates) {
+      const m = url.match(/huggingface\.co\/datasets\/([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)\//i);
+      if (m) return m[1];
+    }
+    return 'schoolpage/ethio-concept-media';
+  };
+
+  const inferGradeSubjectFromPath = (path: string) => {
+    const gMatch = path.match(/g(9|10|11|12)|grade[-_\s]*(9|10|11|12)/i);
+    const grade = gMatch ? Number(gMatch[1] || gMatch[2]) : null;
+    const lower = path.toLowerCase();
+    const subjects: Array<[string, string]> = [
+      ['math', 'Mathematics'],
+      ['phys', 'Physics'],
+      ['chem', 'Chemistry'],
+      ['bio', 'Biology'],
+      ['eng', 'English'],
+      ['econ', 'Economics'],
+      ['hist', 'History'],
+      ['geo', 'Geography'],
+      ['cit', 'Citizenship'],
+      ['amh', 'Amharic'],
+      ['ict', 'ICT'],
+    ];
+    let subject: string | null = null;
+    for (const [needle, label] of subjects) {
+      if (lower.includes(needle)) {
+        subject = label;
+        break;
+      }
+    }
+    return {grade, subject};
+  };
+
+  const extractQuestionsPayload = (parsed: unknown, fallbackSource: string) => {
+    const items: Array<Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>> = [];
+    let practice = 0;
+    let exam = 0;
+
+    const pushList = (arr: unknown[], fallbackCategory: 'practice' | 'exam' | 'quiz') => {
+      for (const row of arr) {
+        if (!row || typeof row !== 'object') continue;
+        const checked = validateQuestionPayload(
+          row as Record<string, unknown>,
+          fallbackCategory,
+          fallbackSource
+        );
+        if (checked.item) {
+          items.push(checked.item);
+          if (checked.item.category === 'exam') exam += 1;
+          else practice += 1;
+        }
+      }
+    };
+
+    if (Array.isArray(parsed)) {
+      pushList(parsed, fallbackSource.toLowerCase().includes('exam') ? 'exam' : 'practice');
+    } else if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      if (Array.isArray(obj.practice)) pushList(obj.practice, 'practice');
+      if (Array.isArray(obj.exam)) pushList(obj.exam, 'exam');
+      if (Array.isArray(obj.entrance)) pushList(obj.entrance, 'exam');
+      if (Array.isArray(obj.quiz)) pushList(obj.quiz, 'quiz');
+      if (Array.isArray(obj.questions)) {
+        pushList(
+          obj.questions,
+          fallbackSource.toLowerCase().includes('exam') ? 'exam' : 'practice'
+        );
+      }
+      if (Array.isArray(obj.data)) pushList(obj.data, 'practice');
+    }
+
+    return {items, total: items.length, practice, exam};
+  };
+
+  app.get(
+    '/api/huggingface/overview',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (_req: Request, res: Response) => {
+      const hfToken = (process.env.HF_TOKEN || '').trim();
+      const supabase = getSupabase();
+      const repo = await resolveHfRepoName(supabase);
+
+      const authHeaders: Record<string, string> = {};
+      if (hfToken) authHeaders.Authorization = `Bearer ${hfToken}`;
+
+      let repoReachable = false;
+      let repoError: string | null = null;
+      let totalFiles = 0;
+      const jsonEntries: Array<{path: string; size: number | null; url: string}> = [];
+
+      try {
+        const treeUrl = `https://huggingface.co/api/datasets/${repo}/tree/main?recursive=true`;
+        const treeRes = await fetch(treeUrl, {
+          headers: authHeaders,
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!treeRes.ok) {
+          repoError =
+            treeRes.status === 401 || treeRes.status === 403
+              ? `Hugging Face returned ${treeRes.status}. Check HF_TOKEN permissions.`
+              : treeRes.status === 404
+                ? `Dataset "${repo}" not found on Hugging Face (or private without HF_TOKEN).`
+                : `Hugging Face returned HTTP ${treeRes.status}.`;
+        } else {
+          repoReachable = true;
+          const entries = (await treeRes.json()) as Array<{
+            type?: string;
+            path?: string;
+            size?: number;
+          }>;
+          if (Array.isArray(entries)) {
+            for (const entry of entries) {
+              if (entry.type !== 'file' || !entry.path) continue;
+              totalFiles += 1;
+              if (entry.path.toLowerCase().endsWith('.json')) {
+                const encodedPath = entry.path
+                  .split('/')
+                  .map((seg) => encodeURIComponent(seg))
+                  .join('/');
+                jsonEntries.push({
+                  path: entry.path,
+                  size: typeof entry.size === 'number' ? entry.size : null,
+                  url: `https://huggingface.co/datasets/${repo}/resolve/main/${encodedPath}`,
+                });
+              }
+            }
+          }
+        }
+      } catch (err) {
+        repoError = formatServerError(err, 'Could not connect to Hugging Face API.');
+      }
+
+      const files: HuggingFaceFileStat[] = [];
+      const seenUrls = new Set<string>();
+
+      // Inspect up to 15 JSON files directly from HF for live question counts
+      const toInspect = jsonEntries.slice(0, 15);
+      await Promise.all(
+        toInspect.map(async (entry) => {
+          seenUrls.add(entry.url);
+          const meta = inferGradeSubjectFromPath(entry.path);
+          // Skip huge files (> 8MB) during summary overview to stay fast
+          if (entry.size && entry.size > 8 * 1024 * 1024) {
+            files.push({
+              path: entry.path,
+              url: entry.url,
+              size: entry.size,
+              grade: meta.grade,
+              subject: meta.subject,
+              total: 0,
+              practice: 0,
+              exam: 0,
+              status: 'linked',
+              error: 'Large file (>8MB) — import individually',
+            });
+            return;
+          }
+          try {
+            const fileRes = await fetch(entry.url, {
+              headers: authHeaders,
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!fileRes.ok) {
+              files.push({
+                path: entry.path,
+                url: entry.url,
+                size: entry.size,
+                grade: meta.grade,
+                subject: meta.subject,
+                total: 0,
+                practice: 0,
+                exam: 0,
+                status: 'error',
+                error: `HTTP ${fileRes.status}`,
+              });
+              return;
+            }
+            const json = await fileRes.json();
+            const extracted = extractQuestionsPayload(json, entry.path);
+            files.push({
+              path: entry.path,
+              url: entry.url,
+              size: entry.size,
+              grade: meta.grade,
+              subject: meta.subject,
+              total: extracted.total,
+              practice: extracted.practice,
+              exam: extracted.exam,
+              status: 'ok',
+            });
+          } catch (err) {
+            files.push({
+              path: entry.path,
+              url: entry.url,
+              size: entry.size,
+              grade: meta.grade,
+              subject: meta.subject,
+              total: 0,
+              practice: 0,
+              exam: 0,
+              status: 'error',
+              error: formatServerError(err, 'Failed to parse JSON'),
+            });
+          }
+        })
+      );
+
+      // Add any extra JSON entries not fetched in the top 15
+      for (const entry of jsonEntries.slice(15)) {
+        seenUrls.add(entry.url);
+        const meta = inferGradeSubjectFromPath(entry.path);
+        files.push({
+          path: entry.path,
+          url: entry.url,
+          size: entry.size,
+          grade: meta.grade,
+          subject: meta.subject,
+          total: 0,
+          practice: 0,
+          exam: 0,
+          status: 'linked',
+        });
+      }
+
+      // Include learning_contents question_json / entrance_json descriptions as fallback counts
+      const contentRows = supabase
+        ? (
+            await supabase
+              .from('learning_contents')
+              .select('title, grade, subject, content_type, file_url, description')
+              .in('content_type', ['question_json', 'entrance_json'])
+              .limit(100)
+          ).data || []
+        : sampleStore.contents.filter(
+            (c) => c.content_type === 'question_json' || c.content_type === 'entrance_json'
+          );
+
+      for (const row of contentRows) {
+        const fileUrl = typeof row.file_url === 'string' ? row.file_url : '';
+        if (!fileUrl || seenUrls.has(fileUrl)) continue;
+        const parsedCount = parseQuestionCounts(row.description as string | null);
+        files.push({
+          path: String(row.title || fileUrl.split('/').pop() || 'linked.json'),
+          url: fileUrl,
+          size: null,
+          grade: row.grade ? Number(row.grade) : null,
+          subject: row.subject ? String(row.subject) : null,
+          total: parsedCount?.total || 0,
+          practice: parsedCount?.practice || 0,
+          exam: parsedCount?.exam || 0,
+          status: 'linked',
+          error: parsedCount ? null : 'Count from content link description',
+        });
+      }
+
+      files.sort((a, b) => b.total - a.total || a.path.localeCompare(b.path));
+
+      const overview: HuggingFaceOverview = {
+        repo,
+        hasWriteToken: Boolean(hfToken),
+        repoReachable,
+        repoError,
+        totalFiles,
+        totalJsonFiles: Math.max(jsonEntries.length, files.length),
+        totalQuestions: files.reduce((acc, f) => acc + f.total, 0),
+        practiceCount: files.reduce((acc, f) => acc + f.practice, 0),
+        examCount: files.reduce((acc, f) => acc + f.exam, 0),
+        checkedAt: new Date().toISOString(),
+        files,
+      };
+
+      res.json(overview);
+    }
+  );
+
+  app.post(
+    '/api/huggingface/import',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const mode = req.body?.mode === 'import' ? 'import' : 'preview';
+
+      const safeUrl = validateSafeHttpsUrl(rawUrl);
+      if (!safeUrl) {
+        res.status(400).json({error: 'Enter a valid https:// Hugging Face JSON URL.'});
+        return;
+      }
+      let hostname = '';
+      try {
+        hostname = new URL(safeUrl).hostname;
+      } catch {
+        res.status(400).json({error: 'Invalid URL.'});
+        return;
+      }
+      if (!isAllowedHfHostname(hostname)) {
+        res.status(403).json({
+          error: 'Only Hugging Face URLs (huggingface.co / *.hf.co) are allowed.',
+        });
+        return;
+      }
+
+      const hfToken = (process.env.HF_TOKEN || '').trim();
+      const headers: Record<string, string> = {};
+      if (hfToken) headers.Authorization = `Bearer ${hfToken}`;
+
+      try {
+        const upstream = await fetch(safeUrl, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!upstream.ok) {
+          res.status(502).json({
+            error: `Hugging Face returned HTTP ${upstream.status} when reading JSON.`,
+          });
+          return;
+        }
+        const json = await upstream.json();
+        const sourceFile = safeUrl.split('/').pop()?.split('?')[0] || 'huggingface.json';
+        const extracted = extractQuestionsPayload(json, sourceFile);
+
+        if (extracted.items.length === 0) {
+          res.status(400).json({
+            error: 'No valid multiple-choice questions were found in that JSON file.',
+          });
+          return;
+        }
+
+        if (mode === 'preview') {
+          res.json({
+            ok: true,
+            sourceFile,
+            total: extracted.total,
+            practice: extracted.practice,
+            exam: extracted.exam,
+            items: extracted.items.slice(0, 500),
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const supabase = getSupabase();
+        const toSave = extracted.items.slice(0, 1000);
+
+        const saveSample = (needsSqlMigration: boolean) => {
+          const created = toSave.map((it, idx) => ({
+            id: `q-hf-${Date.now()}-${idx}`,
+            ...it,
+            created_at: nowIso,
+            updated_at: nowIso,
+          }));
+          sampleStore.questions = [...created, ...sampleStore.questions];
+          res.status(201).json({
+            ok: true,
+            sourceFile,
+            inserted: created.length,
+            needsSqlMigration,
+            storage: needsSqlMigration ? 'memory' : 'demo',
+          });
+        };
+
+        if (!supabase) {
+          saveSample(false);
+          return;
+        }
+
+        const rows = toSave.map((it) => ({...it, updated_at: nowIso}));
+        const chunkSize = 200;
+        let inserted = 0;
+        for (let i = 0; i < rows.length; i += chunkSize) {
+          const chunk = rows.slice(i, i + chunkSize);
+          const {data, error} = await supabase.from('questions').insert(chunk).select('id');
+          if (error) {
+            if (isMissingTableError(error) && i === 0) {
+              saveSample(true);
+              return;
+            }
+            throw error;
+          }
+          inserted += (data || chunk).length;
+        }
+
+        res.status(201).json({
+          ok: true,
+          sourceFile,
+          inserted,
+          needsSqlMigration: false,
+          storage: 'supabase',
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to import JSON from Hugging Face.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  app.post(
+    '/api/huggingface/push',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const hfToken = (process.env.HF_TOKEN || '').trim();
+      if (!hfToken) {
+        res.status(400).json({
+          error:
+            'HF_TOKEN is not configured on the server. Add a Hugging Face write token (HF_TOKEN) in Vercel environment variables to push question JSONs directly.',
+        });
+        return;
+      }
+
+      const supabase = getSupabase();
+      const repo = await resolveHfRepoName(supabase);
+      const rawPath = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+      const cleanPath = rawPath
+        .replace(/^\/+/, '')
+        .replace(/\.\./g, '')
+        .replace(/[^a-zA-Z0-9._\-\/]/g, '_');
+
+      if (!cleanPath || !cleanPath.toLowerCase().endsWith('.json')) {
+        res.status(400).json({
+          error: 'Provide a target dataset path ending in .json (e.g. questions/g12_physics.json).',
+        });
+        return;
+      }
+
+      const rawItems: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0) {
+        res.status(400).json({error: 'No questions selected to push to Hugging Face.'});
+        return;
+      }
+
+      type QuestionPayload = Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>;
+      const validItems: QuestionPayload[] = [];
+      for (const r of rawItems.slice(0, 1000)) {
+        if (!r || typeof r !== 'object') continue;
+        const checked = validateQuestionPayload(
+          r as Record<string, unknown>,
+          'practice',
+          cleanPath
+        );
+        if (checked.item) validItems.push(checked.item);
+      }
+
+      const practice = validItems.filter((q) => q.category !== 'exam');
+      const exam = validItems.filter((q) => q.category === 'exam');
+      const jsonContent = JSON.stringify(
+        {
+          metadata: {
+            source: 'Ethio Concept Admin',
+            updated_at: new Date().toISOString(),
+            total: validItems.length,
+            practice_count: practice.length,
+            exam_count: exam.length,
+          },
+          practice,
+          exam,
+          questions: validItems,
+        },
+        null,
+        2
+      );
+
+      const commitMsg =
+        typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
+          ? req.body.commitMessage.trim().slice(0, 140)
+          : `Update ${cleanPath} (${validItems.length} questions) from Ethio Concept Admin`;
+
+      const ndjson = [
+        JSON.stringify({key: 'header', value: {summary: commitMsg}}),
+        JSON.stringify({
+          key: 'file',
+          value: {
+            content: Buffer.from(jsonContent, 'utf8').toString('base64'),
+            path: cleanPath,
+            encoding: 'base64',
+          },
+        }),
+      ].join('\n');
+
+      try {
+        const hfRes = await fetch(
+          `https://huggingface.co/api/datasets/${repo}/commit/main`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${hfToken}`,
+              'Content-Type': 'application/x-ndjson',
+            },
+            body: ndjson,
+            signal: AbortSignal.timeout(15000),
+          }
+        );
+
+        if (!hfRes.ok) {
+          const errText = await hfRes.text().catch(() => '');
+          res.status(502).json({
+            error: `Hugging Face commit failed (${hfRes.status}). ${errText.slice(0, 200)}`.trim(),
+          });
+          return;
+        }
+
+        const commitData = (await hfRes.json().catch(() => ({}))) as {
+          commitUrl?: string;
+        };
+        const encodedPath = cleanPath
+          .split('/')
+          .map((seg: string) => encodeURIComponent(seg))
+          .join('/');
+
+        res.json({
+          ok: true,
+          repo,
+          path: cleanPath,
+          total: validItems.length,
+          practice: practice.length,
+          exam: exam.length,
+          fileUrl: `https://huggingface.co/datasets/${repo}/resolve/main/${encodedPath}`,
+          commitUrl: commitData.commitUrl || `https://huggingface.co/datasets/${repo}/tree/main`,
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to push JSON to Hugging Face.');
         res.status(502).json({error: msg});
       }
     }
