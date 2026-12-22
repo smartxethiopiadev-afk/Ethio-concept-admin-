@@ -37,6 +37,7 @@ import type {
   LearningContent,
 } from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
+import {CurriculumCoveragePanel} from './CurriculumCoveragePanel';
 import {DatabaseSetupNotice} from './DatabaseSetupNotice';
 
 interface ContentsViewProps {
@@ -62,7 +63,7 @@ interface MatrixRow {
   hfExamTotal: number;
 }
 
-type ContentTab = 'matrix' | 'list' | 'hf';
+type ContentTab = 'coverage' | 'matrix' | 'list' | 'hf';
 type HfLinkFilter = 'all' | 'linked' | 'unlinked';
 
 const SUBJECT_SUGGESTIONS = CURRICULUM_SUBJECTS;
@@ -168,7 +169,7 @@ const DEFAULT_FORM = {
 };
 
 export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
-  const [viewMode, setViewMode] = useState<ContentTab>('matrix');
+  const [viewMode, setViewMode] = useState<ContentTab>('coverage');
   const [gradeFilter, setGradeFilter] = useState('all');
   const [subjectFilter, setSubjectFilter] = useState('all');
   const [unitFilter, setUnitFilter] = useState('all');
@@ -192,6 +193,7 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
 
   // Data state
   const [items, setItems] = useState<LearningContent[]>([]);
+  const [allItems, setAllItems] = useState<LearningContent[]>([]);
   const [configured, setConfigured] = useState(true);
   const [missing, setMissing] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -246,6 +248,15 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
       setConfigured(res.configured);
       setMissing(res.missing || []);
       setItems(res.items || []);
+      if (
+        gradeFilter === 'all' &&
+        subjectFilter === 'all' &&
+        unitFilter === 'all' &&
+        typeFilter === 'all' &&
+        !searchQuery.trim()
+      ) {
+        setAllItems(res.items || []);
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Failed to load curriculum assets.'
@@ -254,6 +265,19 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
       setLoading(false);
     }
   }, [gradeFilter, subjectFilter, unitFilter, typeFilter, searchQuery]);
+
+  const loadAllItemsForCoverage = useCallback(async () => {
+    try {
+      const res = await apiRequest<ContentsResponse>(
+        '/api/contents?grade=all&content_type=all'
+      );
+      if (res.configured) {
+        setAllItems(res.items || []);
+      }
+    } catch {
+      // Ignore silent background coverage refresh errors
+    }
+  }, []);
 
   const loadHfOverview = useCallback(async () => {
     setHfLoading(true);
@@ -281,12 +305,14 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
 
   useEffect(() => {
     loadHfOverview();
-  }, [loadHfOverview]);
+    loadAllItemsForCoverage();
+  }, [loadHfOverview, loadAllItemsForCoverage]);
 
   const refreshAll = useCallback(() => {
     loadContents();
+    loadAllItemsForCoverage();
     loadHfOverview();
-  }, [loadContents, loadHfOverview]);
+  }, [loadContents, loadAllItemsForCoverage, loadHfOverview]);
 
   const hfUnitMap = useMemo(() => {
     const map = new Map<
@@ -840,6 +866,7 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
       {/* Underline Workspace Tabs */}
       <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-6 overflow-x-auto no-scrollbar">
         {[
+          {id: 'coverage' as const, label: 'Coverage Map (G · S · U)'},
           {id: 'matrix' as const, label: `Health Matrix (${matrixRows.length})`},
           {id: 'list' as const, label: `All Assets (${items.length})`},
           {
@@ -871,8 +898,32 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
         })}
       </div>
 
+      {/* ==================== TAB 0: COVERAGE MAP (GRADE -> SUBJECT -> UNIT) ==================== */}
+      {viewMode === 'coverage' && (
+        <CurriculumCoveragePanel
+          items={allItems.length > 0 ? allItems : items}
+          hfOverview={hfOverview}
+          loading={loading}
+          onOpenCreate={(preset) => openCreate(preset)}
+          onOpenEdit={(item) => openEdit(item)}
+          onOpenNotePreview={(item) => openShortNotePreview(item)}
+          onOpenHfNotePreview={(f) =>
+            setPreviewNote({
+              title: buildTitleFromHfFile(f),
+              url: f.url,
+              downloadUrl: f.url,
+              grade: f.grade,
+              subject: normalizeSubjectName(f.subject) || f.subject,
+              unit: f.unit_number,
+            })
+          }
+          onOpenCreateFromHfFile={(f) => openCreateFromHfFile(f)}
+          onNavigate={onNavigate}
+        />
+      )}
+
       {/* Filters for DB Matrix / List views */}
-      {viewMode !== 'hf' && (
+      {(viewMode === 'matrix' || viewMode === 'list') && (
         <div className="space-y-2.5">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />

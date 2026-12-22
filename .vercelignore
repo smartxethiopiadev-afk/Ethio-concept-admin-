@@ -14,3 +14,6 @@ README.md
 # Cloudflare Telegram Worker (kept local only)
 cloudflare/
 
+# Vite PWA dev build output (local only)
+dev-dist/
+

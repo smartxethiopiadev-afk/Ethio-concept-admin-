@@ -20,10 +20,12 @@ import {
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
 import {formatEtb, formatRelativeTime, isOverdue12h} from '../lib/format';
+import {normalizeSubjectName} from '../lib/curriculum';
 import type {
   AdminTab,
   DailyTrendPoint,
   DashboardStats,
+  LearningContent,
   PaymentSubmission,
 } from '../types/admin';
 import {DatabaseSetupNotice} from './DatabaseSetupNotice';
@@ -47,6 +49,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [chartMetric, setChartMetric] = useState<'revenue' | 'signups'>('revenue');
+  const [contentItems, setContentItems] = useState<LearningContent[]>([]);
 
   const loadStats = useCallback(async () => {
     setLoading(true);
@@ -59,6 +62,18 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
     } finally {
       setLoading(false);
     }
+
+    apiRequest<{configured: boolean; items: LearningContent[]}>(
+      '/api/contents?grade=all&content_type=all'
+    )
+      .then((res) => {
+        if (res.configured && Array.isArray(res.items)) {
+          setContentItems(res.items);
+        }
+      })
+      .catch(() => {
+        // Gracefully ignore if role lacks contents access
+      });
   }, []);
 
   useEffect(() => {
@@ -66,6 +81,53 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
   }, [loadStats]);
 
   const trends = data?.trends || [];
+
+  const gradeCoverage = React.useMemo(() => {
+    const map = new Map<
+      number,
+      {
+        grade: number;
+        subjects: Set<string>;
+        qUnits: Set<string>;
+        nUnits: Set<string>;
+        allUnits: Set<string>;
+      }
+    >();
+    for (const item of contentItems) {
+      if (!item.grade) continue;
+      const subject = normalizeSubjectName(item.subject) || item.subject?.trim();
+      if (!subject) continue;
+      const unitNum = Math.max(1, Number(item.unit_number ?? item.unit ?? 1) || 1);
+      const uKey = `${subject.toLowerCase()}|${unitNum}`;
+      let row = map.get(item.grade);
+      if (!row) {
+        row = {
+          grade: item.grade,
+          subjects: new Set(),
+          qUnits: new Set(),
+          nUnits: new Set(),
+          allUnits: new Set(),
+        };
+        map.set(item.grade, row);
+      }
+      row.subjects.add(subject);
+      row.allUnits.add(uKey);
+      if (item.content_type === 'question_json' || item.content_type === 'entrance_json') {
+        row.qUnits.add(uKey);
+      } else if (item.content_type === 'short_note') {
+        row.nUnits.add(uKey);
+      }
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.grade - b.grade)
+      .map((r) => ({
+        grade: r.grade,
+        subjectCount: r.subjects.size,
+        unitCount: r.allUnits.size,
+        qUnitCount: r.qUnits.size,
+        nUnitCount: r.nUnits.size,
+      }));
+  }, [contentItems]);
 
   if (loading && !data) {
     return (
@@ -416,12 +478,93 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
                 onClick={() => onNavigate('contents')}
                 className="min-h-[40px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
               >
-                Health Matrix
+                Coverage Map
               </button>
             </div>
           </div>
         )}
       </div>
+
+      {/* Grade-by-Grade Questions vs Short Notes Coverage Strip */}
+      {gradeCoverage.length > 0 && (
+        <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Questions &amp; Short Notes Coverage by Grade
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Track which Grade, Subject, and Unit have Questions vs Short Note PDFs entered
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('contents')}
+              className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline min-h-[34px] px-2"
+            >
+              Open Unit Map &rarr;
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+            {gradeCoverage.map((row) => {
+              const denom = row.unitCount || 1;
+              const qPct = Math.round((row.qUnitCount / denom) * 100);
+              const nPct = Math.round((row.nUnitCount / denom) * 100);
+              return (
+                <button
+                  key={row.grade}
+                  type="button"
+                  onClick={() => onNavigate('contents')}
+                  className="p-4 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Grade {row.grade}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                      {row.subjectCount} subj · {row.unitCount} units
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] tabular-nums">
+                        <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                          Questions
+                        </span>
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          {row.qUnitCount}/{row.unitCount} units
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-emerald-500"
+                          style={{width: `${qPct}%`}}
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] tabular-nums">
+                        <span className="font-medium text-sky-700 dark:text-sky-400">
+                          Short Notes
+                        </span>
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          {row.nUnitCount}/{row.unitCount} units
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-sky-500"
+                          style={{width: `${nPct}%`}}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Pending Queue */}
       <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
