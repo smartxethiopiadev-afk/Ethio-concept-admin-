@@ -1,7 +1,9 @@
 import type {AdminSessionUser} from '../types/admin';
 import {
+  clearMemoryCacheOnly,
   clearOfflineApiCache,
   clearPersistedSession,
+  flushEncryptedCacheNow,
   getCachedReceiptBlob,
   getCachedResponse,
   loadPersistedSession,
@@ -10,18 +12,30 @@ import {
   saveCachedResponse,
   shouldCacheGetUrl,
 } from './offlineCache';
+import {lockOfflineVaultInMemory} from './offlineCrypto';
 
 // Bearer token kept strictly in JS/React memory (never stored in localStorage
 // or sessionStorage). Cleared immediately on Sign Out, refresh, or 401 Unauthorized.
 let authToken: string | null = null;
+let offlineReadOnly = false;
 let onUnauthorizedCallback: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  if (token) offlineReadOnly = false;
 }
 
 export function getAuthToken(): string | null {
   return authToken;
+}
+
+export function setOfflineReadOnly(enabled: boolean): void {
+  offlineReadOnly = enabled;
+  if (enabled) authToken = null;
+}
+
+export function isOfflineReadOnly(): boolean {
+  return offlineReadOnly;
 }
 
 export function setOnUnauthorized(cb: () => void): void {
@@ -34,8 +48,16 @@ export function restoreAuthTokenFromCache(): AdminSessionUser | null {
   return null;
 }
 
+export function lockOfflineSession(): void {
+  offlineReadOnly = false;
+  authToken = null;
+  lockOfflineVaultInMemory();
+  clearMemoryCacheOnly();
+}
+
 export async function clearSessionAndOfflineData(): Promise<void> {
   authToken = null;
+  offlineReadOnly = false;
   clearPersistedSession();
   await clearOfflineApiCache();
 }
@@ -53,6 +75,20 @@ export async function apiRequest<T>(
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const isCacheableGet = method === 'GET' && shouldCacheGetUrl(url);
+
+  // Strict Read-Only Offline Mode: serve decrypted in-memory cache and block mutations
+  if (offlineReadOnly && method !== 'GET') {
+    throw new Error('Read-Only Offline Mode — Sign in online to make changes.');
+  }
+
+  if (offlineReadOnly && isCacheableGet) {
+    const cached = getCachedResponse<T>(url);
+    if (cached) {
+      notifyCacheServed(url, cached.cachedAt);
+      return cached.data;
+    }
+    throw new Error('Offline Mode — No encrypted snapshot saved for this view yet.');
+  }
 
   // Immediately serve cached snapshot when browser reports offline
   if (
@@ -252,5 +288,8 @@ export async function prefetchAdminData(
       }
     })
   );
+  if (succeeded > 0) {
+    await flushEncryptedCacheNow();
+  }
   return succeeded;
 }

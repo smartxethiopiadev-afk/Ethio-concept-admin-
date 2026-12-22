@@ -1,12 +1,19 @@
 import type {AdminSessionUser, AuthStatus} from '../types/admin';
 
+import {
+  getEncryptedCacheSizeBytes,
+  hasActiveVaultKey,
+  saveEncryptedCachePayload,
+  wipeOfflineVault,
+} from './offlineCrypto';
+
 const API_CACHE_KEY = 'ethio_offline_api_v1';
 const AUTH_STATUS_CACHE_KEY = 'ethio_offline_auth_status_v1';
 const SESSION_CACHE_KEY = 'ethio_offline_session_v1';
 const RECEIPT_CACHE_NAME = 'ethio-receipts-v1';
 const MAX_CACHE_ENTRIES = 50;
 
-// Keys matching this pattern are ALWAYS stripped before anything touches localStorage.
+// Keys matching this pattern are ALWAYS stripped before anything enters cache.
 // Passwords, password hashes, salts, secrets, invite links, and raw session tokens
 // are strictly forbidden in offline cache.
 const SENSITIVE_KEY_RE =
@@ -23,7 +30,20 @@ export interface PersistedSession {
   expiresAt: number;
 }
 
-type CacheMap = Record<string, CachedEntry>;
+export type CacheMap = Record<string, CachedEntry>;
+
+// In-memory decrypted cache — NEVER stored in plaintext in localStorage.
+let memoryCacheMap: CacheMap = {};
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Purge any legacy plaintext offline cache left over from older versions.
+function purgeLegacyPlaintextCache(): void {
+  try {
+    localStorage.removeItem(API_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 export function stripSensitiveFields<T>(input: T, depth = 0): T {
   if (depth > 8 || input === null || input === undefined) return input;
@@ -39,45 +59,56 @@ export function stripSensitiveFields<T>(input: T, depth = 0): T {
   return out as T;
 }
 
-function readCacheMap(): CacheMap {
-  try {
-    const raw = localStorage.getItem(API_CACHE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as CacheMap) : {};
-  } catch {
-    return {};
+function pruneCacheMap(map: CacheMap): CacheMap {
+  const entries = Object.entries(map);
+  if (entries.length <= MAX_CACHE_ENTRIES) return map;
+  entries.sort((a, b) => (b[1]?.cachedAt || 0) - (a[1]?.cachedAt || 0));
+  return Object.fromEntries(entries.slice(0, MAX_CACHE_ENTRIES));
+}
+
+function scheduleEncryptedPersist(): void {
+  purgeLegacyPlaintextCache();
+  if (!hasActiveVaultKey()) return;
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    memoryCacheMap = pruneCacheMap(memoryCacheMap);
+    saveEncryptedCachePayload(memoryCacheMap).catch(() => {});
+  }, 250);
+}
+
+export async function flushEncryptedCacheNow(): Promise<void> {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  purgeLegacyPlaintextCache();
+  if (!hasActiveVaultKey()) return;
+  memoryCacheMap = pruneCacheMap(memoryCacheMap);
+  await saveEncryptedCachePayload(memoryCacheMap);
+}
+
+export function hydrateMemoryCache(decryptedMap: CacheMap | null): void {
+  purgeLegacyPlaintextCache();
+  if (decryptedMap && typeof decryptedMap === 'object') {
+    memoryCacheMap = pruneCacheMap(decryptedMap);
+  } else {
+    memoryCacheMap = {};
   }
 }
 
-function writeCacheMap(map: CacheMap): void {
-  const entries = Object.entries(map);
-  if (entries.length > MAX_CACHE_ENTRIES) {
-    entries.sort((a, b) => (b[1]?.cachedAt || 0) - (a[1]?.cachedAt || 0));
-    map = Object.fromEntries(entries.slice(0, MAX_CACHE_ENTRIES));
+export function clearMemoryCacheOnly(): void {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
   }
-
-  try {
-    localStorage.setItem(API_CACHE_KEY, JSON.stringify(map));
-  } catch {
-    // QuotaExceededError fallback: keep the newest half of entries
-    const sorted = Object.entries(map).sort(
-      (a, b) => (b[1]?.cachedAt || 0) - (a[1]?.cachedAt || 0)
-    );
-    const trimmed = Object.fromEntries(
-      sorted.slice(0, Math.max(5, Math.floor(sorted.length / 2)))
-    );
-    try {
-      localStorage.setItem(API_CACHE_KEY, JSON.stringify(trimmed));
-    } catch {
-      // Storage full or disabled; silently skip
-    }
-  }
+  memoryCacheMap = {};
+  purgeLegacyPlaintextCache();
 }
 
 export function shouldCacheGetUrl(url: string): boolean {
   if (!url.startsWith('/api/')) return false;
-  // Never cache authentication endpoints, invite tokens, password forms, or receipt blobs in localStorage
+  // Never cache authentication endpoints, invite tokens, password forms, or receipt blobs
   if (
     url.startsWith('/api/auth/') ||
     url.startsWith('/api/invites') ||
@@ -94,9 +125,9 @@ export function saveCachedResponse<T>(url: string, data: T): number {
   const cachedAt = Date.now();
   if (typeof window === 'undefined' || !shouldCacheGetUrl(url)) return cachedAt;
   const sanitized = stripSensitiveFields(data);
-  const map = readCacheMap();
-  map[url] = {data: sanitized, cachedAt};
-  writeCacheMap(map);
+  memoryCacheMap[url] = {data: sanitized, cachedAt};
+  memoryCacheMap = pruneCacheMap(memoryCacheMap);
+  scheduleEncryptedPersist();
   window.dispatchEvent(
     new CustomEvent('ethio-cache-updated', {detail: {url, cachedAt}})
   );
@@ -105,8 +136,7 @@ export function saveCachedResponse<T>(url: string, data: T): number {
 
 export function getCachedResponse<T>(url: string): CachedEntry<T> | null {
   if (typeof window === 'undefined' || !shouldCacheGetUrl(url)) return null;
-  const map = readCacheMap();
-  const entry = map[url];
+  const entry = memoryCacheMap[url];
   if (!entry || entry.data === undefined) return null;
   return {
     data: stripSensitiveFields(entry.data) as T,
@@ -130,9 +160,7 @@ export function getOfflineCacheSummary(): {
     return {entryCount: 0, lastUpdatedAt: null, approxBytes: 0};
   }
   try {
-    const raw = localStorage.getItem(API_CACHE_KEY) || '';
-    const map = raw ? (JSON.parse(raw) as CacheMap) : {};
-    const values = Object.values(map);
+    const values = Object.values(memoryCacheMap);
     let lastUpdatedAt: number | null = null;
     for (const v of values) {
       if (typeof v?.cachedAt === 'number') {
@@ -144,7 +172,7 @@ export function getOfflineCacheSummary(): {
     return {
       entryCount: values.length,
       lastUpdatedAt,
-      approxBytes: raw.length * 2,
+      approxBytes: getEncryptedCacheSizeBytes(),
     };
   } catch {
     return {entryCount: 0, lastUpdatedAt: null, approxBytes: 0};
@@ -152,19 +180,13 @@ export function getOfflineCacheSummary(): {
 }
 
 export async function clearOfflineApiCache(): Promise<void> {
+  clearMemoryCacheOnly();
   try {
-    localStorage.removeItem(API_CACHE_KEY);
     localStorage.removeItem(AUTH_STATUS_CACHE_KEY);
   } catch {
     // ignore
   }
-  try {
-    if (typeof caches !== 'undefined') {
-      await caches.delete(RECEIPT_CACHE_NAME);
-    }
-  } catch {
-    // ignore
-  }
+  await wipeOfflineVault();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('ethio-cache-cleared'));
   }

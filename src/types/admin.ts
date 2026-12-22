@@ -145,6 +145,30 @@ export interface DashboardStats {
   };
 }
 
+export interface PaymentDuplicateMatch {
+  id: string;
+  student_id: string | null;
+  student_name: string;
+  student_phone: string;
+  amount: number;
+  payment_method: string | null;
+  transaction_ref: string | null;
+  package_name: string | null;
+  status: string;
+  telegram_file_id: string | null;
+  receipt_image_url: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface PaymentDuplicateInfo {
+  matchType: 'tx_ref' | 'sha256' | 'perceptual';
+  similarityPct: number;
+  distance?: number;
+  isApprovedMatch: boolean;
+  matchedPayment: PaymentDuplicateMatch;
+}
+
 export interface PaymentSubmission {
   id: string;
   student_id: string | null;
@@ -163,6 +187,11 @@ export interface PaymentSubmission {
   rejection_reason: string | null;
   created_at: string;
   reviewed_at: string | null;
+  receipt_sha256?: string | null;
+  receipt_dhash?: string | null;
+  approved_by?: string | null;
+  duplicate_override_reason?: string | null;
+  duplicate_info?: PaymentDuplicateInfo | null;
 }
 
 export interface StudentRecord {

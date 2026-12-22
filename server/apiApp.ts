@@ -36,8 +36,22 @@ import type {
   HuggingFaceOverview,
   HuggingFaceUnitBreakdown,
   LearningContent,
+  PaymentDuplicateInfo,
+  PaymentSubmission,
   QuestionItem,
 } from '../src/types/admin.ts';
+import {
+  DUPLICATE_DHASH_THRESHOLD,
+  computeReceiptHashes,
+  dHashSimilarityPct,
+  hammingDistanceHex,
+  normalizeTxRef,
+  type ReceiptHashes,
+} from './receiptHash.ts';
+import {
+  normalizeEthPhoneKey,
+  phoneMatchesQuery,
+} from '../src/lib/phone.ts';
 
 // Per-process random fallback only when zero server secrets exist
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -709,6 +723,12 @@ function normalizePaymentRow(row: Record<string, unknown>) {
           : row.updated_at
             ? String(row.updated_at)
             : null,
+    receipt_sha256: row.receipt_sha256 ? String(row.receipt_sha256) : null,
+    receipt_dhash: row.receipt_dhash ? String(row.receipt_dhash) : null,
+    approved_by: row.approved_by ? String(row.approved_by) : null,
+    duplicate_override_reason: row.duplicate_override_reason
+      ? String(row.duplicate_override_reason)
+      : null,
   };
 }
 
@@ -2268,78 +2288,256 @@ export function createApiApp() {
   });
 
   // ------------------------------------------------------------------
-  // Payments & Dual-Source Receipt Proxy
+  // Payments & Dual-Source Receipt Proxy (with Anti-Duplicate Layers 1 & 2)
   // ------------------------------------------------------------------
+  const MAX_RECEIPT_HASH_BYTES = 8 * 1024 * 1024;
+
+  async function fetchReceiptBytesForHashing(
+    payment: {telegram_file_id?: string | null; receipt_image_url?: string | null}
+  ): Promise<{buffer: Buffer; contentType: string} | null> {
+    try {
+      const tgFileId = String(payment.telegram_file_id || '').trim();
+      if (tgFileId && !tgFileId.startsWith('demo_')) {
+        const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+        if (!tgToken || !/^[A-Za-z0-9_-]{8,256}$/.test(tgFileId)) return null;
+        const getFileRes = await fetch(
+          `https://api.telegram.org/bot${encodeURIComponent(tgToken)}/getFile?file_id=${encodeURIComponent(tgFileId)}`,
+          {signal: AbortSignal.timeout(8000)}
+        );
+        if (!getFileRes.ok) return null;
+        const json = (await getFileRes.json()) as {
+          ok?: boolean;
+          result?: {file_path?: string};
+        };
+        const filePath = json?.result?.file_path;
+        if (
+          !json.ok ||
+          !filePath ||
+          filePath.includes('..') ||
+          filePath.startsWith('/') ||
+          !/^[A-Za-z0-9_./-]+$/.test(filePath)
+        ) {
+          return null;
+        }
+        const imgRes = await fetch(
+          `https://api.telegram.org/file/bot${encodeURIComponent(tgToken)}/${filePath}`,
+          {signal: AbortSignal.timeout(10000)}
+        );
+        if (!imgRes.ok) return null;
+        const ct = imgRes.headers.get('content-type') || 'image/jpeg';
+        const len = Number(imgRes.headers.get('content-length') || 0);
+        if (len > MAX_RECEIPT_HASH_BYTES) return null;
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        if (buf.length > MAX_RECEIPT_HASH_BYTES) return null;
+        return {buffer: buf, contentType: ct};
+      }
+
+      const legacyUrl = String(payment.receipt_image_url || '').trim();
+      if (legacyUrl) {
+        const dataMatch = legacyUrl.match(
+          /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/i
+        );
+        if (dataMatch) {
+          const buf = Buffer.from(dataMatch[2], 'base64');
+          if (buf.length > MAX_RECEIPT_HASH_BYTES) return null;
+          return {buffer: buf, contentType: dataMatch[1].toLowerCase()};
+        }
+        const parsed = new URL(legacyUrl);
+        if (parsed.protocol !== 'https:' || !isAllowedReceiptHost(parsed.hostname)) {
+          return null;
+        }
+        const imgRes = await fetch(parsed.toString(), {signal: AbortSignal.timeout(10000)});
+        if (!imgRes.ok) return null;
+        const ct = imgRes.headers.get('content-type') || '';
+        if (!ct.startsWith('image/') || ct.includes('svg')) return null;
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        if (buf.length > MAX_RECEIPT_HASH_BYTES) return null;
+        return {buffer: buf, contentType: ct};
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function toDuplicateInfo(
+    matchType: PaymentDuplicateInfo['matchType'],
+    similarityPct: number,
+    candidate: PaymentSubmission,
+    distance?: number
+  ): PaymentDuplicateInfo {
+    return {
+      matchType,
+      similarityPct,
+      distance,
+      isApprovedMatch: String(candidate.status || '').toLowerCase() === 'approved',
+      matchedPayment: {
+        id: candidate.id,
+        student_id: candidate.student_id,
+        student_name: candidate.student_name,
+        student_phone: candidate.student_phone,
+        amount: candidate.amount,
+        payment_method: candidate.payment_method,
+        transaction_ref: candidate.transaction_ref,
+        package_name: candidate.package_name,
+        status: candidate.status,
+        telegram_file_id: candidate.telegram_file_id,
+        receipt_image_url: candidate.receipt_image_url,
+        created_at: candidate.created_at,
+        reviewed_at: candidate.reviewed_at,
+      },
+    };
+  }
+
+  function findDuplicatePayment(
+    target: PaymentSubmission,
+    pool: PaymentSubmission[],
+    overrideHashes?: Partial<ReceiptHashes>
+  ): PaymentDuplicateInfo | null {
+    const targetTx = normalizeTxRef(target.transaction_ref);
+    const targetSha = overrideHashes?.sha256 || target.receipt_sha256 || null;
+    const targetDhash = overrideHashes?.dhash || target.receipt_dhash || null;
+
+    // Sort candidates so approved matches always win over pending/rejected,
+    // and oldest approved record is shown as the original receipt.
+    const candidates = pool.filter((c) => c.id !== target.id);
+    const approvedCandidates = candidates
+      .filter((c) => String(c.status || '').toLowerCase() === 'approved')
+      .sort((a, b) => (a.reviewed_at || a.created_at).localeCompare(b.reviewed_at || b.created_at));
+    const pendingCandidates = candidates
+      .filter((c) => String(c.status || '').toLowerCase() === 'pending')
+      .sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+
+    const orderedPools = [approvedCandidates, pendingCandidates];
+
+    for (const group of orderedPools) {
+      // Layer 1: Normalized Transaction Reference exact match
+      if (targetTx && targetTx.length >= 4) {
+        const hit = group.find((c) => normalizeTxRef(c.transaction_ref) === targetTx);
+        if (hit) return toDuplicateInfo('tx_ref', 100, hit);
+      }
+
+      // Layer 2a: Exact image SHA-256 hash match
+      if (targetSha) {
+        const hit = group.find((c) => c.receipt_sha256 && c.receipt_sha256 === targetSha);
+        if (hit) return toDuplicateInfo('sha256', 100, hit);
+      }
+
+      // Layer 2b: Perceptual 64-bit dHash match (resizes, re-compression, Telegram crops)
+      if (targetDhash && targetDhash.length === 16) {
+        let bestHit: PaymentSubmission | null = null;
+        let bestDist = DUPLICATE_DHASH_THRESHOLD + 1;
+        for (const c of group) {
+          if (!c.receipt_dhash || c.receipt_dhash.length !== 16) continue;
+          const dist = hammingDistanceHex(targetDhash, c.receipt_dhash);
+          if (dist <= DUPLICATE_DHASH_THRESHOLD && dist < bestDist) {
+            bestDist = dist;
+            bestHit = c;
+          }
+        }
+        if (bestHit) {
+          return toDuplicateInfo(
+            'perceptual',
+            dHashSimilarityPct(bestDist),
+            bestHit,
+            bestDist
+          );
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function paymentMatchesSearch(item: PaymentSubmission, qRaw: string): boolean {
+    const q = qRaw.trim();
+    if (!q) return true;
+    const ql = q.toLowerCase();
+    const hay = [
+      item.student_name,
+      item.student_phone,
+      item.transaction_ref,
+      item.package_name,
+      item.payment_method,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    if (hay.includes(ql)) return true;
+    if (phoneMatchesQuery(item.student_phone, q)) return true;
+    const qTx = normalizeTxRef(q);
+    if (qTx.length >= 4 && normalizeTxRef(item.transaction_ref).includes(qTx)) {
+      return true;
+    }
+    return false;
+  }
+
   app.get(
     '/api/payments',
     requireAdminAuth,
     requireModuleAccess('payments'),
     async (req: Request, res: Response) => {
-    const supabase = getSupabase();
-    const status = typeof req.query.status === 'string' ? req.query.status : 'all';
-    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const supabase = getSupabase();
+      const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
 
-    if (!supabase) {
-      const rows = sampleStore.payments
-        .filter((item) => {
-          if (status !== 'all' && item.status.toLowerCase() !== status.toLowerCase()) {
-            return false;
-          }
-          if (!q) return true;
-          const hay = [
-            item.student_name,
-            item.student_phone,
-            item.transaction_ref,
-            item.package_name,
-            item.payment_method,
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .toLowerCase();
-          return hay.includes(q);
-        })
-        .sort((a, b) => b.created_at.localeCompare(a.created_at));
-      res.json({configured: true, demoMode: true, items: rows});
-      return;
-    }
-
-    try {
-      let query = supabase
-        .from('payment_submissions')
-        .select('*')
-        .limit(300);
-
-      if (status && status !== 'all') {
-        query = query.eq('status', status);
+      if (!supabase) {
+        const allPool = sampleStore.payments;
+        const rows = allPool
+          .filter((item) => {
+            if (status !== 'all' && item.status.toLowerCase() !== status.toLowerCase()) {
+              return false;
+            }
+            return paymentMatchesSearch(item, q);
+          })
+          .map((item) => ({
+            ...item,
+            duplicate_info:
+              String(item.status || '').toLowerCase() === 'rejected'
+                ? null
+                : findDuplicatePayment(item, allPool),
+          }))
+          .sort((a, b) => b.created_at.localeCompare(a.created_at));
+        res.json({configured: true, demoMode: true, items: rows});
+        return;
       }
 
-      const {data, error} = await query;
-      if (error) throw error;
+      try {
+        // Fetch broad comparison pool so Layer 1 & Layer 2 catch approved receipts from weeks ago
+        const {data, error} = await supabase
+          .from('payment_submissions')
+          .select('*')
+          .limit(600);
 
-      const rows = (data || [])
-        .map((r) => normalizePaymentRow(r as Record<string, unknown>))
-        .filter((item) => {
-          if (!q) return true;
-          const hay = [
-            item.student_name,
-            item.student_phone,
-            item.transaction_ref,
-            item.package_name,
-            item.payment_method,
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .toLowerCase();
-          return hay.includes(q);
-        })
-        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+        if (error) throw error;
 
-      res.json({configured: true, demoMode: false, items: rows});
-    } catch (err) {
-      const msg = formatServerError(err, 'Failed to load payments.');
-      res.status(502).json({error: msg});
+        const allPool = (data || []).map(
+          (r) => normalizePaymentRow(r as Record<string, unknown>) as PaymentSubmission
+        );
+
+        const rows = allPool
+          .filter((item) => {
+            if (status && status !== 'all' && item.status.toLowerCase() !== status.toLowerCase()) {
+              return false;
+            }
+            return paymentMatchesSearch(item, q);
+          })
+          .map((item) => ({
+            ...item,
+            duplicate_info:
+              String(item.status || '').toLowerCase() === 'rejected'
+                ? null
+                : findDuplicatePayment(item, allPool),
+          }))
+          .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+        res.json({configured: true, demoMode: false, items: rows});
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to load payments.');
+        res.status(502).json({error: msg});
+      }
     }
-  });
+  );
 
   app.post(
     '/api/payments/:id/approve',
@@ -2348,6 +2546,15 @@ export function createApiApp() {
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const durationMinutes = Number(req.body?.durationMinutes);
+      const allowDuplicateOverride = req.body?.allowDuplicateOverride === true;
+      const overrideReason =
+        typeof req.body?.overrideReason === 'string'
+          ? req.body.overrideReason.trim().slice(0, 400)
+          : '';
+      const actor = (req as AuthedRequest).adminUser;
+      const isSuperAdmin = actor?.role === 'super_admin';
+      const adminLabel = actor?.fullName || actor?.email || 'Admin';
+
       if (
         !id ||
         !Number.isFinite(durationMinutes) ||
@@ -2375,10 +2582,36 @@ export function createApiApp() {
           });
           return;
         }
+
+        // Layers 1 & 2 server-side enforcement
+        const dupInfo = findDuplicatePayment(payment, sampleStore.payments);
+        if (dupInfo && dupInfo.isApprovedMatch) {
+          if (!isSuperAdmin) {
+            res.status(409).json({
+              error: `Duplicate blocked (${dupInfo.matchType === 'tx_ref' ? 'same transaction ref' : `${dupInfo.similarityPct}% matching receipt`}). Already approved for ${dupInfo.matchedPayment.student_name} (${dupInfo.matchedPayment.amount} ETB). Only a Super Admin can override.`,
+              duplicate: dupInfo,
+              requiresSuperAdmin: true,
+            });
+            return;
+          }
+          if (!allowDuplicateOverride || overrideReason.length < 5) {
+            res.status(409).json({
+              error: 'Duplicate receipt detected. To override as Super Admin, confirm the override checkbox and provide a reason (min 5 characters).',
+              duplicate: dupInfo,
+              requiresOverrideReason: true,
+            });
+            return;
+          }
+        }
+
         payment.status = 'approved';
         payment.duration_minutes = Math.round(durationMinutes);
         payment.reviewed_at = new Date().toISOString();
         payment.rejection_reason = null;
+        payment.approved_by = adminLabel;
+        if (dupInfo?.isApprovedMatch && overrideReason) {
+          payment.duplicate_override_reason = overrideReason;
+        }
 
         const student = sampleStore.students.find((s) => s.id === payment.student_id);
         if (student) {
@@ -2407,9 +2640,9 @@ export function createApiApp() {
           res.status(404).json({error: 'Payment submission not found.'});
           return;
         }
-        const currentStatus = String(
-          (existingRes.data as Record<string, unknown>).status || ''
-        ).toLowerCase();
+        const rawRow = existingRes.data as Record<string, unknown>;
+        const targetPayment = normalizePaymentRow(rawRow) as PaymentSubmission;
+        const currentStatus = String(targetPayment.status || '').toLowerCase();
         if (currentStatus !== 'pending') {
           res.status(409).json({
             error: `This receipt was already ${currentStatus} (likely in Telegram or by another admin).`,
@@ -2418,15 +2651,66 @@ export function createApiApp() {
           return;
         }
 
-        const actor = (req as AuthedRequest).adminUser;
-        const adminLabel = actor?.fullName || actor?.email || 'Admin';
-        const roundedMinutes = Math.round(durationMinutes);
+        // 2. Compute receipt SHA-256 + 64-bit perceptual dHash on the server if missing
+        let computedHashes: ReceiptHashes | null = null;
+        if (!targetPayment.receipt_sha256 || !targetPayment.receipt_dhash) {
+          const media = await fetchReceiptBytesForHashing(targetPayment);
+          if (media) {
+            computedHashes = computeReceiptHashes(media.buffer, media.contentType);
+          }
+        }
 
-        // 2. Match Cloudflare Worker (workers.js) 3-arg signature first, then fall back
+        // 3. Check ALL approved payments for Layer 1 (TX ref) & Layer 2 (SHA-256 / dHash)
+        const poolRes = await supabase
+          .from('payment_submissions')
+          .select('*')
+          .eq('status', 'approved')
+          .limit(1000);
+
+        if (poolRes.error) throw poolRes.error;
+        const approvedPool = (poolRes.data || []).map(
+          (r) => normalizePaymentRow(r as Record<string, unknown>) as PaymentSubmission
+        );
+
+        const dupInfo = findDuplicatePayment(
+          targetPayment,
+          approvedPool,
+          computedHashes || undefined
+        );
+
+        if (dupInfo && dupInfo.isApprovedMatch) {
+          if (!isSuperAdmin) {
+            res.status(409).json({
+              error: `Duplicate blocked (${dupInfo.matchType === 'tx_ref' ? 'same transaction ref' : `${dupInfo.similarityPct}% matching receipt`}). Already approved for ${dupInfo.matchedPayment.student_name} (${dupInfo.matchedPayment.amount} ETB). Only a Super Admin can override.`,
+              duplicate: dupInfo,
+              requiresSuperAdmin: true,
+            });
+            return;
+          }
+          if (!allowDuplicateOverride || overrideReason.length < 5) {
+            res.status(409).json({
+              error: 'Duplicate receipt detected. To override as Super Admin, confirm the override checkbox and provide a reason (min 5 characters).',
+              duplicate: dupInfo,
+              requiresOverrideReason: true,
+            });
+            return;
+          }
+        }
+
+        const roundedMinutes = Math.round(durationMinutes);
+        const notesParts = [
+          `Approved (${formatDurationHuman(roundedMinutes)}) via Admin Dashboard by ${adminLabel}`,
+        ];
+        if (dupInfo?.isApprovedMatch && overrideReason) {
+          notesParts.push(`[SUPER ADMIN OVERRIDE: ${overrideReason}]`);
+        }
+        const adminNotes = notesParts.join(' ');
+
+        // 4. Match Cloudflare Worker (workers.js) 3-arg signature first, then fall back
         let rpcResult = await supabase.rpc('approve_payment_submission', {
           p_submission_id: id,
           p_duration_minutes: roundedMinutes,
-          p_admin_notes: `Approved (${formatDurationHuman(roundedMinutes)}) via Admin Dashboard by ${adminLabel}`,
+          p_admin_notes: adminNotes,
         });
 
         if (
@@ -2466,9 +2750,27 @@ export function createApiApp() {
           return;
         }
 
-        // 3. Remove Approve/Reject buttons in Telegram & update caption so both sides match
+        // 5. Persist optional anti-duplicate audit columns gracefully if schema has them
+        const auditCandidates: Array<[string, unknown]> = [
+          ['approved_by', adminLabel],
+        ];
+        if (computedHashes?.sha256) {
+          auditCandidates.push(['receipt_sha256', computedHashes.sha256]);
+        }
+        if (computedHashes?.dhash) {
+          auditCandidates.push(['receipt_dhash', computedHashes.dhash]);
+        }
+        if (dupInfo?.isApprovedMatch && overrideReason) {
+          auditCandidates.push(['duplicate_override_reason', overrideReason]);
+        }
+        const auditPatch = pickExistingColumns(rawRow, auditCandidates, {});
+        if (Object.keys(auditPatch).length > 0) {
+          await supabase.from('payment_submissions').update(auditPatch).eq('id', id);
+        }
+
+        // 6. Remove Approve/Reject buttons in Telegram & update caption so both sides match
         const telegramSynced = await syncTelegramMessageAfterReview({
-          payment: existingRes.data as Record<string, unknown>,
+          payment: rawRow,
           action: 'approved',
           adminLabel,
           durationMinutes: roundedMinutes,
@@ -2762,7 +3064,10 @@ export function createApiApp() {
           if (status === 'active' && !s.is_active) return false;
           if (status === 'suspended' && s.is_active) return false;
           if (!q) return true;
-          return `${s.full_name} ${s.phone_number}`.toLowerCase().includes(q);
+          return (
+            `${s.full_name} ${s.phone_number}`.toLowerCase().includes(q) ||
+            phoneMatchesQuery(s.phone_number, q)
+          );
         });
       res.json({configured: true, demoMode: true, items});
       return;
@@ -2789,7 +3094,10 @@ export function createApiApp() {
           if (status === 'active' && !s.is_active) return false;
           if (status === 'suspended' && s.is_active) return false;
           if (!q) return true;
-          return `${s.full_name || ''} ${s.phone_number || ''}`.toLowerCase().includes(q);
+          return (
+            `${s.full_name || ''} ${s.phone_number || ''}`.toLowerCase().includes(q) ||
+            phoneMatchesQuery(s.phone_number, q)
+          );
         })
         .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
 
@@ -2799,6 +3107,175 @@ export function createApiApp() {
       res.status(502).json({error: msg});
     }
   });
+
+  app.get(
+    '/api/students/:id/payments',
+    requireAdminAuth,
+    requireModuleAccess('students'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      const phoneQuery =
+        typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+      if (!id) {
+        res.status(400).json({error: 'Student ID is required.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const student = sampleStore.students.find((s) => s.id === id);
+        const key = normalizeEthPhoneKey(student?.phone_number || phoneQuery);
+        const items = sampleStore.payments
+          .filter(
+            (p) =>
+              p.student_id === id ||
+              (key && normalizeEthPhoneKey(p.student_phone) === key)
+          )
+          .sort((a, b) => b.created_at.localeCompare(a.created_at));
+        res.json({items});
+        return;
+      }
+
+      try {
+        let targetPhone = phoneQuery;
+        if (!targetPhone) {
+          const stRes = await supabase
+            .from('students')
+            .select('*')
+            .eq('id', id)
+            .maybeSingle();
+          if (stRes.data) {
+            targetPhone = normalizeStudentRow(
+              stRes.data as Record<string, unknown>
+            ).phone_number;
+          }
+        }
+        const phoneKey = normalizeEthPhoneKey(targetPhone);
+
+        const {data, error} = await supabase
+          .from('payment_submissions')
+          .select('*')
+          .limit(500);
+        if (error) throw error;
+
+        const items = (data || [])
+          .map((r) => normalizePaymentRow(r as Record<string, unknown>) as PaymentSubmission)
+          .filter(
+            (p) =>
+              p.student_id === id ||
+              (phoneKey && normalizeEthPhoneKey(p.student_phone) === phoneKey)
+          )
+          .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+        res.json({items});
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to load student payments.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  app.post(
+    '/api/students/:id/reset-password',
+    requireAdminAuth,
+    requireModuleAccess('students'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      const generate = req.body?.generate === true;
+      const supplied =
+        typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      if (!id) {
+        res.status(400).json({error: 'Student ID is required.'});
+        return;
+      }
+
+      const plainPassword = generate
+        ? `EC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+        : supplied.trim();
+
+      if (plainPassword.length < 6 || plainPassword.length > 128) {
+        res.status(400).json({
+          error: 'New password must be between 6 and 128 characters.',
+        });
+        return;
+      }
+
+      const {salt, hash} = hashPassword(plainPassword);
+      const formattedScrypt = `scrypt$${salt}$${hash}`;
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const student = sampleStore.students.find((s) => s.id === id);
+        if (!student) {
+          res.status(404).json({error: 'Student not found.'});
+          return;
+        }
+        student.active_session_token = null;
+        res.json({
+          ok: true,
+          demoMode: true,
+          temporaryPassword: generate ? plainPassword : null,
+          message:
+            'Password reset simulated in Demo Mode and active session cleared.',
+        });
+        return;
+      }
+
+      try {
+        const existing = await supabase
+          .from('students')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+        if (existing.error) throw existing.error;
+        if (!existing.data) {
+          res.status(404).json({error: 'Student not found.'});
+          return;
+        }
+
+        const row = existing.data as Record<string, unknown>;
+        const keys = new Set(Object.keys(row));
+        const patch: Record<string, unknown> = {};
+
+        // Always store a salted scrypt hash — never plaintext passwords
+        if (keys.has('password_hash') && keys.has('password_salt')) {
+          patch.password_salt = salt;
+          patch.password_hash = hash;
+        } else if (keys.has('password_hash')) {
+          patch.password_hash = formattedScrypt;
+        } else if (keys.has('hashed_password')) {
+          patch.hashed_password = formattedScrypt;
+        } else if (keys.has('password')) {
+          patch.password = formattedScrypt;
+        } else {
+          res.status(400).json({
+            error:
+              'Your students table has no password_hash column. Update your schema or reset credentials via Supabase Auth.',
+          });
+          return;
+        }
+
+        // Clear active session so the student signs in fresh with the new password
+        if (keys.has('active_session_token')) patch.active_session_token = null;
+        if (keys.has('session_token')) patch.session_token = null;
+
+        const {error} = await supabase
+          .from('students')
+          .update(patch)
+          .eq('id', id);
+        if (error) throw error;
+
+        res.json({
+          ok: true,
+          temporaryPassword: generate ? plainPassword : null,
+          message: 'Student password updated (salted hash) and active session cleared.',
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to reset student password.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
 
   app.post(
     '/api/students/:id/reset-device',

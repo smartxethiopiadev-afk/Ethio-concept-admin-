@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  CopyCheck,
   Download,
   ImageOff,
   RefreshCw,
   RotateCw,
   Search,
+  ShieldAlert,
   XCircle,
   ZoomIn,
   ZoomOut,
@@ -20,12 +22,18 @@ import {
   formatRelativeTime,
   isOverdue12h,
 } from '../lib/format';
-import type {AdminTab, PaymentSubmission} from '../types/admin';
+import type {
+  AdminSessionUser,
+  AdminTab,
+  PaymentDuplicateInfo,
+  PaymentSubmission,
+} from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
 import {DatabaseSetupNotice} from './DatabaseSetupNotice';
 
 interface PaymentsViewProps {
   initialStatus?: string;
+  currentUser?: AdminSessionUser | null;
   onNavigate: (tab: AdminTab) => void;
 }
 
@@ -52,8 +60,10 @@ const REJECTION_REASONS = [
 
 export const PaymentsView: React.FC<PaymentsViewProps> = ({
   initialStatus = 'pending',
+  currentUser,
   onNavigate,
 }) => {
+  const isSuperAdmin = currentUser?.role === 'super_admin';
   const [statusFilter, setStatusFilter] = useState(initialStatus);
   const [searchQuery, setSearchQuery] = useState('');
   const [items, setItems] = useState<PaymentSubmission[]>([]);
@@ -67,6 +77,10 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [receiptUrl, setReceiptUrl] = useState<string | null>(null);
   const [receiptLoading, setReceiptLoading] = useState(false);
   const [receiptError, setReceiptError] = useState<string | null>(null);
+
+  // Matched duplicate receipt image for side-by-side comparison
+  const [dupReceiptUrl, setDupReceiptUrl] = useState<string | null>(null);
+  const [dupReceiptLoading, setDupReceiptLoading] = useState(false);
 
   // Zoom / Pan / Rotate state
   const [zoom, setZoom] = useState(1);
@@ -83,6 +97,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   // Approval / Rejection form state
   const [durationMinutes, setDurationMinutes] = useState<number>(30 * 24 * 60);
   const [customMinutes, setCustomMinutes] = useState('');
+  const [amountConfirmed, setAmountConfirmed] = useState(false);
+  const [overrideChecked, setOverrideChecked] = useState(false);
+  const [overrideReason, setOverrideReason] = useState('');
   const [rejectMode, setRejectMode] = useState(false);
   const [rejectReason, setRejectReason] = useState(REJECTION_REASONS[0]);
   const [customRejectReason, setCustomRejectReason] = useState('');
@@ -126,6 +143,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     setRotation(0);
     setPan({x: 0, y: 0});
     setRejectMode(false);
+    setAmountConfirmed(false);
+    setOverrideChecked(false);
+    setOverrideReason('');
     setActionError(null);
     setDurationMinutes(selected.duration_minutes || 30 * 24 * 60);
     setCustomMinutes('');
@@ -134,41 +154,73 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
       setReceiptUrl(null);
       setReceiptLoading(false);
       setReceiptError('No receipt screenshot attached to this submission.');
-      return;
+    } else {
+      setReceiptLoading(true);
+      setReceiptError(null);
+      setReceiptUrl(null);
+
+      fetchProtectedReceiptBlobUrl(
+        {
+          telegramFileId: selected.telegram_file_id,
+          legacyUrl: selected.receipt_image_url,
+        },
+        controller.signal
+      )
+        .then((objUrl) => {
+          if (revoked) {
+            URL.revokeObjectURL(objUrl);
+            return;
+          }
+          activeObjectUrl = objUrl;
+          setReceiptUrl(objUrl);
+          setReceiptLoading(false);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          setReceiptError(
+            err instanceof Error ? err.message : 'Unable to load receipt image.'
+          );
+          setReceiptLoading(false);
+        });
     }
 
-    setReceiptLoading(true);
-    setReceiptError(null);
-    setReceiptUrl(null);
-
-    fetchProtectedReceiptBlobUrl(
-      {
-        telegramFileId: selected.telegram_file_id,
-        legacyUrl: selected.receipt_image_url,
-      },
-      controller.signal
-    )
-      .then((objUrl) => {
-        if (revoked) {
-          URL.revokeObjectURL(objUrl);
-          return;
-        }
-        activeObjectUrl = objUrl;
-        setReceiptUrl(objUrl);
-        setReceiptLoading(false);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setReceiptError(
-          err instanceof Error ? err.message : 'Unable to load receipt image.'
-        );
-        setReceiptLoading(false);
-      });
+    // Also stream matched duplicate receipt image for side-by-side comparison
+    let dupObjectUrl: string | null = null;
+    const dupMatch = selected.duplicate_info?.matchedPayment;
+    if (dupMatch && (dupMatch.telegram_file_id || dupMatch.receipt_image_url)) {
+      setDupReceiptLoading(true);
+      setDupReceiptUrl(null);
+      fetchProtectedReceiptBlobUrl(
+        {
+          telegramFileId: dupMatch.telegram_file_id,
+          legacyUrl: dupMatch.receipt_image_url,
+        },
+        controller.signal
+      )
+        .then((objUrl) => {
+          if (revoked) {
+            URL.revokeObjectURL(objUrl);
+            return;
+          }
+          dupObjectUrl = objUrl;
+          setDupReceiptUrl(objUrl);
+          setDupReceiptLoading(false);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setDupReceiptLoading(false);
+          }
+        });
+    } else {
+      setDupReceiptUrl(null);
+      setDupReceiptLoading(false);
+    }
 
     return () => {
       revoked = true;
       controller.abort();
       if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl);
+      if (dupObjectUrl) URL.revokeObjectURL(dupObjectUrl);
     };
   }, [selected]);
 
@@ -198,6 +250,25 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
 
   const handleApprove = async () => {
     if (!selected) return;
+    if (!amountConfirmed) {
+      setActionError(
+        `Please confirm the received amount (${formatEtb(selected.amount)}) before approving.`
+      );
+      return;
+    }
+    const isApprovedDup = Boolean(selected.duplicate_info?.isApprovedMatch);
+    if (isApprovedDup && !isSuperAdmin) {
+      setActionError(
+        'This receipt matches a previously approved payment. Only a Super Admin can override.'
+      );
+      return;
+    }
+    if (isApprovedDup && isSuperAdmin && (!overrideChecked || overrideReason.trim().length < 5)) {
+      setActionError(
+        'Check the Super Admin override box and enter a reason (min 5 characters).'
+      );
+      return;
+    }
     const finalMinutes = customMinutes.trim()
       ? Number(customMinutes.trim())
       : durationMinutes;
@@ -211,7 +282,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     try {
       await apiRequest(`/api/payments/${encodeURIComponent(selected.id)}/approve`, {
         method: 'POST',
-        body: JSON.stringify({durationMinutes: Math.round(finalMinutes)}),
+        body: JSON.stringify({
+          durationMinutes: Math.round(finalMinutes),
+          allowDuplicateOverride: isApprovedDup && isSuperAdmin && overrideChecked,
+          overrideReason: isApprovedDup && isSuperAdmin ? overrideReason.trim() : undefined,
+        }),
       });
       setSelected(null);
       await loadPayments();
@@ -253,6 +328,29 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const formatDupLabel = (dup: PaymentDuplicateInfo) => {
+    if (dup.matchType === 'tx_ref') return 'Same TX Ref';
+    if (dup.matchType === 'sha256') return 'Exact Image (100%)';
+    return `Similar Image (${dup.similarityPct}%)`;
+  };
+
+  const renderDuplicateBadge = (dup: PaymentDuplicateInfo | null | undefined) => {
+    if (!dup) return null;
+    const approvedHit = dup.isApprovedMatch;
+    return (
+      <span
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap ${
+          approvedHit
+            ? 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300 border border-red-200 dark:border-red-900'
+            : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-200 dark:border-amber-900'
+        }`}
+      >
+        <ShieldAlert className="w-3 h-3 shrink-0" />
+        <span>{approvedHit ? 'DUP' : 'CHECK'}: {formatDupLabel(dup)}</span>
+      </span>
+    );
   };
 
   const renderStatusLabel = (item: PaymentSubmission) => {
@@ -439,8 +537,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{formatRelativeTime(item.created_at)}</span>
                     </div>
-                    <div className="mt-1.5 flex items-center justify-between">
-                      {renderStatusLabel(item)}
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {renderStatusLabel(item)}
+                        {renderDuplicateBadge(item.duplicate_info)}
+                      </div>
                       <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
                         Inspect &rarr;
                       </span>
@@ -497,8 +598,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                       <td className="py-2.5 px-4 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                         {formatRelativeTime(item.created_at)}
                       </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        {renderStatusLabel(item)}
+                      <td className="py-2.5 px-4">
+                        <div className="flex flex-col items-start gap-1">
+                          {renderStatusLabel(item)}
+                          {renderDuplicateBadge(item.duplicate_info)}
+                        </div>
                       </td>
                       <td className="py-2.5 px-4 text-right">
                         <button
@@ -545,11 +649,24 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={
+                      submitting ||
+                      !amountConfirmed ||
+                      (Boolean(selected.duplicate_info?.isApprovedMatch) &&
+                        (!isSuperAdmin ||
+                          !overrideChecked ||
+                          overrideReason.trim().length < 5))
+                    }
                     onClick={handleApprove}
-                    className="min-h-[46px] px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+                    className="min-h-[46px] px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold transition-colors"
                   >
-                    {submitting ? 'Approving...' : 'Approve & Queue Package'}
+                    {submitting
+                      ? 'Approving...'
+                      : selected.duplicate_info?.isApprovedMatch
+                        ? isSuperAdmin
+                          ? 'Override & Approve'
+                          : 'Blocked (Duplicate)'
+                        : 'Approve & Queue Package'}
                   </button>
                 </>
               ) : (
@@ -606,6 +723,124 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Duplicate Risk Alert + Side-by-Side Comparison (Layers 1 & 2) */}
+            {selected.duplicate_info && (
+              <div
+                className={`rounded-xl border p-3.5 space-y-3 ${
+                  selected.duplicate_info.isApprovedMatch
+                    ? 'bg-red-50 dark:bg-red-950/35 border-red-200 dark:border-red-900'
+                    : 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-900'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert
+                    className={`w-5 h-5 shrink-0 mt-0.5 ${
+                      selected.duplicate_info.isApprovedMatch
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  />
+                  <div className="text-xs leading-relaxed">
+                    <div
+                      className={`font-bold text-sm ${
+                        selected.duplicate_info.isApprovedMatch
+                          ? 'text-red-900 dark:text-red-200'
+                          : 'text-amber-900 dark:text-amber-200'
+                      }`}
+                    >
+                      {selected.duplicate_info.isApprovedMatch
+                        ? 'Duplicate Receipt Detected — Already Approved!'
+                        : 'Potential Duplicate — Matches Another Pending Submission'}
+                    </div>
+                    <div
+                      className={
+                        selected.duplicate_info.isApprovedMatch
+                          ? 'text-red-800 dark:text-red-300 mt-0.5'
+                          : 'text-amber-800 dark:text-amber-300 mt-0.5'
+                      }
+                    >
+                      {selected.duplicate_info.matchType === 'tx_ref'
+                        ? 'Layer 1 Match: Exact same normalized Transaction Reference.'
+                        : selected.duplicate_info.matchType === 'sha256'
+                          ? 'Layer 2 Match: Byte-for-byte identical receipt image (SHA-256).'
+                          : `Layer 2 Visual Match: ${selected.duplicate_info.similarityPct}% visually similar receipt (perceptual dHash).`}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Side-by-side comparison */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Current Submission
+                    </div>
+                    <div className="h-32 rounded bg-slate-100 dark:bg-slate-950 flex items-center justify-center overflow-hidden">
+                      {receiptUrl ? (
+                        <img
+                          src={receiptUrl}
+                          alt="Current receipt"
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[11px] text-slate-400">Preview below</span>
+                      )}
+                    </div>
+                    <div className="text-xs space-y-0.5">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {selected.student_name}
+                      </div>
+                      <div className="font-mono text-slate-500 tabular-nums">
+                        {selected.student_phone} · {formatEtb(selected.amount)}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-500 truncate">
+                        Ref: {selected.transaction_ref || '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/70 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-red-700 dark:text-red-400">
+                      <span>Previous Match</span>
+                      <span className="capitalize">
+                        {selected.duplicate_info.matchedPayment.status}
+                      </span>
+                    </div>
+                    <div className="h-32 rounded bg-slate-100 dark:bg-slate-950 flex items-center justify-center overflow-hidden">
+                      {dupReceiptLoading ? (
+                        <RefreshCw className="w-4 h-4 animate-spin text-slate-400" />
+                      ) : dupReceiptUrl ? (
+                        <img
+                          src={dupReceiptUrl}
+                          alt="Matched previous receipt"
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[11px] text-slate-400">No preview cached</span>
+                      )}
+                    </div>
+                    <div className="text-xs space-y-0.5">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {selected.duplicate_info.matchedPayment.student_name}
+                      </div>
+                      <div className="font-mono text-slate-500 tabular-nums">
+                        {selected.duplicate_info.matchedPayment.student_phone} ·{' '}
+                        {formatEtb(selected.duplicate_info.matchedPayment.amount)}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-500 truncate">
+                        Ref: {selected.duplicate_info.matchedPayment.transaction_ref || '—'}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {formatDateTime(
+                          selected.duplicate_info.matchedPayment.reviewed_at ||
+                            selected.duplicate_info.matchedPayment.created_at
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Interactive Zoom/Pan Receipt Viewer */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 overflow-hidden">
@@ -739,6 +974,58 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                       className="w-full min-h-[44px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-base sm:text-sm font-mono tabular-nums"
                     />
                   </div>
+
+                  {/* Mandatory Birr Amount Confirmation */}
+                  <label className="flex items-start gap-3 p-3 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/25 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={amountConfirmed}
+                      onChange={(e) => setAmountConfirmed(e.target.checked)}
+                      className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
+                    />
+                    <span className="text-xs leading-relaxed text-emerald-900 dark:text-emerald-200">
+                      <span className="font-semibold inline-flex items-center gap-1">
+                        <CopyCheck className="w-3.5 h-3.5" />
+                        Confirm Amount:
+                      </span>{' '}
+                      I verified that <strong>{formatEtb(selected.amount)}</strong> was actually received in our bank/Telebirr account for{' '}
+                      <strong>{selected.student_name}</strong>.
+                    </span>
+                  </label>
+
+                  {/* Super Admin Override Section when colliding with an already approved receipt */}
+                  {selected.duplicate_info?.isApprovedMatch && (
+                    <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-3 space-y-2.5">
+                      {isSuperAdmin ? (
+                        <>
+                          <label className="flex items-start gap-2.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={overrideChecked}
+                              onChange={(e) => setOverrideChecked(e.target.checked)}
+                              className="mt-0.5 accent-red-600 w-4 h-4 shrink-0"
+                            />
+                            <span className="text-xs font-semibold text-red-900 dark:text-red-200">
+                              Super Admin Override: Approve despite matching an already approved receipt
+                            </span>
+                          </label>
+                          {overrideChecked && (
+                            <input
+                              type="text"
+                              value={overrideReason}
+                              onChange={(e) => setOverrideReason(e.target.value)}
+                              placeholder="Required audit reason (e.g. bank verified separate transfer)..."
+                              className="w-full min-h-[40px] px-3 rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <div className="text-xs text-red-800 dark:text-red-300">
+                          Approval is blocked because this receipt matches a previously approved payment. Reject this submission or ask a <strong>Super Admin</strong> to review.
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-2.5">

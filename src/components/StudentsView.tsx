@@ -2,8 +2,13 @@ import React, {useCallback, useEffect, useState} from 'react';
 import {
   Ban,
   CheckCircle2,
+  Copy,
   Download,
+  Eye,
+  EyeOff,
   Gift,
+  KeyRound,
+  Receipt,
   RefreshCw,
   Search,
   Smartphone,
@@ -11,8 +16,8 @@ import {
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
 import {downloadCsv} from '../lib/csv';
-import {formatDateTime, isFutureIso} from '../lib/format';
-import type {AdminTab, StudentRecord} from '../types/admin';
+import {formatDateTime, formatEtb, isFutureIso} from '../lib/format';
+import type {AdminTab, PaymentSubmission, StudentRecord} from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
 import {DatabaseSetupNotice} from './DatabaseSetupNotice';
 
@@ -48,6 +53,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({onNavigate}) => {
   const [selected, setSelected] = useState<StudentRecord | null>(null);
   const [grantMinutes, setGrantMinutes] = useState<number>(7 * 24 * 60);
   const [grantExactDate, setGrantExactDate] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [tempPasswordOnce, setTempPasswordOnce] = useState<string | null>(null);
+  const [paymentHistory, setPaymentHistory] = useState<PaymentSubmission[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
@@ -88,6 +98,54 @@ export const StudentsView: React.FC<StudentsViewProps> = ({onNavigate}) => {
     setActionErr(null);
     setGrantExactDate('');
     setGrantMinutes(7 * 24 * 60);
+    setNewPassword('');
+    setShowNewPassword(false);
+    setTempPasswordOnce(null);
+    setPaymentHistory([]);
+    setHistoryLoading(true);
+    apiRequest<{items: PaymentSubmission[]}>(
+      `/api/students/${encodeURIComponent(st.id)}/payments?phone=${encodeURIComponent(st.phone_number || '')}`
+    )
+      .then((res) => setPaymentHistory(res.items || []))
+      .catch(() => setPaymentHistory([]))
+      .finally(() => setHistoryLoading(false));
+  };
+
+  const handleResetPassword = async (generate: boolean) => {
+    if (!selected) return;
+    if (!generate && newPassword.trim().length < 6) {
+      setActionErr('Enter at least 6 characters for the new password, or click Generate.');
+      return;
+    }
+    setBusyAction(generate ? 'gen-pwd' : 'set-pwd');
+    setActionMsg(null);
+    setActionErr(null);
+    setTempPasswordOnce(null);
+    const entered = newPassword.trim();
+    setNewPassword('');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        temporaryPassword?: string | null;
+        message?: string;
+      }>(`/api/students/${encodeURIComponent(selected.id)}/reset-password`, {
+        method: 'POST',
+        body: JSON.stringify(generate ? {generate: true} : {newPassword: entered}),
+      });
+      if (res.temporaryPassword) {
+        setTempPasswordOnce(res.temporaryPassword);
+      }
+      setActionMsg(
+        res.message || 'Password reset and active session cleared.'
+      );
+      await loadStudents();
+    } catch (err) {
+      setActionErr(
+        err instanceof Error ? err.message : 'Failed to reset student password.'
+      );
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleResetDevice = async () => {
@@ -245,7 +303,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({onNavigate}) => {
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="09... / 07... or name"
+            placeholder="09... / +2519... / 07... or name"
             className="w-full min-h-[44px] pl-10 pr-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-base sm:text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-600"
           />
         </div>
@@ -449,7 +507,12 @@ export const StudentsView: React.FC<StudentsViewProps> = ({onNavigate}) => {
       {/* Student Management Drawer / Modal */}
       <BottomSheetModal
         open={Boolean(selected)}
-        onClose={() => setSelected(null)}
+        onClose={() => {
+          setSelected(null);
+          setNewPassword('');
+          setTempPasswordOnce(null);
+          setShowNewPassword(false);
+        }}
         title={selected?.full_name || 'Student Details'}
         subtitle={
           selected
@@ -575,6 +638,130 @@ export const StudentsView: React.FC<StudentsViewProps> = ({onNavigate}) => {
                   {busyAction === 'grant' ? 'Updating...' : 'Grant / Extend Package'}
                 </span>
               </button>
+            </div>
+
+            {/* Reset Student Password */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                <div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Reset Student Password
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Saves a salted hash on the server and signs out active sessions.
+                  </div>
+                </div>
+              </div>
+
+              {tempPasswordOnce && (
+                <div className="rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 px-3 py-2.5 flex items-center justify-between gap-2">
+                  <div className="text-xs text-sky-900 dark:text-sky-200">
+                    Temporary password (shown once):{' '}
+                    <span className="font-mono font-bold select-all">{tempPasswordOnce}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigator.clipboard?.writeText(tempPasswordOnce).catch(() => {})}
+                    className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 text-[11px] font-semibold text-sky-800 dark:text-sky-200 shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                    Copy
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <input
+                    type={showNewPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="New password (min 6 chars)"
+                    className="w-full min-h-[42px] pl-3 pr-10 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-base sm:text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((p) => !p)}
+                    aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400"
+                  >
+                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => handleResetPassword(false)}
+                  className="min-h-[42px] px-4 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold hover:opacity-90 disabled:opacity-60 whitespace-nowrap"
+                >
+                  {busyAction === 'set-pwd' ? 'Saving...' : 'Set Password'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => handleResetPassword(true)}
+                  className="min-h-[42px] px-4 rounded-lg border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 text-sky-800 dark:text-sky-300 text-xs font-semibold hover:bg-sky-100 dark:hover:bg-sky-950 disabled:opacity-60 whitespace-nowrap"
+                >
+                  {busyAction === 'gen-pwd' ? 'Generating...' : 'Generate Temp'}
+                </button>
+              </div>
+            </div>
+
+            {/* Student Past Payment History */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Receipt className="w-4 h-4 text-slate-500 shrink-0" />
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Past Payment History ({paymentHistory.length})
+                  </div>
+                </div>
+              </div>
+
+              {historyLoading ? (
+                <div className="text-xs text-slate-500">Loading payment records...</div>
+              ) : paymentHistory.length === 0 ? (
+                <div className="text-xs text-slate-500">
+                  No payment submissions found for this student phone number.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                  {paymentHistory.slice(0, 10).map((pay) => (
+                    <div
+                      key={pay.id}
+                      className="px-3 py-2.5 flex items-center justify-between gap-3 text-xs bg-white dark:bg-slate-950"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {pay.payment_method || 'Transfer'} ·{' '}
+                          <span className="font-mono">{pay.transaction_ref || '—'}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {formatDateTime(pay.created_at)}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                          {formatEtb(pay.amount)}
+                        </div>
+                        <div
+                          className={`text-[11px] font-semibold capitalize ${
+                            pay.status === 'approved'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : pay.status === 'rejected'
+                                ? 'text-red-700 dark:text-red-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {pay.status}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Account Ban / Unban */}

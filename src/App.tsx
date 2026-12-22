@@ -41,6 +41,7 @@ import {usePWAInstall} from './hooks/usePWAInstall';
 import {
   apiRequest,
   clearSessionAndOfflineData,
+  lockOfflineSession,
   prefetchAdminData,
   restoreAuthTokenFromCache,
   setOnUnauthorized,
@@ -50,6 +51,7 @@ import {
   loadCachedAuthStatus,
   saveCachedAuthStatus,
 } from './lib/offlineCache';
+import {OFFLINE_IDLE_LOCK_MS} from './lib/offlineCrypto';
 import {getRoleLabel} from './lib/roles';
 import type {AdminSessionUser, AdminTab, AuthStatus} from './types/admin';
 
@@ -140,6 +142,7 @@ export default function App() {
   const [demoRefreshKey, setDemoRefreshKey] = useState(0);
   const [lastCachedAt, setLastCachedAt] = useState<number | null>(null);
   const [usingCachedData, setUsingCachedData] = useState(false);
+  const [offlineReadOnly, setOfflineReadOnly] = useState(false);
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const prevOnlineRef = useRef<boolean>(isOnline);
 
@@ -257,20 +260,46 @@ export default function App() {
     };
   }, []);
 
-  // Re-sync live data automatically when connectivity returns
+  // Re-sync live data automatically when connectivity returns (only for live online sessions)
   useEffect(() => {
     const wasOffline = !prevOnlineRef.current;
     prevOnlineRef.current = isOnline;
     if (isOnline && wasOffline) {
-      setUsingCachedData(false);
+      if (!offlineReadOnly) setUsingCachedData(false);
       fetchAuthStatus();
-      if (authenticated && currentUser) {
+      if (authenticated && currentUser && !offlineReadOnly) {
         prefetchAdminData(currentUser, true)
           .then(() => setDemoRefreshKey((k) => k + 1))
           .catch(() => {});
       }
     }
-  }, [isOnline, authenticated, currentUser, fetchAuthStatus]);
+  }, [isOnline, authenticated, currentUser, offlineReadOnly, fetchAuthStatus]);
+
+  // 20-minute inactivity auto-lock when unlocked in Read-Only Offline Mode
+  useEffect(() => {
+    if (!authenticated || !offlineReadOnly) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        lockOfflineSession();
+        setAuthenticated(false);
+        setCurrentUser(null);
+        setOfflineReadOnly(false);
+      }, OFFLINE_IDLE_LOCK_MS);
+    };
+    resetTimer();
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'scroll', 'touchstart'];
+    for (const ev of events) {
+      window.addEventListener(ev, resetTimer, {passive: true});
+    }
+    return () => {
+      clearTimeout(timer);
+      for (const ev of events) {
+        window.removeEventListener(ev, resetTimer);
+      }
+    };
+  }, [authenticated, offlineReadOnly]);
 
   const canAccessTab = useCallback(
     (tab: AdminTab): boolean => {
@@ -315,6 +344,7 @@ export default function App() {
   const handleAuthenticated = useCallback((user: AdminSessionUser) => {
     setCurrentUser(user);
     setAuthenticated(true);
+    setOfflineReadOnly(false);
     setInviteToken(null);
     const firstAllowed =
       user.role === 'super_admin' || user.assignedModules.includes('overview')
@@ -322,6 +352,28 @@ export default function App() {
         : user.assignedModules[0] || 'overview';
     setActiveTab(firstAllowed);
     prefetchAdminData(user, true).catch(() => {});
+  }, []);
+
+  const handleOfflineUnlocked = useCallback((user: AdminSessionUser, cachedAt: number) => {
+    setCurrentUser(user);
+    setAuthenticated(true);
+    setOfflineReadOnly(true);
+    setUsingCachedData(true);
+    setLastCachedAt(cachedAt);
+    setInviteToken(null);
+    const firstAllowed =
+      user.role === 'super_admin' || user.assignedModules.includes('overview')
+        ? 'overview'
+        : user.assignedModules[0] || 'overview';
+    setActiveTab(firstAllowed);
+  }, []);
+
+  const handleLockOfflineVault = useCallback(() => {
+    lockOfflineSession();
+    setAuthenticated(false);
+    setCurrentUser(null);
+    setOfflineReadOnly(false);
+    setMenuOpen(false);
   }, []);
 
   const handleNavigate = useCallback(
@@ -344,6 +396,7 @@ export default function App() {
     clearSessionAndOfflineData().catch(() => {});
     setAuthenticated(false);
     setCurrentUser(null);
+    setOfflineReadOnly(false);
     setUsingCachedData(false);
     setLastCachedAt(null);
     setMenuOpen(false);
@@ -444,8 +497,10 @@ export default function App() {
             <LoginScreen
               authStatus={authStatus}
               theme={theme}
+              isOnline={isOnline}
               onToggleTheme={toggleTheme}
               onAuthenticated={handleAuthenticated}
+              onOfflineUnlocked={handleOfflineUnlocked}
               onRefreshStatus={fetchAuthStatus}
             />
           </div>
@@ -693,6 +748,28 @@ export default function App() {
           </div>
         )}
 
+        {offlineReadOnly && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 px-4 py-2.5">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
+              <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                <strong>Read-Only Offline Mode:</strong> Viewing encrypted cache
+                {lastCachedAt ? ` (synced ${formatRelativeCacheTime(lastCachedAt)})` : ''}.
+                {isOnline
+                  ? ' Internet is back — lock & sign in online to resume live edits.'
+                  : ' Approvals and edits are paused until you reconnect online.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleLockOfflineVault}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-950 text-xs font-semibold text-amber-900 dark:text-amber-200 whitespace-nowrap shrink-0 self-start sm:self-auto"
+            >
+              <span>{isOnline ? 'Sign In Online' : 'Lock Vault'}</span>
+            </button>
+          </div>
+        )}
+
         <div key={demoRefreshKey}>
           {activeTab === 'overview' && canAccessTab('overview') && (
             <OverviewView onNavigate={handleNavigate} />
@@ -704,6 +781,7 @@ export default function App() {
             <PaymentsView
               key={paymentStatusPreset}
               initialStatus={paymentStatusPreset}
+              currentUser={currentUser}
               onNavigate={handleNavigate}
             />
           )}
