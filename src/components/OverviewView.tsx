@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
 import {formatEtb, formatRelativeTime, isOverdue12h} from '../lib/format';
-import {normalizeSubjectName} from '../lib/curriculum';
+import {TOTAL_UNITS_PER_SUBJECT, normalizeSubjectName} from '../lib/curriculum';
 import type {
   AdminTab,
   DailyTrendPoint,
@@ -123,7 +123,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
       .map((r) => ({
         grade: r.grade,
         subjectCount: r.subjects.size,
-        unitCount: r.allUnits.size,
+        unitCount: Math.max(r.allUnits.size, r.subjects.size * TOTAL_UNITS_PER_SUBJECT),
         qUnitCount: r.qUnits.size,
         nUnitCount: r.nUnits.size,
       }));

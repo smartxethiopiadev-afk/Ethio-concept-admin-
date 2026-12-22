@@ -24,6 +24,7 @@ import {
 import {apiRequest} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
+  STANDARD_UNIT_NUMBERS,
   STREAM_OPTIONS,
   formatStreamLabel,
   getPdfEmbedUrl,
@@ -341,12 +342,11 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
   }, [items]);
 
   const availableUnits = useMemo(() => {
-    const set = new Set<number>();
+    const set = new Set<number>(STANDARD_UNIT_NUMBERS);
     for (const item of items) {
       const u = item.unit_number ?? item.unit ?? 1;
       if (Number.isFinite(u) && u >= 1) set.add(u);
     }
-    for (let u = 1; u <= 12; u++) set.add(u);
     return Array.from(set).sort((a, b) => a - b);
   }, [items]);
 

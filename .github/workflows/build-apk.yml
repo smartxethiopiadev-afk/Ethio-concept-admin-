@@ -1,0 +1,510 @@
+name: Build Admin APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      website_url:
+        description: "Full HTTPS URL of your Admin Dashboard (e.g. https://your-admin.vercel.app)"
+        required: true
+        type: string
+      app_name:
+        description: "Android App Name"
+        required: false
+        default: "Ethio Concept Admin"
+        type: string
+      package_id:
+        description: "Android Package ID"
+        required: false
+        default: "com.ethioconcept.admin"
+        type: string
+      version_name:
+        description: "App Version (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        id: cfg
+        env:
+          INPUT_URL: ${{ inputs.website_url }}
+          VAR_URL: ${{ vars.ADMIN_WEBSITE_URL }}
+          INPUT_NAME: ${{ inputs.app_name }}
+          INPUT_PKG: ${{ inputs.package_id }}
+          INPUT_VER: ${{ inputs.version_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from urllib.parse import urlparse
+
+          url = (os.environ.get("INPUT_URL") or os.environ.get("VAR_URL") or "").strip().rstrip("/")
+          parsed = urlparse(url)
+          if parsed.scheme != "https" or not parsed.netloc:
+              print("::error::Please provide a valid HTTPS website_url (e.g. https://your-app.vercel.app).")
+              sys.exit(1)
+
+          pkg = (os.environ.get("INPUT_PKG") or "com.ethioconcept.admin").strip()
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,}", pkg):
+              print(f"::error::Invalid Android package_id: {pkg}")
+              sys.exit(1)
+
+          name = (os.environ.get("INPUT_NAME") or "Ethio Concept Admin").strip()[:50]
+          ver = (os.environ.get("INPUT_VER") or "1.0.0").strip()[:20]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"website_url={url}\n")
+              out.write(f"website_host={parsed.netloc}\n")
+              out.write(f"app_name={name}\n")
+              out.write(f"package_id={pkg}\n")
+              out.write(f"version_name={ver}\n")
+          print(f"Building APK for {url} ({pkg} v{ver})")
+          PY
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 34
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Decode optional Release Keystore
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "signed_release=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing enabled."
+          else
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secrets found; building installable debug APK."
+          fi
+
+      - name: Generate Android WebView wrapper project
+        env:
+          WEBSITE_URL: ${{ steps.cfg.outputs.website_url }}
+          WEBSITE_HOST: ${{ steps.cfg.outputs.website_host }}
+          APP_NAME: ${{ steps.cfg.outputs.app_name }}
+          PACKAGE_ID: ${{ steps.cfg.outputs.package_id }}
+          VERSION_NAME: ${{ steps.cfg.outputs.version_name }}
+          VERSION_CODE: ${{ github.run_number }}
+          SIGNED_RELEASE: ${{ steps.sign.outputs.signed_release }}
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, xml.sax.saxutils as xesc
+
+          root = pathlib.Path("android-wrapper")
+          app = root / "app"
+          pkg = os.environ["PACKAGE_ID"]
+          pkg_path = app / "src" / "main" / "java" / pathlib.Path(*pkg.split("."))
+          res = app / "src" / "main" / "res"
+
+          for d in [pkg_path, res / "values", res / "mipmap-xxxhdpi", res / "xml"]:
+              d.mkdir(parents=True, exist_ok=True)
+
+          website_url = os.environ["WEBSITE_URL"]
+          website_host = os.environ["WEBSITE_HOST"]
+          app_name = os.environ["APP_NAME"]
+          version_name = os.environ["VERSION_NAME"]
+          version_code = max(1, int(os.environ.get("VERSION_CODE", "1") or "1"))
+          signed_release = os.environ.get("SIGNED_RELEASE") == "true"
+
+          (root / "settings.gradle").write_text(f"""pluginManagement {{
+              repositories {{
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }}
+          }}
+          dependencyResolutionManagement {{
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {{
+                  google()
+                  mavenCentral()
+              }}
+          }}
+          rootProject.name = "AdminApp"
+          include(":app")
+          """, encoding="utf-8")
+
+          (root / "build.gradle").write_text("""plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          """, encoding="utf-8")
+
+          (root / "gradle.properties").write_text("""org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          """, encoding="utf-8")
+
+          signing_block = ""
+          release_sign_ref = ""
+          if signed_release:
+              ks_path = os.environ["KEYSTORE_PATH"].replace("\\", "\\\\")
+              ks_pass = os.environ["KEYSTORE_PASS"].replace("\\", "\\\\").replace('"', '\\"')
+              k_alias = os.environ["KEY_ALIAS"].replace("\\", "\\\\").replace('"', '\\"')
+              k_pass = os.environ["KEY_PASS"].replace("\\", "\\\\").replace('"', '\\"')
+              signing_block = f"""
+              signingConfigs {{
+                  release {{
+                      storeFile file("{ks_path}")
+                      storePassword "{ks_pass}"
+                      keyAlias "{k_alias}"
+                      keyPassword "{k_pass}"
+                  }}
+              }}"""
+              release_sign_ref = "signingConfig signingConfigs.release"
+
+          (app / "build.gradle").write_text(f"""plugins {{
+              id 'com.android.application'
+          }}
+
+          android {{
+              namespace '{pkg}'
+              compileSdk 34
+
+              defaultConfig {{
+                  applicationId '{pkg}'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode {version_code}
+                  versionName "{version_name}"
+              }}
+              {signing_block}
+
+              buildTypes {{
+                  release {{
+                      minifyEnabled false
+                      shrinkResources false
+                      {release_sign_ref}
+                  }}
+                  debug {{
+                      applicationIdSuffix ""
+                  }}
+              }}
+
+              compileOptions {{
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }}
+          }}
+          """, encoding="utf-8")
+
+          # Copy existing PWA icon if present
+          icon_src = pathlib.Path("public/pwa-512x512.png")
+          icon_dst = res / "mipmap-xxxhdpi" / "ic_launcher.png"
+          icon_attr = ""
+          if icon_src.exists():
+              icon_dst.write_bytes(icon_src.read_bytes())
+              icon_attr = 'android:icon="@mipmap/ic_launcher"\n        android:roundIcon="@mipmap/ic_launcher"'
+
+          (res / "values" / "strings.xml").write_text(f"""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">{xesc.escape(app_name)}</string>
+              <string name="website_url">{xesc.escape(website_url)}</string>
+              <string name="website_host">{xesc.escape(website_host)}</string>
+          </resources>
+          """, encoding="utf-8")
+
+          (res / "values" / "styles.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+                  <item name="android:colorPrimary">#059669</item>
+                  <item name="android:colorPrimaryDark">#0F172A</item>
+                  <item name="android:statusBarColor">#0F172A</item>
+                  <item name="android:navigationBarColor">#0F172A</item>
+                  <item name="android:windowBackground">#0F172A</item>
+              </style>
+          </resources>
+          """, encoding="utf-8")
+
+          (res / "xml" / "network_security_config.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false" />
+          </network-security-config>
+          """, encoding="utf-8")
+
+          (app / "src" / "main" / "AndroidManifest.xml").write_text(f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  {icon_attr}
+                  android:networkSecurityConfig="@xml/network_security_config"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """, encoding="utf-8")
+
+          java_code = r"""package __PKG__;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.net.http.SslError;
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.webkit.CookieManager;
+          import android.webkit.DownloadListener;
+          import android.webkit.SslErrorHandler;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceError;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+          import android.widget.ProgressBar;
+
+          public class MainActivity extends Activity {
+              private static final int FILE_CHOOSER_REQUEST = 1001;
+              private WebView webView;
+              private ProgressBar progressBar;
+              private ValueCallback<Uri[]> filePathCallback;
+              private String homeUrl;
+              private String homeHost;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  homeUrl = getString(R.string.website_url);
+                  homeHost = getString(R.string.website_host).toLowerCase();
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.parseColor("#0F172A"));
+
+                  webView = new WebView(this);
+                  progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  progressBar.setMax(100);
+                  progressBar.setVisibility(View.GONE);
+
+                  FrameLayout.LayoutParams webParams = new FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      FrameLayout.LayoutParams.MATCH_PARENT
+                  );
+                  FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.MATCH_PARENT,
+                      8
+                  );
+                  root.addView(webView, webParams);
+                  root.addView(progressBar, barParams);
+                  setContentView(root);
+
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setCacheMode(WebSettings.LOAD_DEFAULT);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+                  s.setLoadWithOverviewMode(true);
+                  s.setUseWideViewPort(true);
+                  s.setSupportMultipleWindows(false);
+
+                  CookieManager.getInstance().setAcceptCookie(true);
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false);
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri uri = request.getUrl();
+                          String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+                          String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+
+                          if ("http".equals(scheme) || "https".equals(scheme)) {
+                              if (host.equals(homeHost) || host.endsWith("." + homeHost)) {
+                                  return false;
+                              }
+                          }
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                          } catch (Exception ignored) {}
+                          return true;
+                      }
+
+                      @Override
+                      public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                          handler.cancel();
+                      }
+
+                      @Override
+                      public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                          if (request.isForMainFrame()) {
+                              String safeUrl = homeUrl.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+                              String html = "<html><body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center'>"
+                                  + "<div><h2>Connection Unavailable</h2>"
+                                  + "<p style='color:#94a3b8;font-size:14px'>Check your internet connection and tap Retry.</p>"
+                                  + "<a href=\"" + safeUrl + "\" "
+                                  + "style='display:inline-block;margin-top:16px;padding:12px 24px;border-radius:10px;background:#059669;color:#fff;font-weight:bold;font-size:15px;text-decoration:none'>Retry</a>"
+                                  + "</div></body></html>";
+                              view.loadDataWithBaseURL(homeUrl, html, "text/html", "UTF-8", null);
+                          }
+                      }
+                  });
+
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onProgressChanged(WebView view, int newProgress) {
+                          if (newProgress < 100) {
+                              progressBar.setVisibility(View.VISIBLE);
+                              progressBar.setProgress(newProgress);
+                          } else {
+                              progressBar.setVisibility(View.GONE);
+                          }
+                      }
+
+                      @Override
+                      public boolean onShowFileChooser(
+                          WebView webView,
+                          ValueCallback<Uri[]> callback,
+                          FileChooserParams fileChooserParams
+                      ) {
+                          if (filePathCallback != null) {
+                              filePathCallback.onReceiveValue(null);
+                          }
+                          filePathCallback = callback;
+                          try {
+                              Intent intent = fileChooserParams.createIntent();
+                              startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                              return true;
+                          } catch (Exception e) {
+                              filePathCallback = null;
+                              return false;
+                          }
+                      }
+                  });
+
+                  webView.setDownloadListener(new DownloadListener() {
+                      @Override
+                      public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
+                          try {
+                              Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                              startActivity(i);
+                          } catch (Exception ignored) {}
+                      }
+                  });
+
+                  if (savedInstanceState != null) {
+                      webView.restoreState(savedInstanceState);
+                  } else {
+                      webView.loadUrl(homeUrl);
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  if (requestCode == FILE_CHOOSER_REQUEST) {
+                      if (filePathCallback != null) {
+                          Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                          filePathCallback.onReceiveValue(results);
+                          filePathCallback = null;
+                      }
+                      return;
+                  }
+                  super.onActivityResult(requestCode, resultCode, data);
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  webView.saveState(outState);
+              }
+
+              @Override
+              public boolean onKeyDown(int keyCode, KeyEvent event) {
+                  if (keyCode == KeyEvent.KEYCODE_BACK && webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                      return true;
+                  }
+                  return super.onKeyDown(keyCode, event);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (webView != null) {
+                      webView.destroy();
+                  }
+                  super.onDestroy();
+              }
+          }
+          """
+          (pkg_path / "MainActivity.java").write_text(java_code.replace("__PKG__", pkg), encoding="utf-8")
+          print("Android wrapper project generated.")
+          PY
+
+      - name: Build APK with Gradle
+        working-directory: android-wrapper
+        env:
+          SIGNED_RELEASE: ${{ steps.sign.outputs.signed_release }}
+        run: |
+          if [ "$SIGNED_RELEASE" = "true" ]; then
+            gradle --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/ethio-concept-admin.apk"
+          else
+            gradle --no-daemon assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/ethio-concept-admin.apk"
+          fi
+          ls -lh "$RUNNER_TEMP/ethio-concept-admin.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ethio-concept-admin-apk
+          path: ${{ runner.temp }}/ethio-concept-admin.apk
+          retention-days: 30
+          if-no-files-found: error

@@ -26,6 +26,7 @@ import {
 import {apiRequest} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
+  STANDARD_UNIT_NUMBERS,
   STREAM_OPTIONS,
   formatStreamLabel,
   matchesStreamFilter,
@@ -247,7 +248,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   }, [questions]);
 
   const availableUnits = useMemo(() => {
-    const set = new Set<number>();
+    const set = new Set<number>(STANDARD_UNIT_NUMBERS);
     for (const q of questions) {
       if (gradeFilter !== 'all' && String(q.grade) !== gradeFilter) continue;
       if (

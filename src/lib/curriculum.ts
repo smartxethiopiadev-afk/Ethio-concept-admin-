@@ -20,6 +20,12 @@ export const STREAM_OPTIONS = [
   {value: 'Social', label: 'Social Science'},
 ] as const;
 
+export const TOTAL_UNITS_PER_SUBJECT = 10;
+
+export const STANDARD_UNIT_NUMBERS: readonly number[] = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+];
+
 export function normalizeSubjectName(subject?: string | null): string {
   const raw = String(subject || '').trim();
   if (!raw) return '';

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   CURRICULUM_SUBJECTS,
+  STANDARD_UNIT_NUMBERS,
   formatStreamLabel,
   normalizeSubjectName,
 } from '../lib/curriculum';
@@ -166,7 +167,20 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
       return entry;
     };
 
+    // Track every (grade, subject) pair present in DB or Hugging Face
+    // and ensure all 10 standard units (Unit 1 to Unit 10) always appear.
+    const gradeSubjectPairs = new Map<string, {grade: number; subject: string}>();
+    const recordPair = (grade: number, rawSubject: string) => {
+      const subject = normalizeSubjectName(rawSubject) || rawSubject.trim();
+      if (!subject || !grade) return;
+      const pKey = `${grade}|${subject.toLowerCase()}`;
+      if (!gradeSubjectPairs.has(pKey)) {
+        gradeSubjectPairs.set(pKey, {grade, subject});
+      }
+    };
+
     for (const item of items) {
+      recordPair(item.grade, item.subject);
       const unitNum = item.unit_number ?? item.unit ?? 1;
       const entry = getOrCreate(item.grade, item.subject, unitNum);
       if (!entry) continue;
@@ -178,6 +192,7 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
     if (hfOverview?.files) {
       for (const f of hfOverview.files) {
         if (f.inDatabase || !f.grade || !f.subject) continue;
+        recordPair(f.grade, f.subject);
         const unitNum = f.unit_number || 1;
         const entry = getOrCreate(f.grade, f.subject, unitNum);
         if (!entry) continue;
@@ -186,6 +201,12 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
         } else if (f.fileKind === 'short_note') {
           entry.hfUnlinkedNotes.push(f);
         }
+      }
+    }
+
+    for (const pair of gradeSubjectPairs.values()) {
+      for (const uNum of STANDARD_UNIT_NUMBERS) {
+        getOrCreate(pair.grade, pair.subject, uNum);
       }
     }
 
@@ -245,7 +266,9 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
       if (u.status === 'both') bothUnits += 1;
       else if (u.status === 'questions_only') qOnlyUnits += 1;
       else if (u.status === 'notes_only') nOnlyUnits += 1;
-      else unlinkedOnlyUnits += 1;
+      else if (u.hfUnlinkedQuestions.length > 0 || u.hfUnlinkedNotes.length > 0) {
+        unlinkedOnlyUnits += 1;
+      }
       totalQuestions += u.hfQuestionTotal;
       totalNotes += u.dbShortNotes.length;
     }
@@ -274,9 +297,8 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
   }, [allUnits, gradeFilter]);
 
   const availableUnits = useMemo(() => {
-    const set = new Set<number>();
+    const set = new Set<number>(STANDARD_UNIT_NUMBERS);
     for (const u of allUnits) set.add(u.unit_number);
-    for (let i = 1; i <= 12; i++) set.add(i);
     return Array.from(set).sort((a, b) => a - b);
   }, [allUnits]);
 
@@ -675,9 +697,14 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
                         </div>
                       </div>
 
-                      {/* Unit Tiles Grid */}
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                      {/* Unit Tiles Grid (2 crisp rows of 5 for 10 units) */}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-5 gap-2.5">
                         {sub.units.map((u) => {
+                          const hasHfOnly =
+                            !u.hasDbQuestions &&
+                            !u.hasDbNotes &&
+                            (u.hfUnlinkedQuestions.length > 0 ||
+                              u.hfUnlinkedNotes.length > 0);
                           const borderClass =
                             u.status === 'both'
                               ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/30 dark:bg-emerald-950/15'
@@ -685,7 +712,9 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
                                 ? 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
                                 : u.status === 'notes_only'
                                   ? 'border-sky-200 dark:border-sky-900/70 bg-sky-50/25 dark:bg-sky-950/15'
-                                  : 'border-amber-200 dark:border-amber-900/70 bg-amber-50/30 dark:bg-amber-950/15';
+                                  : hasHfOnly
+                                    ? 'border-amber-200 dark:border-amber-900/70 bg-amber-50/30 dark:bg-amber-950/15'
+                                    : 'border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40';
 
                           return (
                             <button
