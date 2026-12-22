@@ -5,7 +5,6 @@ node_modules/
 
 # Build & compiled outputs
 dist/
-dev-dist/
 build/
 out/
 server.js
