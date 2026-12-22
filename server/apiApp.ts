@@ -3183,6 +3183,7 @@ export function createApiApp() {
       const supabase = getSupabase();
       const grade = typeof req.query.grade === 'string' ? req.query.grade : 'all';
       const subject = typeof req.query.subject === 'string' ? req.query.subject : 'all';
+      const unit = typeof req.query.unit === 'string' ? req.query.unit : 'all';
       const contentType =
         typeof req.query.content_type === 'string' ? req.query.content_type : 'all';
       const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
@@ -3193,6 +3194,7 @@ export function createApiApp() {
           .filter((c) => {
             if (grade !== 'all' && String(c.grade) !== grade) return false;
             if (subject !== 'all' && c.subject.toLowerCase() !== subject.toLowerCase()) return false;
+            if (unit !== 'all' && String(c.unit_number) !== unit) return false;
             if (contentType !== 'all' && c.content_type !== contentType) return false;
             if (!q) return true;
             return `${c.title} ${c.subject} ${c.description || ''} ${c.summary || ''} ${c.file_url}`
@@ -3224,6 +3226,9 @@ export function createApiApp() {
         }
         if (subject !== 'all') {
           query = query.eq('subject', subject);
+        }
+        if (unit !== 'all' && /^\d+$/.test(unit)) {
+          query = query.eq('unit_number', Number(unit));
         }
         if (contentType !== 'all') {
           query = query.eq('content_type', contentType);
@@ -3636,7 +3641,17 @@ export function createApiApp() {
 
     const gradeNum = Number(raw.grade ?? 12);
     const grade = [9, 10, 11, 12].includes(gradeNum) ? gradeNum : 12;
-    const subject = String(raw.subject ?? 'General').trim() || 'General';
+    const rawSubject = String(raw.subject ?? '').trim();
+    const lowerSub = rawSubject.toLowerCase();
+    const subject =
+      !rawSubject || lowerSub === 'general' || lowerSub === 'common'
+        ? ''
+        : lowerSub === 'ict' ||
+            lowerSub === 'it' ||
+            lowerSub === 'info tech' ||
+            lowerSub === 'information tech'
+          ? 'Information Technology'
+          : rawSubject;
     const unitNum = Number(raw.unit ?? raw.chapter ?? 1);
     const unit = Number.isFinite(unitNum) && unitNum >= 1 ? Math.round(unitNum) : 1;
 
@@ -3645,7 +3660,7 @@ export function createApiApp() {
       ? 'Natural'
       : streamRaw.startsWith('soc')
         ? 'Social'
-        : 'Common';
+        : 'General';
 
     const catRaw = String(raw.category ?? raw.type ?? raw.question_type ?? fallbackCategory)
       .trim()
@@ -3721,11 +3736,20 @@ export function createApiApp() {
       ) {
         return false;
       }
-      if (
-        query.stream !== 'all' &&
-        (item.stream || 'Common').toLowerCase() !== query.stream.toLowerCase()
-      ) {
-        return false;
+      if (query.stream !== 'all') {
+        const fs = query.stream.trim().toLowerCase();
+        const is = (item.stream || '').trim().toLowerCase();
+        const isShared =
+          !is || is === 'general' || is === 'common' || is === 'both' || is === 'all';
+        if (fs === 'general' || fs === 'common' || fs === 'both') {
+          if (!isShared) return false;
+        } else if (fs.startsWith('nat')) {
+          if (!isShared && !is.startsWith('nat')) return false;
+        } else if (fs.startsWith('soc')) {
+          if (!isShared && !is.startsWith('soc')) return false;
+        } else if (is !== fs) {
+          return false;
+        }
       }
       if (query.exam_year !== 'all' && String(item.exam_year ?? '') !== query.exam_year) {
         return false;
@@ -4860,7 +4884,7 @@ export function createApiApp() {
     const part_number = pMatch ? Number(pMatch[1]) : null;
 
     const lower = path.toLowerCase();
-    const subjects: Array<[string, string]> = [
+    const subjects: Array<[string | RegExp, string]> = [
       ['math', 'Mathematics'],
       ['phys', 'Physics'],
       ['chem', 'Chemistry'],
@@ -4871,11 +4895,20 @@ export function createApiApp() {
       ['geo', 'Geography'],
       ['cit', 'Citizenship'],
       ['amh', 'Amharic'],
-      ['ict', 'ICT'],
+      ['information technology', 'Information Technology'],
+      ['information_tech', 'Information Technology'],
+      ['information-tech', 'Information Technology'],
+      ['info_tech', 'Information Technology'],
+      ['info-tech', 'Information Technology'],
+      ['ict', 'Information Technology'],
+      [/(?:^|[/_\-\s])it(?:$|[/_\-\s.])/i, 'Information Technology'],
+      ['agri', 'Agriculture'],
+      ['aptitude', 'Aptitude / SAT'],
+      [/(?:^|[/_\-\s])sat(?:$|[/_\-\s.])/i, 'Aptitude / SAT'],
     ];
     let subject: string | null = null;
     for (const [needle, label] of subjects) {
-      if (lower.includes(needle)) {
+      if (typeof needle === 'string' ? lower.includes(needle) : needle.test(lower)) {
         subject = label;
         break;
       }
@@ -4916,7 +4949,7 @@ export function createApiApp() {
         const hydrated: Record<string, unknown> = {
           ...rec,
           grade: rec.grade ?? meta.grade ?? 12,
-          subject: rec.subject ?? meta.subject ?? 'General',
+          subject: rec.subject ?? meta.subject ?? '',
           unit: rec.unit ?? rec.chapter ?? meta.unit_number ?? 1,
         };
         const result = validateQuestionPayload(hydrated, fallbackCategory, sourceFile);

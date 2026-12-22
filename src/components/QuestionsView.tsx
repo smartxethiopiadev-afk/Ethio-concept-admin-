@@ -4,11 +4,14 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   CloudUpload,
   Download,
   Edit3,
   ExternalLink,
+  Eye,
   FileSpreadsheet,
   FileText,
   FileUp,
@@ -21,6 +24,13 @@ import {
   Upload,
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
+import {
+  CURRICULUM_SUBJECTS,
+  STREAM_OPTIONS,
+  formatStreamLabel,
+  matchesStreamFilter,
+  normalizeSubjectName,
+} from '../lib/curriculum';
 import {
   ENTRANCE_EXAM_SAMPLES,
   PRACTICE_QUIZ_SAMPLES,
@@ -86,19 +96,7 @@ interface HfPushResponse {
 
 type WorkspaceTab = 'bank' | 'huggingface' | 'io';
 
-const SUBJECT_SUGGESTIONS = [
-  'Mathematics',
-  'Physics',
-  'Chemistry',
-  'Biology',
-  'English',
-  'Economics',
-  'History',
-  'Geography',
-  'Citizenship',
-  'ICT',
-  'Amharic',
-];
+const SUBJECT_SUGGESTIONS = CURRICULUM_SUBJECTS;
 
 const EMPTY_FORM = {
   content_id: '',
@@ -142,11 +140,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [gradeFilter, setGradeFilter] = useState('all');
   const [subjectFilter, setSubjectFilter] = useState('all');
+  const [unitFilter, setUnitFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [streamFilter, setStreamFilter] = useState('all');
 
-  // Expanded preview + inline delete confirm
+  // Expanded preview + reader modal + inline delete confirm
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -238,12 +238,28 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   }, []);
 
   const subjects = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(CURRICULUM_SUBJECTS);
     for (const q of questions) {
-      if (q.subject) set.add(q.subject);
+      const normalized = normalizeSubjectName(q.subject);
+      if (normalized) set.add(normalized);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [questions]);
+
+  const availableUnits = useMemo(() => {
+    const set = new Set<number>();
+    for (const q of questions) {
+      if (gradeFilter !== 'all' && String(q.grade) !== gradeFilter) continue;
+      if (
+        subjectFilter !== 'all' &&
+        normalizeSubjectName(q.subject).toLowerCase() !== subjectFilter.toLowerCase()
+      ) {
+        continue;
+      }
+      if (Number.isFinite(q.unit) && q.unit >= 1) set.add(q.unit);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [questions, gradeFilter, subjectFilter]);
 
   const filteredQuestions = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
@@ -251,23 +267,48 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) return false;
       if (
         subjectFilter !== 'all' &&
-        item.subject.toLowerCase() !== subjectFilter.toLowerCase()
+        normalizeSubjectName(item.subject).toLowerCase() !== subjectFilter.toLowerCase()
       ) {
         return false;
       }
+      if (unitFilter !== 'all' && String(item.unit) !== unitFilter) return false;
       if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
-      if (
-        streamFilter !== 'all' &&
-        (item.stream || 'Common').toLowerCase() !== streamFilter.toLowerCase()
-      ) {
-        return false;
-      }
+      if (!matchesStreamFilter(item.stream, streamFilter)) return false;
       if (!needle) return true;
       return `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`
         .toLowerCase()
         .includes(needle);
     });
-  }, [questions, searchQuery, gradeFilter, subjectFilter, categoryFilter, streamFilter]);
+  }, [
+    questions,
+    searchQuery,
+    gradeFilter,
+    subjectFilter,
+    unitFilter,
+    categoryFilter,
+    streamFilter,
+  ]);
+
+  const previewIndex = useMemo(() => {
+    if (!previewId) return -1;
+    return filteredQuestions.findIndex((q) => q.id === previewId);
+  }, [filteredQuestions, previewId]);
+
+  const previewQuestion =
+    previewIndex >= 0 ? filteredQuestions[previewIndex] : null;
+
+  useEffect(() => {
+    if (!previewQuestion) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowRight' && previewIndex < filteredQuestions.length - 1) {
+        setPreviewId(filteredQuestions[previewIndex + 1].id);
+      } else if (e.key === 'ArrowLeft' && previewIndex > 0) {
+        setPreviewId(filteredQuestions[previewIndex - 1].id);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewQuestion, previewIndex, filteredQuestions]);
 
   const counts = useMemo(() => {
     let exam = 0;
@@ -305,9 +346,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     setForm({
       content_id: item.content_id || '',
       grade: item.grade,
-      subject: item.subject,
+      subject: normalizeSubjectName(item.subject) || 'Physics',
       unit: item.unit,
-      stream: item.stream || 'Common',
+      stream:
+        item.stream && /^nat/i.test(item.stream)
+          ? 'Natural'
+          : item.stream && /^soc/i.test(item.stream)
+            ? 'Social'
+            : 'General',
       category:
         item.category === 'exam' || item.category === 'quiz' ? item.category : 'practice',
       exam_year: item.exam_year ? String(item.exam_year) : '',
@@ -336,9 +382,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     const payload = {
       content_id: form.content_id || undefined,
       grade: Number(form.grade),
-      subject: form.subject.trim(),
+      subject: normalizeSubjectName(form.subject) || form.subject.trim(),
       unit: Number(form.unit),
-      stream: form.stream,
+      stream: form.stream || 'General',
       category: form.category,
       exam_year:
         form.category === 'exam' && /^\d{4}$/.test(form.exam_year.trim())
@@ -753,9 +799,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             </div>
           )}
 
-          {/* Filters */}
-          <div className="grid grid-cols-2 lg:grid-cols-6 gap-2.5">
-            <div className="col-span-2 relative">
+          {/* Filters: Search + Grade + Subject + Unit + Category + Stream */}
+          <div className="space-y-2.5">
+            <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
@@ -765,53 +811,100 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 className="w-full min-h-[42px] pl-9 pr-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
               />
             </div>
-            <select
-              aria-label="Filter by grade"
-              value={gradeFilter}
-              onChange={(e) => setGradeFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
-            >
-              <option value="all">All Grades</option>
-              <option value="9">Grade 9</option>
-              <option value="10">Grade 10</option>
-              <option value="11">Grade 11</option>
-              <option value="12">Grade 12</option>
-            </select>
-            <select
-              aria-label="Filter by subject"
-              value={subjectFilter}
-              onChange={(e) => setSubjectFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
-            >
-              <option value="all">All Subjects</option>
-              {subjects.map((sub) => (
-                <option key={sub} value={sub}>
-                  {sub}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Filter by category"
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
-            >
-              <option value="all">All Categories</option>
-              <option value="exam">Entrance Exam</option>
-              <option value="practice">Practice</option>
-              <option value="quiz">Quiz</option>
-            </select>
-            <select
-              aria-label="Filter by stream"
-              value={streamFilter}
-              onChange={(e) => setStreamFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
-            >
-              <option value="all">All Streams</option>
-              <option value="Natural">Natural</option>
-              <option value="Social">Social</option>
-              <option value="Common">Common</option>
-            </select>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+              <select
+                aria-label="Filter by grade"
+                value={gradeFilter}
+                onChange={(e) => {
+                  setGradeFilter(e.target.value);
+                  setUnitFilter('all');
+                }}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+              >
+                <option value="all">All Grades</option>
+                <option value="9">Grade 9</option>
+                <option value="10">Grade 10</option>
+                <option value="11">Grade 11</option>
+                <option value="12">Grade 12</option>
+              </select>
+              <select
+                aria-label="Filter by subject"
+                value={subjectFilter}
+                onChange={(e) => {
+                  setSubjectFilter(e.target.value);
+                  setUnitFilter('all');
+                }}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+              >
+                <option value="all">All Subjects</option>
+                {subjects.map((sub) => (
+                  <option key={sub} value={sub}>
+                    {sub}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by unit"
+                value={unitFilter}
+                onChange={(e) => setUnitFilter(e.target.value)}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+              >
+                <option value="all">All Units</option>
+                {availableUnits.map((u) => (
+                  <option key={u} value={String(u)}>
+                    Unit {u}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by category"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+              >
+                <option value="all">All Categories</option>
+                <option value="exam">Entrance Exam</option>
+                <option value="practice">Practice</option>
+                <option value="quiz">Quiz</option>
+              </select>
+              <select
+                aria-label="Filter by stream"
+                value={streamFilter}
+                onChange={(e) => setStreamFilter(e.target.value)}
+                className="col-span-2 sm:col-span-1 min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+              >
+                <option value="all">All Streams</option>
+                <option value="Natural">Natural (+ General)</option>
+                <option value="Social">Social (+ General)</option>
+                <option value="General">General (Natural &amp; Social)</option>
+              </select>
+            </div>
+            {(gradeFilter !== 'all' ||
+              subjectFilter !== 'all' ||
+              unitFilter !== 'all' ||
+              categoryFilter !== 'all' ||
+              streamFilter !== 'all' ||
+              searchQuery.trim() !== '') && (
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                <span className="tabular-nums">
+                  Showing {filteredQuestions.length} of {questions.length} questions
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setGradeFilter('all');
+                    setSubjectFilter('all');
+                    setUnitFilter('all');
+                    setCategoryFilter('all');
+                    setStreamFilter('all');
+                  }}
+                  className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                >
+                  Clear filters
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -853,9 +946,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                       <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                         <button
                           type="button"
-                          onClick={() =>
-                            setExpandedId((prev) => (prev === item.id ? null : item.id))
-                          }
+                          onClick={() => setPreviewId(item.id)}
                           className="text-left flex-1 min-w-0 space-y-1.5"
                         >
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
@@ -864,7 +955,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                             </span>
                             <span aria-hidden="true">·</span>
                             <span className="font-medium text-slate-700 dark:text-slate-300">
-                              {item.subject}
+                              {normalizeSubjectName(item.subject) || 'No subject'}
                             </span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono tabular-nums">Unit {item.unit}</span>
@@ -883,7 +974,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                                   : 'Practice'}
                             </span>
                             <span aria-hidden="true">·</span>
-                            <span>{item.stream || 'Common'}</span>
+                            <span>{formatStreamLabel(item.stream)}</span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
                               Ans: {item.correct_answer}
@@ -897,10 +988,20 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                         <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
                           <button
                             type="button"
+                            onClick={() => setPreviewId(item.id)}
+                            aria-label="Open question preview"
+                            title="Open & read question"
+                            className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">View</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() =>
                               setExpandedId((prev) => (prev === item.id ? null : item.id))
                             }
-                            aria-label={isExpanded ? 'Collapse preview' : 'Preview options'}
+                            aria-label={isExpanded ? 'Collapse preview' : 'Expand options'}
                             className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                           >
                             {isExpanded ? (
@@ -1369,7 +1470,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                             )}
                           </td>
                           <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
-                            {f.grade ? `G${f.grade}` : '—'} · {f.subject || 'General'}
+                            {f.grade ? `G${f.grade}` : '—'} ·{' '}
+                            {normalizeSubjectName(f.subject) || 'No subject'}
                             {f.unit_number ? ` · U${f.unit_number}` : ''}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
@@ -1942,9 +2044,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 onChange={(e) => setForm({...form, stream: e.target.value})}
                 className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
               >
-                <option value="Common">Common</option>
-                <option value="Natural">Natural</option>
-                <option value="Social">Social</option>
+                {STREAM_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -2067,6 +2171,140 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             </button>
           </div>
         </form>
+      </BottomSheetModal>
+
+      {/* ==================== QUESTION READER MODAL ==================== */}
+      <BottomSheetModal
+        open={Boolean(previewQuestion)}
+        onClose={() => setPreviewId(null)}
+        title={
+          previewQuestion
+            ? `Question ${previewIndex + 1} of ${filteredQuestions.length}`
+            : 'Question Preview'
+        }
+        subtitle={
+          previewQuestion
+            ? `Grade ${previewQuestion.grade} · ${normalizeSubjectName(previewQuestion.subject) || 'No subject'} · Unit ${previewQuestion.unit} · ${formatStreamLabel(previewQuestion.stream)}`
+            : undefined
+        }
+      >
+        {previewQuestion && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+              <span
+                className={
+                  previewQuestion.category === 'exam'
+                    ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                    : 'font-semibold text-sky-700 dark:text-sky-400'
+                }
+              >
+                {previewQuestion.category === 'exam'
+                  ? `Entrance Exam${previewQuestion.exam_year ? ` (${previewQuestion.exam_year})` : ''}`
+                  : previewQuestion.category === 'quiz'
+                    ? 'Quiz'
+                    : 'Practice'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="capitalize">Difficulty: {previewQuestion.difficulty}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                Answer: {previewQuestion.correct_answer}
+              </span>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
+              <p className="text-sm sm:text-base font-medium text-slate-900 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
+                {previewQuestion.question_text}
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                const text = previewQuestion.options[letter];
+                if (!text) return null;
+                const isRight = previewQuestion.correct_answer === letter;
+                return (
+                  <div
+                    key={letter}
+                    className={`p-3.5 rounded-xl border flex items-start gap-3 text-sm ${
+                      isRight
+                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 font-medium'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`w-6 h-6 rounded-md flex items-center justify-center font-mono text-xs font-bold shrink-0 ${
+                        isRight
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {letter}
+                    </span>
+                    <span className="flex-1 leading-relaxed">{text}</span>
+                    {isRight && (
+                      <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-1" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {previewQuestion.explanation && (
+              <div className="rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/60 p-4 space-y-1">
+                <div className="text-xs font-semibold text-sky-900 dark:text-sky-300">
+                  Explanation
+                </div>
+                <p className="text-xs sm:text-sm text-sky-950 dark:text-sky-100 leading-relaxed whitespace-pre-wrap">
+                  {previewQuestion.explanation}
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={previewIndex <= 0}
+                  onClick={() => {
+                    if (previewIndex > 0) {
+                      setPreviewId(filteredQuestions[previewIndex - 1].id);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  <span>Previous</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={previewIndex >= filteredQuestions.length - 1}
+                  onClick={() => {
+                    if (previewIndex < filteredQuestions.length - 1) {
+                      setPreviewId(filteredQuestions[previewIndex + 1].id);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = previewQuestion;
+                  setPreviewId(null);
+                  openEditModal(target);
+                }}
+                className="inline-flex items-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>Edit Question</span>
+              </button>
+            </div>
+          </div>
+        )}
       </BottomSheetModal>
     </div>
   );

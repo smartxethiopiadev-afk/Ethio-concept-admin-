@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import type {QuestionItem} from '../types/admin';
+import {normalizeSubjectName} from './curriculum';
 
 export interface ParsedQuestionDraft {
   grade: number;
@@ -82,7 +83,7 @@ export const ENTRANCE_EXAM_SAMPLES: ParsedQuestionDraft[] = [
     grade: 12,
     subject: 'English',
     unit: 1,
-    stream: 'Common',
+    stream: 'General',
     category: 'exam',
     exam_year: 2016,
     question_text:
@@ -120,7 +121,7 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
     grade: 10,
     subject: 'Biology',
     unit: 1,
-    stream: 'Common',
+    stream: 'General',
     category: 'practice',
     exam_year: null,
     question_text:
@@ -146,16 +147,17 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
   },
   {
     grade: 9,
-    subject: 'Chemistry',
+    subject: 'Information Technology',
     unit: 2,
-    stream: 'Common',
+    stream: 'General',
     category: 'practice',
     exam_year: null,
     question_text:
-      'An atom with atomic number 11 and mass number 23 contains how many neutrons?',
-    options: {A: '11', B: '12', C: '23', D: '34'},
+      'Which type of memory is volatile and temporarily stores data while a computer is running?',
+    options: {A: 'ROM', B: 'RAM', C: 'SSD', D: 'Flash Drive'},
     correct_answer: 'B',
-    explanation: 'Neutrons = Mass number − Atomic number = 23 − 11 = 12.',
+    explanation:
+      'RAM (Random Access Memory) is volatile memory that clears its contents when power is turned off.',
     difficulty: 'easy',
   },
 ];
@@ -253,7 +255,9 @@ function normalizeSingleRow(
   const gradeRaw = Number(getField(raw, ['grade', 'level', 'class']) ?? 12);
   const grade = [9, 10, 11, 12].includes(gradeRaw) ? gradeRaw : 12;
 
-  const subject = String(getField(raw, ['subject', 'course']) ?? 'General').trim() || 'General';
+  const subject =
+    normalizeSubjectName(String(getField(raw, ['subject', 'course']) ?? '')) ||
+    'Mathematics';
   const unitRaw = Number(getField(raw, ['unit', 'chapter', 'topic_unit']) ?? 1);
   const unit = Number.isFinite(unitRaw) && unitRaw >= 1 ? Math.round(unitRaw) : 1;
 
@@ -263,10 +267,8 @@ function normalizeSingleRow(
       ? 'Natural'
       : /^soc/i.test(streamRaw)
         ? 'Social'
-        : 'Common'
-    : grade === 11 || grade === 12
-      ? 'Common'
-      : 'Common';
+        : 'General'
+    : 'General';
 
   const catRaw = String(
     getField(raw, ['category', 'type', 'question_type', 'mode']) ?? fallbackCategory
@@ -414,7 +416,7 @@ function toFlatRows(items: Array<ParsedQuestionDraft | QuestionItem>) {
     grade: q.grade,
     subject: q.subject,
     unit: q.unit,
-    stream: q.stream || 'Common',
+    stream: q.stream || 'General',
     category: q.category,
     exam_year: q.exam_year ?? '',
     difficulty: q.difficulty || 'medium',

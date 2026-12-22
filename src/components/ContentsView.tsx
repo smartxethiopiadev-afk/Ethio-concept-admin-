@@ -6,8 +6,10 @@ import {
   ChevronDown,
   ChevronUp,
   Cloud,
+  Download,
   Edit3,
   ExternalLink,
+  Eye,
   FileJson,
   FileText,
   Film,
@@ -20,6 +22,14 @@ import {
   Unlink,
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
+import {
+  CURRICULUM_SUBJECTS,
+  STREAM_OPTIONS,
+  formatStreamLabel,
+  getPdfEmbedUrl,
+  isSafeHttpUrl,
+  normalizeSubjectName,
+} from '../lib/curriculum';
 import type {
   AdminTab,
   HuggingFaceFileStat,
@@ -55,19 +65,7 @@ interface MatrixRow {
 type ContentTab = 'matrix' | 'list' | 'hf';
 type HfLinkFilter = 'all' | 'linked' | 'unlinked';
 
-const SUBJECT_SUGGESTIONS = [
-  'Mathematics',
-  'Physics',
-  'Chemistry',
-  'Biology',
-  'English',
-  'Economics',
-  'History',
-  'Geography',
-  'Citizenship',
-  'ICT',
-  'Amharic',
-];
+const SUBJECT_SUGGESTIONS = CURRICULUM_SUBJECTS;
 
 const CONTENT_TYPE_META: Record<
   string,
@@ -172,8 +170,20 @@ const DEFAULT_FORM = {
 export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
   const [viewMode, setViewMode] = useState<ContentTab>('matrix');
   const [gradeFilter, setGradeFilter] = useState('all');
+  const [subjectFilter, setSubjectFilter] = useState('all');
+  const [unitFilter, setUnitFilter] = useState('all');
   const [typeFilter, setTypeFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [previewNote, setPreviewNote] = useState<{
+    title: string;
+    url: string;
+    downloadUrl?: string | null;
+    grade?: number | null;
+    subject?: string | null;
+    unit?: number | null;
+    summary?: string | null;
+    item?: LearningContent;
+  } | null>(null);
 
   // HF explorer filters
   const [hfLinkFilter, setHfLinkFilter] = useState<HfLinkFilter>('all');
@@ -227,6 +237,8 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
         grade: gradeFilter,
         content_type: typeFilter,
       });
+      if (subjectFilter !== 'all') qs.set('subject', subjectFilter);
+      if (unitFilter !== 'all') qs.set('unit', unitFilter);
       if (searchQuery.trim()) qs.set('q', searchQuery.trim());
       const res = await apiRequest<ContentsResponse>(
         `/api/contents?${qs.toString()}`
@@ -241,7 +253,7 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
     } finally {
       setLoading(false);
     }
-  }, [gradeFilter, typeFilter, searchQuery]);
+  }, [gradeFilter, subjectFilter, unitFilter, typeFilter, searchQuery]);
 
   const loadHfOverview = useCallback(async () => {
     setHfLoading(true);
@@ -292,6 +304,43 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
     }
     return map;
   }, [hfOverview]);
+
+  const availableSubjects = useMemo(() => {
+    const set = new Set<string>(CURRICULUM_SUBJECTS);
+    for (const item of items) {
+      const normalized = normalizeSubjectName(item.subject);
+      if (normalized) set.add(normalized);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
+
+  const availableUnits = useMemo(() => {
+    const set = new Set<number>();
+    for (const item of items) {
+      const u = item.unit_number ?? item.unit ?? 1;
+      if (Number.isFinite(u) && u >= 1) set.add(u);
+    }
+    for (let u = 1; u <= 12; u++) set.add(u);
+    return Array.from(set).sort((a, b) => a - b);
+  }, [items]);
+
+  const openShortNotePreview = (item: LearningContent) => {
+    const url = (item.pdf_url || item.file_url || item.download_url || '').trim();
+    if (!url) {
+      openEdit(item);
+      return;
+    }
+    setPreviewNote({
+      title: item.title,
+      url,
+      downloadUrl: item.download_url || url,
+      grade: item.grade,
+      subject: normalizeSubjectName(item.subject) || item.subject,
+      unit: item.unit_number ?? item.unit,
+      summary: item.summary || item.description,
+      item,
+    });
+  };
 
   const matrixRows = useMemo<MatrixRow[]>(() => {
     const map = new Map<string, MatrixRow>();
@@ -824,8 +873,8 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
 
       {/* Filters for DB Matrix / List views */}
       {viewMode !== 'hf' && (
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-          <div className="sm:col-span-2 relative">
+        <div className="space-y-2.5">
+          <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
@@ -835,32 +884,60 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
               className="w-full min-h-[42px] pl-9 pr-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
             />
           </div>
-          <select
-            aria-label="Filter by grade"
-            value={gradeFilter}
-            onChange={(e) => setGradeFilter(e.target.value)}
-            className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
-          >
-            <option value="all">All Grades</option>
-            <option value="9">Grade 9</option>
-            <option value="10">Grade 10</option>
-            <option value="11">Grade 11</option>
-            <option value="12">Grade 12</option>
-          </select>
-          <select
-            aria-label="Filter by content type"
-            value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
-            className="min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm"
-          >
-            <option value="all">All Types</option>
-            <option value="short_note">Short Notes</option>
-            <option value="question_json">Question JSON</option>
-            <option value="entrance_json">Entrance JSON</option>
-            <option value="video">Video Lessons</option>
-            <option value="motivation">Motivation</option>
-            <option value="how_to_start">How To Start</option>
-          </select>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <select
+              aria-label="Filter by grade"
+              value={gradeFilter}
+              onChange={(e) => setGradeFilter(e.target.value)}
+              className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+            >
+              <option value="all">All Grades</option>
+              <option value="9">Grade 9</option>
+              <option value="10">Grade 10</option>
+              <option value="11">Grade 11</option>
+              <option value="12">Grade 12</option>
+            </select>
+            <select
+              aria-label="Filter by subject"
+              value={subjectFilter}
+              onChange={(e) => setSubjectFilter(e.target.value)}
+              className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+            >
+              <option value="all">All Subjects</option>
+              {availableSubjects.map((sub) => (
+                <option key={sub} value={sub}>
+                  {sub}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by unit"
+              value={unitFilter}
+              onChange={(e) => setUnitFilter(e.target.value)}
+              className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+            >
+              <option value="all">All Units</option>
+              {availableUnits.map((u) => (
+                <option key={u} value={String(u)}>
+                  Unit {u}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by content type"
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value)}
+              className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+            >
+              <option value="all">All Types</option>
+              <option value="short_note">Short Notes</option>
+              <option value="question_json">Question JSON</option>
+              <option value="entrance_json">Entrance JSON</option>
+              <option value="video">Video Lessons</option>
+              <option value="motivation">Motivation</option>
+              <option value="how_to_start">How To Start</option>
+            </select>
+          </div>
         </div>
       )}
 
@@ -913,14 +990,14 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                           {primaryNote ? (
                             <button
                               type="button"
-                              onClick={() => openEdit(primaryNote)}
+                              onClick={() => openShortNotePreview(primaryNote)}
                               className="mt-1 inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium"
                             >
-                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <Eye className="w-3.5 h-3.5" />
                               <span>
                                 {row.shortNotes.length > 1
-                                  ? `${row.shortNotes.length} parts`
-                                  : 'Ready'}
+                                  ? `Read (${row.shortNotes.length})`
+                                  : 'Read Note'}
                               </span>
                             </button>
                           ) : (
@@ -1054,16 +1131,16 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                             {primaryNote ? (
                               <button
                                 type="button"
-                                onClick={() => openEdit(primaryNote)}
+                                onClick={() => openShortNotePreview(primaryNote)}
                                 className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
                               >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <Eye className="w-3.5 h-3.5" />
                                 <span>
                                   {row.shortNotes.length > 1
-                                    ? `${row.shortNotes.length} Notes Linked`
+                                    ? `Read (${row.shortNotes.length} Notes)`
                                     : primaryNote.is_active
-                                      ? 'Active PDF'
-                                      : 'Hidden PDF'}
+                                      ? 'Open PDF'
+                                      : 'Open Hidden PDF'}
                                 </span>
                               </button>
                             ) : (
@@ -1221,12 +1298,8 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                         <span className={`font-medium ${meta.colorClass}`}>
                           {meta.short}
                         </span>
-                        {item.stream && item.stream !== 'General' && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{item.stream}</span>
-                          </>
-                        )}
+                        <span aria-hidden="true">·</span>
+                        <span>{formatStreamLabel(item.stream)}</span>
                         {item.duration_text && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -1280,7 +1353,17 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                         </div>
                       ) : (
                         <>
-                          {openUrl && (
+                          {item.content_type === 'short_note' && openUrl && (
+                            <button
+                              type="button"
+                              onClick={() => openShortNotePreview(item)}
+                              className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Read</span>
+                            </button>
+                          )}
+                          {openUrl && isSafeHttpUrl(openUrl) && (
                             <a
                               href={openUrl}
                               target="_blank"
@@ -1574,7 +1657,8 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                               </span>
                               <span aria-hidden="true">·</span>
                               <span className="tabular-nums">
-                                {f.grade ? `G${f.grade}` : 'G—'} · {f.subject || 'General'}
+                                {f.grade ? `G${f.grade}` : 'G—'} ·{' '}
+                                {normalizeSubjectName(f.subject) || 'No subject'}
                                 {f.unit_number ? ` · U${f.unit_number}` : ''}
                                 {f.part_number && f.part_number > 1 ? ` · P${f.part_number}` : ''}
                               </span>
@@ -1668,6 +1752,25 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                                 </button>
                               )
                             )}
+                            {f.fileKind === 'short_note' && isSafeHttpUrl(f.url) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewNote({
+                                    title: buildTitleFromHfFile(f),
+                                    url: f.url,
+                                    downloadUrl: f.url,
+                                    grade: f.grade,
+                                    subject: normalizeSubjectName(f.subject) || f.subject,
+                                    unit: f.unit_number,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 whitespace-nowrap"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Read PDF</span>
+                              </button>
+                            )}
                             {isJson && (
                               <button
                                 type="button"
@@ -1678,15 +1781,17 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                                 <span>Bank</span>
                               </button>
                             )}
-                            <a
-                              href={f.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              aria-label="Open Hugging Face file"
-                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
+                            {isSafeHttpUrl(f.url) && (
+                              <a
+                                href={f.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label="Open Hugging Face file"
+                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            )}
                             {f.onHuggingFace && (
                               <button
                                 type="button"
@@ -1800,9 +1905,11 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                 onChange={(e) => setForm({...form, stream: e.target.value})}
                 className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
               >
-                <option value="General">General</option>
-                <option value="Natural">Natural</option>
-                <option value="Social">Social</option>
+                {STREAM_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -2135,6 +2242,91 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
             </button>
           </div>
         </form>
+      </BottomSheetModal>
+
+      {/* ==================== SHORT NOTE PDF READER MODAL ==================== */}
+      <BottomSheetModal
+        open={Boolean(previewNote)}
+        onClose={() => setPreviewNote(null)}
+        title={previewNote?.title || 'Short Note Reader'}
+        subtitle={
+          previewNote
+            ? [
+                previewNote.grade ? `Grade ${previewNote.grade}` : null,
+                previewNote.subject || null,
+                previewNote.unit ? `Unit ${previewNote.unit}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : undefined
+        }
+      >
+        {previewNote && (
+          <div className="space-y-4">
+            {previewNote.summary && (
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                {previewNote.summary}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {isSafeHttpUrl(previewNote.url) && (
+                  <a
+                    href={previewNote.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Full PDF</span>
+                  </a>
+                )}
+                {previewNote.downloadUrl && isSafeHttpUrl(previewNote.downloadUrl) && (
+                  <a
+                    href={previewNote.downloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    download
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download</span>
+                  </a>
+                )}
+              </div>
+              {previewNote.item && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = previewNote.item!;
+                    setPreviewNote(null);
+                    openEdit(target);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Edit</span>
+                </button>
+              )}
+            </div>
+
+            {isSafeHttpUrl(previewNote.url) ? (
+              <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 h-[62vh] min-h-[380px]">
+                <iframe
+                  title={previewNote.title}
+                  src={getPdfEmbedUrl(previewNote.url)}
+                  className="w-full h-full border-0"
+                  sandbox="allow-same-origin allow-scripts allow-popups"
+                />
+              </div>
+            ) : (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-4 text-xs text-amber-800 dark:text-amber-300">
+                This short note does not have a valid http(s) PDF link yet.
+              </div>
+            )}
+          </div>
+        )}
       </BottomSheetModal>
     </div>
   );
