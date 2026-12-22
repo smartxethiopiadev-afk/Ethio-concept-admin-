@@ -9,6 +9,7 @@ export const ALL_ADMIN_MODULES: Array<{id: AdminTab; label: string; desc: string
   {id: 'contents', label: 'Content Health', desc: 'PDF notes, question JSONs & videos'},
   {id: 'leaderboard', label: 'G12 Leaderboard', desc: 'National exam mock scores'},
   {id: 'feedback', label: 'Feedback', desc: 'Question error & bug reports'},
+  {id: 'playstore', label: 'Google Play Store', desc: 'Downloads, ratings, releases & review replies'},
   {id: 'team', label: 'Team & Invites', desc: 'Invite admins & assign roles'},
   {id: 'settings', label: 'Settings', desc: 'Theme & integration status'},
 ];
@@ -30,6 +31,7 @@ export const ROLE_TEMPLATES: Record<
       'contents',
       'leaderboard',
       'feedback',
+      'playstore',
       'team',
       'settings',
     ],
@@ -37,7 +39,7 @@ export const ROLE_TEMPLATES: Record<
   code_admin: {
     label: 'Code Admin',
     shortLabel: 'Code Admin',
-    description: 'Manages curriculum assets, question bank, Hugging Face JSONs, analytics, rankings, and bug reports.',
+    description: 'Manages curriculum assets, question bank, Hugging Face JSONs, Play Store releases, rankings, and bug reports.',
     defaultModules: [
       'overview',
       'analytics',
@@ -45,6 +47,7 @@ export const ROLE_TEMPLATES: Record<
       'contents',
       'leaderboard',
       'feedback',
+      'playstore',
       'settings',
     ],
   },
@@ -57,8 +60,8 @@ export const ROLE_TEMPLATES: Record<
   support_admin: {
     label: 'Support Admin',
     shortLabel: 'Support Admin',
-    description: 'Assists students, resets single-device locks, and triages feedback reports.',
-    defaultModules: ['overview', 'students', 'feedback', 'leaderboard', 'settings'],
+    description: 'Assists students, resets single-device locks, replies to Play Store reviews, and triages feedback reports.',
+    defaultModules: ['overview', 'students', 'feedback', 'leaderboard', 'playstore', 'settings'],
   },
 };
 

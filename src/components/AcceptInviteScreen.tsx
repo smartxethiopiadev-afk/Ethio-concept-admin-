@@ -10,7 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import {apiRequest, setAuthToken} from '../lib/api';
-import {savePersistedSession} from '../lib/offlineCache';
+import {clearPersistedSession} from '../lib/offlineCache';
 import {ALL_ADMIN_MODULES, getRoleLabel} from '../lib/roles';
 import type {AdminRole, AdminSessionUser, AdminTab} from '../types/admin';
 
@@ -48,6 +48,14 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    clearPersistedSession();
+    return () => {
+      setPassword('');
+      setConfirmPassword('');
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -101,14 +109,13 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
         body: JSON.stringify({token: inviteToken, password}),
       });
       setAuthToken(res.token);
-      savePersistedSession({
-        token: res.token,
-        user: res.user,
-        expiresAt: res.expiresAt,
-      });
+      setPassword('');
+      setConfirmPassword('');
       window.history.replaceState({}, '', window.location.pathname);
       onAccepted(res.user);
     } catch (err) {
+      setPassword('');
+      setConfirmPassword('');
       setFormError(
         err instanceof Error ? err.message : 'Unable to activate your account.'
       );
@@ -225,7 +232,7 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
                 </div>
               </div>
 
-              <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+              <form onSubmit={handleSubmit} autoComplete="off" className="mt-5 space-y-4">
                 <div>
                   <label
                     htmlFor="invite-password"
@@ -237,7 +244,10 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
                     <input
                       id="invite-password"
                       type={showPassword ? 'text' : 'password'}
-                      autoComplete="new-password"
+                      autoComplete="off"
+                      data-lpignore="true"
+                      data-form-type="other"
+                      spellCheck={false}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Create a strong password"
@@ -269,7 +279,10 @@ export const AcceptInviteScreen: React.FC<AcceptInviteScreenProps> = ({
                   <input
                     id="invite-confirm-password"
                     type={showPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
+                    autoComplete="off"
+                    data-lpignore="true"
+                    data-form-type="other"
+                    spellCheck={false}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Repeat your new password"

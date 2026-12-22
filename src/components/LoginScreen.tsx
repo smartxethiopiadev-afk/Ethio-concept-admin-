@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   ArrowRight,
   Database,
@@ -10,7 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import {apiRequest, setAuthToken} from '../lib/api';
-import {savePersistedSession} from '../lib/offlineCache';
+import {clearPersistedSession} from '../lib/offlineCache';
 import type {AdminSessionUser, AuthStatus} from '../types/admin';
 
 interface LoginScreenProps {
@@ -40,6 +40,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const isClaimFlow = mode === 'master' && needsClaim;
+
+  // Ensure any leftover legacy token is purged and password fields are cleared on unmount
+  useEffect(() => {
+    clearPersistedSession();
+    return () => {
+      setPassword('');
+      setConfirmPassword('');
+    };
+  }, []);
 
   const switchMode = (next: 'master' | 'team') => {
     setMode(next);
@@ -89,14 +98,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         body: JSON.stringify(payload),
       });
       setAuthToken(res.token);
-      savePersistedSession({
-        token: res.token,
-        user: res.user,
-        expiresAt: res.expiresAt,
-      });
+      clearPersistedSession();
+      setPassword('');
+      setConfirmPassword('');
       await onRefreshStatus();
       onAuthenticated(res.user);
     } catch (err) {
+      setPassword('');
+      setConfirmPassword('');
       const msg = err instanceof Error ? err.message : 'Authentication failed.';
       setError(msg);
       if (
@@ -120,11 +129,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         user: AdminSessionUser;
       }>('/api/auth/demo', {method: 'POST'});
       setAuthToken(res.token);
-      savePersistedSession({
-        token: res.token,
-        user: res.user,
-        expiresAt: res.expiresAt,
-      });
+      clearPersistedSession();
+      setPassword('');
+      setConfirmPassword('');
       await onRefreshStatus();
       onAuthenticated(res.user);
     } catch (err) {
@@ -238,7 +245,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className={canTryDemo ? 'space-y-4' : 'mt-5 space-y-4'}>
+          <form
+            onSubmit={handleSubmit}
+            autoComplete="off"
+            className={canTryDemo ? 'space-y-4' : 'mt-5 space-y-4'}
+          >
             {mode === 'team' && (
               <div>
                 <label
@@ -275,7 +286,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <input
                   id="admin-password"
                   type={showPassword ? 'text' : 'password'}
-                  autoComplete={isClaimFlow ? 'new-password' : 'current-password'}
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-form-type="other"
+                  spellCheck={false}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={mode === 'team' ? 'Enter your password' : 'Enter passcode'}
@@ -308,7 +322,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <input
                   id="admin-confirm-password"
                   type={showPassword ? 'text' : 'password'}
-                  autoComplete="new-password"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-form-type="other"
+                  spellCheck={false}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Repeat passcode"

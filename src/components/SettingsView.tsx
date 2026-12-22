@@ -115,6 +115,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           : 'Sending one-time invite links via Resend fallback'
         : 'Add your Gmail & 16-char Google App Password in Vercel to send from the dashboard (manual links always work)',
     },
+    {
+      name: 'Google Play Console API',
+      env: 'GOOGLE_PLAY_PACKAGE_NAME + GOOGLE_PLAY_SERVICE_ACCOUNT_JSON (+ optional GOOGLE_PLAY_GCS_BUCKET)',
+      ready: Boolean(authStatus.integrations.playstore),
+      detail: authStatus.integrations.playstore
+        ? `Connected for ${authStatus.integrations.playstorePackage || 'Android app'} (reviews, replies, tracks & install reports)`
+        : 'Add package name & service account JSON on the server to display live downloads, ratings, and reviews',
+    },
   ];
 
   return (
@@ -267,7 +275,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             ) : (
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Session saved securely for offline PWA launch and cleared on sign out
+                Kept strictly in memory — passwords and session tokens are never saved in local storage
               </div>
             )}
           </div>

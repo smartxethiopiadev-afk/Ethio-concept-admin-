@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Settings,
   Smartphone,
+  Store,
   Sun,
   Trophy,
   UserCog,
@@ -30,6 +31,7 @@ import {LoginScreen} from './components/LoginScreen';
 import {OverviewView} from './components/OverviewView';
 import {PWAInstallModal} from './components/PWAInstallModal';
 import {PaymentsView} from './components/PaymentsView';
+import {PlayStoreView} from './components/PlayStoreView';
 import {QuestionsView} from './components/QuestionsView';
 import {SettingsView} from './components/SettingsView';
 import {StudentsView} from './components/StudentsView';
@@ -71,6 +73,13 @@ const NAV_ITEMS: Array<{
     shortLabel: 'Feedback',
     group: 'Operations',
     icon: MessageSquareWarning,
+  },
+  {
+    id: 'playstore',
+    label: 'Google Play Store',
+    shortLabel: 'Play Store',
+    group: 'Operations',
+    icon: Store,
   },
   {
     id: 'questions',
@@ -222,23 +231,8 @@ export default function App() {
       setCurrentUser(null);
     });
 
-    // Restore persisted PWA session so opening the installed app offline
-    // immediately displays cached dashboard data instead of locking the screen.
-    const restoredUser = restoreAuthTokenFromCache();
-    if (restoredUser) {
-      setCurrentUser(restoredUser);
-      setAuthenticated(true);
-      if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
-        apiRequest<{user?: AdminSessionUser}>('/api/auth/me')
-          .then((res) => {
-            if (res?.user) setCurrentUser(res.user);
-            prefetchAdminData(res?.user || restoredUser).catch(() => {});
-          })
-          .catch(() => {
-            // Keep restored session when offline or on transient network failure
-          });
-      }
-    }
+    // Purge any legacy locally stored session tokens; auth stays strictly in memory.
+    restoreAuthTokenFromCache();
 
     fetchAuthStatus();
   }, [fetchAuthStatus]);
@@ -301,6 +295,7 @@ export default function App() {
     'analytics',
     'contents',
     'feedback',
+    'playstore',
     'leaderboard',
     'team',
     'settings',
@@ -726,6 +721,9 @@ export default function App() {
           )}
           {activeTab === 'feedback' && canAccessTab('feedback') && (
             <FeedbackView onNavigate={handleNavigate} />
+          )}
+          {activeTab === 'playstore' && canAccessTab('playstore') && (
+            <PlayStoreView />
           )}
           {activeTab === 'team' && currentUser?.role === 'super_admin' && (
             <TeamView currentUser={currentUser} />

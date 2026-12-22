@@ -36,6 +36,7 @@ import type {
   HuggingFaceFileStat,
   HuggingFaceOverview,
   QuestionItem,
+  QuestionPackSummary,
 } from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
 
@@ -46,7 +47,9 @@ interface QuestionsViewProps {
 interface QuestionsResponse {
   configured: boolean;
   demoMode?: boolean;
-  needsSqlMigration?: boolean;
+  hasWriteToken?: boolean;
+  repo?: string;
+  packs?: QuestionPackSummary[];
   items: QuestionItem[];
 }
 
@@ -54,8 +57,8 @@ interface BulkImportResponse {
   ok: boolean;
   inserted: number;
   skipped: number;
+  packsUpdated?: number;
   storage?: string;
-  needsSqlMigration?: boolean;
   errors?: Array<{row: number; message: string}>;
 }
 
@@ -66,7 +69,7 @@ interface HfImportResponse {
   practice?: number;
   exam?: number;
   inserted?: number;
-  needsSqlMigration?: boolean;
+  storage?: string;
   items?: ParsedQuestionDraft[];
 }
 
@@ -98,6 +101,7 @@ const SUBJECT_SUGGESTIONS = [
 ];
 
 const EMPTY_FORM = {
+  content_id: '',
   grade: 12,
   subject: 'Physics',
   unit: 1,
@@ -124,14 +128,17 @@ function formatFileBytes(bytes: number | null): string {
 export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [subTab, setSubTab] = useState<WorkspaceTab>('bank');
 
-  // Question bank state
+  // Question bank state (backed by learning_contents + Hugging Face JSON packs)
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
-  const [needsSqlMigration, setNeedsSqlMigration] = useState(false);
+  const [packs, setPacks] = useState<QuestionPackSummary[]>([]);
+  const [hasWriteToken, setHasWriteToken] = useState(true);
+  const [demoMode, setDemoMode] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Filters
+  const [packFilter, setPackFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [gradeFilter, setGradeFilter] = useState('all');
   const [subjectFilter, setSubjectFilter] = useState('all');
@@ -173,21 +180,35 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [importFileName, setImportFileName] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<ParsedImportResult | null>(null);
   const [parsingFile, setParsingFile] = useState(false);
+  const [importTargetPackId, setImportTargetPackId] = useState('');
   const [committingImport, setCommittingImport] = useState(false);
 
-  const loadQuestions = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiRequest<QuestionsResponse>('/api/questions');
-      setQuestions(res.items || []);
-      setNeedsSqlMigration(Boolean(res.needsSqlMigration));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load questions.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadQuestions = useCallback(
+    async (refresh = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const qs = new URLSearchParams();
+        if (packFilter !== 'all') qs.set('content_id', packFilter);
+        if (refresh) qs.set('refresh', 'true');
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        const res = await apiRequest<QuestionsResponse>(`/api/questions${suffix}`);
+        setQuestions(res.items || []);
+        setPacks(res.packs || []);
+        setHasWriteToken(res.hasWriteToken !== false);
+        setDemoMode(Boolean(res.demoMode));
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to load questions from learning_contents.'
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [packFilter]
+  );
 
   const loadHfOverview = useCallback(async () => {
     setHfLoading(true);
@@ -260,7 +281,21 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
   const openCreateModal = () => {
     setEditingId(null);
-    setForm(EMPTY_FORM);
+    const activePack =
+      packFilter !== 'all' ? packs.find((p) => p.id === packFilter) : undefined;
+    setForm({
+      ...EMPTY_FORM,
+      content_id: activePack?.id || '',
+      grade: activePack?.grade ?? 12,
+      subject: activePack?.subject ?? 'Physics',
+      unit: activePack?.unit_number ?? 1,
+      category:
+        activePack?.content_type === 'entrance_json'
+          ? 'exam'
+          : activePack?.content_type === 'question_json'
+            ? 'practice'
+            : 'exam',
+    });
     setFormError(null);
     setEditorOpen(true);
   };
@@ -268,6 +303,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const openEditModal = (item: QuestionItem) => {
     setEditingId(item.id);
     setForm({
+      content_id: item.content_id || '',
       grade: item.grade,
       subject: item.subject,
       unit: item.unit,
@@ -298,6 +334,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     setSaving(true);
     setFormError(null);
     const payload = {
+      content_id: form.content_id || undefined,
       grade: Number(form.grade),
       subject: form.subject.trim(),
       unit: Number(form.unit),
@@ -325,16 +362,17 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           method: 'PATCH',
           body: JSON.stringify(payload),
         });
-        showNotice('Question updated.');
+        showNotice('Question updated inside learning_contents pack.');
       } else {
         await apiRequest('/api/questions', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        showNotice('New question added to the bank.');
+        showNotice('Question saved inside learning_contents & Hugging Face.');
       }
       setEditorOpen(false);
-      await loadQuestions();
+      await loadQuestions(true);
+      loadHfOverview();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save question.');
     } finally {
@@ -349,10 +387,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       await apiRequest(`/api/questions/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      setQuestions((prev) => prev.filter((q) => q.id !== id));
       setConfirmDeleteId(null);
       if (expandedId === id) setExpandedId(null);
-      showNotice('Question deleted.');
+      showNotice('Question deleted from learning_contents pack.');
+      await loadQuestions(true);
+      loadHfOverview();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete question.');
     } finally {
@@ -386,17 +425,21 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       const res = await apiRequest<BulkImportResponse>('/api/questions/bulk', {
         method: 'POST',
         body: JSON.stringify({
+          content_id: importTargetPackId || undefined,
           source_file: importFileName || 'bulk-upload',
           items: importPreview.valid,
         }),
       });
-      if (res.needsSqlMigration) setNeedsSqlMigration(true);
       showNotice(
-        `Imported ${res.inserted} questions${res.skipped > 0 ? ` (${res.skipped} skipped)` : ''}.`
+        `Saved ${res.inserted} questions into ${res.packsUpdated || 1} learning_contents pack(s)${
+          res.skipped > 0 ? ` (${res.skipped} skipped)` : ''
+        }.`
       );
       setImportPreview(null);
       setImportFileName(null);
-      await loadQuestions();
+      setImportTargetPackId('');
+      await loadQuestions(true);
+      loadHfOverview();
       setSubTab('bank');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Bulk import failed.');
@@ -419,10 +462,12 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       if (mode === 'preview') {
         setHfPreview(res);
       } else {
-        if (res.needsSqlMigration) setNeedsSqlMigration(true);
-        showNotice(`Imported ${res.inserted || 0} questions from ${res.sourceFile}.`);
+        showNotice(
+          `Linked ${res.sourceFile} (${res.inserted || 0} questions) into learning_contents.`
+        );
         setHfPreview(null);
-        await loadQuestions();
+        await loadQuestions(true);
+        loadHfOverview();
         setSubTab('bank');
       }
     } catch (err) {
@@ -522,14 +567,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             Question Bank
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Manage practice &amp; entrance exam items, sync with Hugging Face, or import CSV, Excel, and JSON
+            All question packs live inside <span className="font-mono">learning_contents</span> &amp; Hugging Face JSON files
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
           <button
             type="button"
             onClick={() => {
-              loadQuestions();
+              loadQuestions(true);
               loadHfOverview();
             }}
             disabled={loading || hfLoading}
@@ -560,16 +605,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       </div>
 
       {/* Notices */}
-      {needsSqlMigration && (
+      {!demoMode && !hasWriteToken && (
         <div
-          role="alert"
+          role="status"
           className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
         >
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <span>
-            Showing sample memory store because the{' '}
-            <span className="font-mono font-semibold">public.questions</span> table does not exist yet in Supabase. Run{' '}
-            <span className="font-mono font-semibold">supabase_questions_table.sql</span> once in Supabase SQL Editor to persist changes permanently.
+            Reading live questions from <span className="font-mono font-semibold">learning_contents</span> Hugging Face JSON links. To add, edit, delete, or import directly back to Hugging Face, set a write-enabled <span className="font-mono font-semibold">HF_TOKEN</span> in Vercel environment variables.
           </span>
         </div>
       )}
@@ -686,6 +729,30 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       {/* ==================== TAB 1: QUESTION BANK CRUD ==================== */}
       {subTab === 'bank' && (
         <div className="space-y-4">
+          {/* learning_contents Pack Filter */}
+          {packs.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                Content Pack:
+              </label>
+              <select
+                aria-label="Filter by learning_contents question pack"
+                value={packFilter}
+                onChange={(e) => setPackFilter(e.target.value)}
+                className="min-h-[40px] flex-1 max-w-xl px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+              >
+                <option value="all">
+                  All learning_contents packs ({packs.length} packs)
+                </option>
+                {packs.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    G{p.grade} · {p.subject} · U{p.unit_number} — {p.title} ({p.total} Q)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Filters */}
           <div className="grid grid-cols-2 lg:grid-cols-6 gap-2.5">
             <div className="col-span-2 relative">
@@ -1368,7 +1435,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                                     }}
                                     className="inline-flex items-center gap-1 min-h-[30px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                                   >
-                                    {hfImporting === f.url ? '...' : 'Import'}
+                                    {hfImporting === f.url
+                                      ? '...'
+                                      : f.inDatabase
+                                        ? 'Sync DB'
+                                        : 'Link Pack'}
                                   </button>
                                 )}
                                 {f.onHuggingFace && (
@@ -1478,7 +1549,22 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                     </strong>
                   </p>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {packs.length > 0 && (
+                    <select
+                      aria-label="Target learning_contents pack"
+                      value={importTargetPackId}
+                      onChange={(e) => setImportTargetPackId(e.target.value)}
+                      className="min-h-[38px] max-w-[230px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                    >
+                      <option value="">Auto-group by Grade / Unit</option>
+                      {packs.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          G{p.grade} {p.subject} U{p.unit_number} ({p.content_type})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1496,8 +1582,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                     className="min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
                   >
                     {committingImport
-                      ? 'Importing...'
-                      : `Import ${importPreview.valid.length} Questions`}
+                      ? 'Saving...'
+                      : `Save ${importPreview.valid.length} to Pack`}
                   </button>
                 </div>
               </div>
@@ -1739,6 +1825,42 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           {formError && (
             <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
               {formError}
+            </div>
+          )}
+
+          {!editingId && packs.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Target <span className="font-mono">learning_contents</span> Pack
+              </label>
+              <select
+                value={form.content_id}
+                onChange={(e) => {
+                  const pid = e.target.value;
+                  const match = packs.find((p) => p.id === pid);
+                  setForm({
+                    ...form,
+                    content_id: pid,
+                    grade: match?.grade ?? form.grade,
+                    subject: match?.subject ?? form.subject,
+                    unit: match?.unit_number ?? form.unit,
+                    category:
+                      match?.content_type === 'entrance_json'
+                        ? 'exam'
+                        : match?.content_type === 'question_json'
+                          ? 'practice'
+                          : form.category,
+                  });
+                }}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs sm:text-sm"
+              >
+                <option value="">Auto-match or create new pack by Grade / Subject / Unit</option>
+                {packs.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    G{p.grade} · {p.subject} · U{p.unit_number} — {p.title} ({p.total} Q)
+                  </option>
+                ))}
+              </select>
             </div>
           )}
 

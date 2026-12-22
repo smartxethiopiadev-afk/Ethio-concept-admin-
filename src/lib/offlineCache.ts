@@ -10,7 +10,7 @@ const MAX_CACHE_ENTRIES = 50;
 // Passwords, password hashes, salts, secrets, invite links, and raw session tokens
 // are strictly forbidden in offline cache.
 const SENSITIVE_KEY_RE =
-  /(^|_)(password|passcode|pwd|salt|secret|token_hash|session_token|active_session_token|invite_link|raw_token|api_key|private_key|credential|authorization)(_|$)|password|passcode|passwordHash|passwordSalt|sessionToken|inviteLink|rawToken/i;
+  /(^|_)(password|passcode|pwd|salt|secret|token_hash|session_token|active_session_token|invite_link|raw_token|api_key|private_key|service_account|credential|authorization)(_|$)|password|passcode|passwordHash|passwordSalt|sessionToken|inviteLink|rawToken|privateKey|serviceAccount/i;
 
 export interface CachedEntry<T = unknown> {
   data: T;
@@ -82,7 +82,8 @@ export function shouldCacheGetUrl(url: string): boolean {
     url.startsWith('/api/auth/') ||
     url.startsWith('/api/invites') ||
     url.startsWith('/api/team/test-email') ||
-    url.startsWith('/api/receipt-image')
+    url.startsWith('/api/receipt-image') ||
+    (url.startsWith('/api/playstore/reviews/') && url.endsWith('/reply'))
   ) {
     return false;
   }
@@ -191,56 +192,25 @@ export function loadCachedAuthStatus(): AuthStatus | null {
   }
 }
 
-export function savePersistedSession(session: PersistedSession): void {
-  try {
-    // Store ONLY the signed, expiring JWT Bearer token + sanitized profile display fields.
-    // Passwords, hashes, and secrets are NEVER persisted.
-    const safeUser: AdminSessionUser = {
-      id: session.user.id,
-      email: session.user.email,
-      fullName: session.user.fullName,
-      role: session.user.role,
-      assignedModules: session.user.assignedModules,
-      workScope: session.user.workScope || null,
-    };
-    const payload: PersistedSession = {
-      token: session.token,
-      user: safeUser,
-      expiresAt: session.expiresAt,
-    };
-    localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload));
-  } catch {
-    // ignore
-  }
+// Security: Admin passwords, credentials, and session Bearer tokens are NEVER
+// stored in localStorage or sessionStorage. Keep auth tokens strictly in JS memory.
+export function savePersistedSession(_session: PersistedSession): void {
+  clearPersistedSession();
 }
 
 export function loadPersistedSession(): PersistedSession | null {
-  try {
-    const raw = localStorage.getItem(SESSION_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PersistedSession;
-    if (
-      !parsed ||
-      typeof parsed.token !== 'string' ||
-      !parsed.token ||
-      !parsed.user ||
-      typeof parsed.expiresAt !== 'number'
-    ) {
-      return null;
-    }
-    if (parsed.expiresAt <= Date.now()) {
-      localStorage.removeItem(SESSION_CACHE_KEY);
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
+  clearPersistedSession();
+  return null;
 }
 
 export function clearPersistedSession(): void {
   try {
     localStorage.removeItem(SESSION_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.removeItem(SESSION_CACHE_KEY);
   } catch {
     // ignore
   }

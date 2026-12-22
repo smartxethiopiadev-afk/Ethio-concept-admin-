@@ -11,9 +11,8 @@ import {
   shouldCacheGetUrl,
 } from './offlineCache';
 
-// Bearer token kept in memory and optionally restored from persisted PWA session
-// so reopening the installed PWA offline still shows cached dashboard data.
-// Cleared immediately on Sign Out or 401 Unauthorized.
+// Bearer token kept strictly in JS/React memory (never stored in localStorage
+// or sessionStorage). Cleared immediately on Sign Out, refresh, or 401 Unauthorized.
 let authToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
 
@@ -30,10 +29,9 @@ export function setOnUnauthorized(cb: () => void): void {
 }
 
 export function restoreAuthTokenFromCache(): AdminSessionUser | null {
-  const session = loadPersistedSession();
-  if (!session) return null;
-  authToken = session.token;
-  return session.user;
+  // Always clear any legacy persisted session key; never restore tokens from local storage.
+  loadPersistedSession();
+  return null;
 }
 
 export async function clearSessionAndOfflineData(): Promise<void> {

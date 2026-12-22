@@ -13,6 +13,7 @@ export type AdminTab =
   | 'contents'
   | 'leaderboard'
   | 'feedback'
+  | 'playstore'
   | 'team'
   | 'settings';
 
@@ -65,6 +66,8 @@ export interface AuthStatus {
     huggingfaceRepo?: string | null;
     email: boolean;
     emailProvider?: 'gmail' | 'resend' | null;
+    playstore?: boolean;
+    playstorePackage?: string | null;
   };
 }
 
@@ -266,8 +269,30 @@ export interface QuestionItem {
   explanation: string | null;
   difficulty: 'easy' | 'medium' | 'hard' | string;
   source_file?: string | null;
+  content_id?: string | null;
+  content_title?: string | null;
+  item_index?: number | null;
   created_at: string;
   updated_at?: string | null;
+}
+
+export interface QuestionPackSummary {
+  id: string;
+  title: string;
+  grade: number;
+  subject: string;
+  unit_number: number;
+  part_number: number;
+  stream: string;
+  content_type: 'question_json' | 'entrance_json' | string;
+  questions_url: string;
+  hf_path?: string | null;
+  total: number;
+  practice: number;
+  exam: number;
+  is_active: boolean;
+  onHuggingFace: boolean;
+  loadError?: string | null;
 }
 
 export interface HuggingFaceFileStat {
@@ -323,5 +348,85 @@ export interface HuggingFaceOverview {
   files: HuggingFaceFileStat[];
   unitBreakdown: HuggingFaceUnitBreakdown[];
 }
+
+export interface PlayStoreReview {
+  reviewId: string;
+  authorName: string;
+  starRating: number;
+  text: string;
+  title?: string | null;
+  language?: string | null;
+  appVersionName?: string | null;
+  appVersionCode?: number | null;
+  device?: string | null;
+  androidOsVersion?: number | null;
+  thumbsUpCount?: number;
+  thumbsDownCount?: number;
+  lastModified: string | null;
+  developerReply?: {
+    text: string;
+    lastModified: string | null;
+  } | null;
+}
+
+export interface PlayStoreTrackRelease {
+  name: string;
+  status: string;
+  versionCodes: string[];
+  userFraction?: number | null;
+  releaseNotes: Array<{language: string; text: string}>;
+}
+
+export interface PlayStoreTrack {
+  track: string;
+  releases: PlayStoreTrackRelease[];
+}
+
+export interface PlayStoreInstallPoint {
+  date: string;
+  dailyDeviceInstalls: number;
+  dailyUserInstalls: number;
+  dailyUserUninstalls: number;
+  activeDeviceInstalls: number;
+  totalUserInstalls: number;
+}
+
+export interface PlayStoreListing {
+  language: string;
+  title: string;
+  shortDescription: string;
+  fullDescription: string;
+}
+
+export interface PlayStoreOverview {
+  configured: boolean;
+  packageName: string | null;
+  hasServiceAccount: boolean;
+  hasGcsBucket: boolean;
+  storeUrl: string | null;
+  checkedAt: string;
+  error?: string | null;
+  warnings?: string[];
+  summary?: {
+    averageRating: number | null;
+    totalReviews: number;
+    repliedCount: number;
+    unrepliedCount: number;
+    starDistribution: Record<string, number>;
+    latestProductionVersion: string | null;
+    latestProductionStatus: string | null;
+    latestProductionRollout: number | null;
+    totalUserInstalls: number | null;
+    activeDeviceInstalls: number | null;
+    last30dUserInstalls: number | null;
+    last30dUninstalls: number | null;
+    reportMonth: string | null;
+  };
+  listing?: PlayStoreListing | null;
+  tracks?: PlayStoreTrack[];
+  reviews?: PlayStoreReview[];
+  installs?: PlayStoreInstallPoint[];
+}
+
 
 
