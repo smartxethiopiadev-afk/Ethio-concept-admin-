@@ -12,10 +12,12 @@ import {
   FileSpreadsheet,
   FileText,
   FileUp,
+  Link2,
   Plus,
   RefreshCw,
   Search,
   Trash2,
+  Unlink,
   Upload,
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
@@ -119,7 +121,7 @@ function formatFileBytes(bytes: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const QuestionsView: React.FC<QuestionsViewProps> = () => {
+export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [subTab, setSubTab] = useState<WorkspaceTab>('bank');
 
   // Question bank state
@@ -159,6 +161,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [hfCommitMsg, setHfCommitMsg] = useState('');
   const [hfPushing, setHfPushing] = useState(false);
   const [hfPushResult, setHfPushResult] = useState<HfPushResponse | null>(null);
+  const [hfLinkFilter, setHfLinkFilter] = useState<'all' | 'linked' | 'unlinked'>('all');
+  const [hfSearch, setHfSearch] = useState('');
+  const [confirmHfDeletePath, setConfirmHfDeletePath] = useState<string | null>(null);
+  const [hfDeleteDbToo, setHfDeleteDbToo] = useState(false);
+  const [deletingHfPath, setDeletingHfPath] = useState<string | null>(null);
 
   // Import / Export state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -457,6 +464,55 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     }
   };
 
+  const handleDeleteHfFile = async (f: HuggingFaceFileStat, removeDbLink: boolean) => {
+    const targetPath = f.hfPath || f.path;
+    if (!targetPath) return;
+    setDeletingHfPath(targetPath);
+    setHfError(null);
+    try {
+      const res = await apiRequest<{ok: boolean; removedDb?: boolean}>(
+        '/api/huggingface/file',
+        {
+          method: 'DELETE',
+          body: JSON.stringify({
+            path: targetPath,
+            removeDbLink,
+            dbContentId: f.dbContentId || undefined,
+          }),
+        }
+      );
+      setConfirmHfDeletePath(null);
+      setHfDeleteDbToo(false);
+      showNotice(
+        res.removedDb
+          ? `Deleted ${targetPath} from Hugging Face and DB.`
+          : `Deleted ${targetPath} from Hugging Face.`
+      );
+      await loadHfOverview();
+    } catch (err) {
+      setHfError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to delete file from Hugging Face.'
+      );
+    } finally {
+      setDeletingHfPath(null);
+    }
+  };
+
+  const filteredHfFiles = useMemo(() => {
+    if (!hfOverview?.files) return [];
+    const q = hfSearch.trim().toLowerCase();
+    return hfOverview.files.filter((f) => {
+      if (hfLinkFilter === 'linked' && !f.inDatabase) return false;
+      if (hfLinkFilter === 'unlinked' && f.inDatabase) return false;
+      if (!q) return true;
+      return `${f.path} ${f.subject || ''} ${f.dbTitle || ''} ${f.grade || ''}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [hfOverview, hfLinkFilter, hfSearch]);
+
   return (
     <div className="space-y-5">
       {/* Page Header */}
@@ -587,7 +643,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
             {hfOverview
-              ? `${hfOverview.totalJsonFiles} JSON files · ${hfOverview.examCount}E / ${hfOverview.practiceCount}P`
+              ? `${hfOverview.dbLinkedQuestions.toLocaleString()} linked · ${hfOverview.unlinkedQuestions.toLocaleString()} new`
               : 'Inspect dataset repo'}
           </div>
         </button>
@@ -1048,22 +1104,152 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
             </form>
           </div>
 
+          {/* Linked vs Unlinked Summary Strip */}
+          {hfOverview && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
+              <div className="p-3.5 border-r lg:border-r-0 border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  DB-Linked Questions
+                </div>
+                <div className="mt-1 font-display text-xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                  {hfOverview.dbLinkedQuestions.toLocaleString()}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Unlinked HF Questions
+                </div>
+                <div className="mt-1 font-display text-xl font-bold text-amber-700 dark:text-amber-400 tabular-nums">
+                  {hfOverview.unlinkedQuestions.toLocaleString()}
+                </div>
+              </div>
+              <div className="p-3.5 border-r lg:border-r-0 border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Linked Files (In DB)
+                </div>
+                <div className="mt-1 font-display text-xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {hfOverview.linkedCount.toLocaleString()}
+                </div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Unlinked Files (Not in DB)
+                </div>
+                <div className="mt-1 font-display text-xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                  {hfOverview.unlinkedCount.toLocaleString()}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Grade / Subject / Unit Question Breakdown */}
+          {hfOverview && hfOverview.unitBreakdown && hfOverview.unitBreakdown.length > 0 && (
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Questions by Grade · Subject · Unit
+                </h3>
+                <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  {hfOverview.unitBreakdown.length} units
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 text-xs font-medium text-slate-500 dark:text-slate-400">
+                      <th className="py-2.5 px-4">Unit</th>
+                      <th className="py-2.5 px-4 text-right">Total Q</th>
+                      <th className="py-2.5 px-4 text-right">Practice</th>
+                      <th className="py-2.5 px-4 text-right">Exam</th>
+                      <th className="py-2.5 px-4 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-sm">
+                    {hfOverview.unitBreakdown.map((u) => (
+                      <tr key={u.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          <span className="font-mono text-xs text-slate-500 dark:text-slate-400 mr-1.5">
+                            G{u.grade}
+                          </span>
+                          {u.subject}
+                          <span className="font-mono text-xs text-slate-500 dark:text-slate-400 ml-1.5">
+                            · U{u.unit_number}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono font-semibold tabular-nums">
+                          {u.totalQuestions.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                          {u.practiceCount.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                          {u.examCount.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-xs tabular-nums whitespace-nowrap">
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            {u.dbLinkedCount} DB
+                          </span>
+                          {u.hfUnlinkedCount > 0 && (
+                            <span className="text-amber-700 dark:text-amber-400 ml-1.5">
+                              / {u.hfUnlinkedCount} new
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* Per-File Live Counts Table */}
           <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Dataset JSON Files &amp; Live Counts
-              </h3>
-              <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                {hfOverview?.totalQuestions ?? 0} total questions
-              </span>
+            <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Dataset Files &amp; Live Counts
+                </h3>
+                <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  ({filteredHfFiles.length})
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800">
+                  {[
+                    {id: 'all' as const, label: 'All'},
+                    {id: 'linked' as const, label: 'In DB'},
+                    {id: 'unlinked' as const, label: 'Unlinked'},
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setHfLinkFilter(opt.id)}
+                      className={`min-h-[30px] px-2.5 rounded-md text-xs font-semibold transition-colors ${
+                        hfLinkFilter === opt.id
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="search"
+                  value={hfSearch}
+                  onChange={(e) => setHfSearch(e.target.value)}
+                  placeholder="Filter path..."
+                  className="min-h-[32px] w-40 px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs"
+                />
+              </div>
             </div>
 
-            {!hfOverview || hfOverview.files.length === 0 ? (
+            {!hfOverview || filteredHfFiles.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
                 {hfLoading
                   ? 'Scanning Hugging Face repository...'
-                  : 'No JSON question files discovered yet.'}
+                  : 'No Hugging Face files match the current filter.'}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -1071,6 +1257,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 text-xs font-medium text-slate-500 dark:text-slate-400">
                       <th className="py-2.5 px-4">File Path</th>
+                      <th className="py-2.5 px-4">DB Status</th>
                       <th className="py-2.5 px-4">Scope</th>
                       <th className="py-2.5 px-4 text-right">Total</th>
                       <th className="py-2.5 px-4 text-right">Practice</th>
@@ -1079,52 +1266,136 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-sm">
-                    {hfOverview.files.map((f: HuggingFaceFileStat) => (
-                      <tr
-                        key={`${f.url}-${f.path}`}
-                        className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                      >
-                        <td className="py-2.5 px-4 max-w-[280px]">
-                          <div className="font-mono text-xs text-slate-900 dark:text-slate-100 truncate">
-                            {f.path}
-                          </div>
-                          <div className="text-[11px] text-slate-400">
-                            {f.error
-                              ? f.error
-                              : f.size
-                                ? formatFileBytes(f.size)
-                                : f.status === 'linked'
-                                  ? 'Linked content'
-                                  : 'Verified JSON'}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                          {f.grade ? `G${f.grade}` : '—'} · {f.subject || 'General'}
-                        </td>
-                        <td className="py-2.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                          {f.total.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-4 text-right font-mono text-slate-600 dark:text-slate-400 tabular-nums">
-                          {f.practice.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
-                          {f.exam.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            disabled={hfImporting !== null}
-                            onClick={() => {
-                              setHfImportUrl(f.url);
-                              handleHfAction(f.url, 'import');
-                            }}
-                            className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-                          >
-                            {hfImporting === f.url ? '...' : 'Import'}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredHfFiles.map((f: HuggingFaceFileStat) => {
+                      const targetPath = f.hfPath || f.path;
+                      const confirming = confirmHfDeletePath === targetPath;
+                      const isJson =
+                        f.fileKind === 'question_json' || f.fileKind === 'entrance_json';
+                      return (
+                        <tr
+                          key={`${f.url}-${f.path}`}
+                          className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="py-2.5 px-4 max-w-[260px]">
+                            <div className="font-mono text-xs text-slate-900 dark:text-slate-100 truncate">
+                              {f.path}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              {f.error
+                                ? f.error
+                                : f.size
+                                  ? formatFileBytes(f.size)
+                                  : f.fileKind}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 whitespace-nowrap text-xs">
+                            {f.inDatabase ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                                <Link2 className="w-3 h-3" />
+                                <span>In DB</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
+                                <Unlink className="w-3 h-3" />
+                                <span>Unlinked</span>
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                            {f.grade ? `G${f.grade}` : '—'} · {f.subject || 'General'}
+                            {f.unit_number ? ` · U${f.unit_number}` : ''}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                            {f.total.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                            {f.practice.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                            {f.exam.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            {confirming ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                {f.inDatabase && f.dbContentId && (
+                                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={hfDeleteDbToo}
+                                      onChange={(e) => setHfDeleteDbToo(e.target.checked)}
+                                      className="accent-red-600"
+                                    />
+                                    <span>+DB</span>
+                                  </label>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={deletingHfPath === targetPath}
+                                  onClick={() => handleDeleteHfFile(f, hfDeleteDbToo)}
+                                  className="min-h-[30px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                                >
+                                  {deletingHfPath === targetPath ? '...' : 'Confirm'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmHfDeletePath(null);
+                                    setHfDeleteDbToo(false);
+                                  }}
+                                  className="min-h-[30px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1.5">
+                                {!f.inDatabase && onNavigate && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onNavigate('contents')}
+                                    className="inline-flex items-center gap-1 min-h-[30px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                                  >
+                                    Link
+                                  </button>
+                                )}
+                                {isJson && (
+                                  <button
+                                    type="button"
+                                    disabled={hfImporting !== null}
+                                    onClick={() => {
+                                      setHfImportUrl(f.url);
+                                      handleHfAction(f.url, 'import');
+                                    }}
+                                    className="inline-flex items-center gap-1 min-h-[30px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                                  >
+                                    {hfImporting === f.url ? '...' : 'Import'}
+                                  </button>
+                                )}
+                                {f.onHuggingFace && (
+                                  <button
+                                    type="button"
+                                    disabled={!hfOverview?.hasWriteToken}
+                                    title={
+                                      hfOverview?.hasWriteToken
+                                        ? 'Delete from Hugging Face'
+                                        : 'Set HF_TOKEN (write token) on server to delete from HF'
+                                    }
+                                    onClick={() => {
+                                      setConfirmHfDeletePath(targetPath);
+                                      setHfDeleteDbToo(false);
+                                    }}
+                                    aria-label="Delete from Hugging Face"
+                                    className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

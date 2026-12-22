@@ -182,12 +182,34 @@ export interface LearningContent {
   grade: number;
   subject: string;
   unit: number;
+  unit_number: number;
+  part_number: number;
   stream: string | null;
-  content_type: 'short_note' | 'question_json' | 'entrance_json' | 'video' | string;
+  video_type?: string | null;
+  content_type:
+    | 'short_note'
+    | 'question_json'
+    | 'entrance_json'
+    | 'video'
+    | 'motivation'
+    | 'how_to_start'
+    | string;
   file_url: string;
+  pdf_url?: string | null;
+  questions_url?: string | null;
+  video_url?: string | null;
+  play_link?: string | null;
+  download_url?: string | null;
+  youtube_video_id?: string | null;
+  thumbnail_url?: string | null;
+  cover_image_url?: string | null;
+  duration_text?: string | null;
+  order_index?: number | null;
+  summary?: string | null;
   description: string | null;
   is_active: boolean;
   created_at: string;
+  updated_at?: string | null;
   parsed_questions?: {
     total: number;
     practice: number;
@@ -217,10 +239,11 @@ export interface FeedbackReport {
   student_phone: string;
   grade: number | null;
   subject: string | null;
+  unit_number?: number | null;
   question_id: string | null;
   reason: string;
   details: string | null;
-  status: 'open' | 'in_review' | 'resolved' | string;
+  status: 'pending' | 'open' | 'in_review' | 'resolved' | string;
   created_at: string;
 }
 
@@ -249,15 +272,37 @@ export interface QuestionItem {
 
 export interface HuggingFaceFileStat {
   path: string;
+  hfPath?: string | null;
   url: string;
   size: number | null;
+  fileKind: 'question_json' | 'entrance_json' | 'short_note' | 'video' | 'other';
   grade: number | null;
   subject: string | null;
+  unit_number: number | null;
+  part_number: number | null;
   total: number;
   practice: number;
   exam: number;
+  inDatabase: boolean;
+  dbContentId?: string | null;
+  dbTitle?: string | null;
+  onHuggingFace: boolean;
   status: 'ok' | 'error' | 'linked';
   error?: string | null;
+}
+
+export interface HuggingFaceUnitBreakdown {
+  key: string;
+  grade: number;
+  subject: string;
+  unit_number: number;
+  totalQuestions: number;
+  practiceCount: number;
+  examCount: number;
+  shortNotesCount: number;
+  videosCount: number;
+  dbLinkedCount: number;
+  hfUnlinkedCount: number;
 }
 
 export interface HuggingFaceOverview {
@@ -267,10 +312,16 @@ export interface HuggingFaceOverview {
   repoError?: string | null;
   totalFiles: number;
   totalJsonFiles: number;
+  linkedCount: number;
+  unlinkedCount: number;
   totalQuestions: number;
   practiceCount: number;
   examCount: number;
+  dbLinkedQuestions: number;
+  unlinkedQuestions: number;
   checkedAt: string;
   files: HuggingFaceFileStat[];
+  unitBreakdown: HuggingFaceUnitBreakdown[];
 }
+
 

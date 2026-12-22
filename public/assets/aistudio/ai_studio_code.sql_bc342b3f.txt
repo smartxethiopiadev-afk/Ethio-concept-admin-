@@ -1,0 +1,123 @@
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. STUDENTS (Auth, Single-Device Lock, Pending & Active Package Expiries)
+CREATE TABLE IF NOT EXISTS public.students (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  phone_number text UNIQUE NOT NULL,
+  full_name text NOT NULL,
+  grade integer NOT NULL DEFAULT 9 CHECK (grade BETWEEN 9 AND 12),
+  stream text NOT NULL DEFAULT 'General',
+  location text,
+  password_salt text NOT NULL DEFAULT '',
+  password_hash text NOT NULL DEFAULT '',
+  active_session_token text,
+  active_device_id text,
+  last_login_at timestamptz,
+  is_active boolean NOT NULL DEFAULT true,
+  is_admin boolean NOT NULL DEFAULT false,
+  unlocked_packages text[] NOT NULL DEFAULT '{}'::text[],
+  package_expiries jsonb NOT NULL DEFAULT '{}'::jsonb,
+  pending_packages jsonb NOT NULL DEFAULT '{}'::jsonb,
+  subscription_activated_at timestamptz,
+  subscription_expires_at timestamptz,
+  last_package_update timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 2. PAYMENT SUBMISSIONS (Telegram Receipt IDs & Duration Approvals)
+CREATE TABLE IF NOT EXISTS public.payment_submissions (
+  id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  user_phone text NOT NULL,
+  student_name text NOT NULL DEFAULT '',
+  grade integer NOT NULL DEFAULT 9,
+  package_type text NOT NULL,
+  duration_minutes integer NOT NULL DEFAULT 525600,
+  payment_method text NOT NULL DEFAULT 'telegram_receipt',
+  transaction_ref text NOT NULL DEFAULT '',
+  telegram_file_id text,
+  telegram_message_id bigint,
+  receipt_image_url text,
+  amount_paid numeric NOT NULL DEFAULT 0,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  submitted_at timestamptz NOT NULL DEFAULT now(),
+  verified_at timestamptz,
+  admin_notes text
+);
+
+-- 3. LEARNING CONTENTS (Hugging Face Links for Short Notes, Question JSONs, Entrance JSONs & Videos)
+CREATE TABLE IF NOT EXISTS public.learning_contents (
+  id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  content_type text NOT NULL DEFAULT 'video', -- 'short_note', 'question_json', 'entrance_json', 'video', 'motivation', 'how_to_start'
+  video_type text NOT NULL DEFAULT 'curriculum',
+  grade integer NOT NULL DEFAULT 9,
+  stream text NOT NULL DEFAULT 'General',
+  subject text NOT NULL DEFAULT '',
+  unit_number integer NOT NULL DEFAULT 1,
+  part_number integer NOT NULL DEFAULT 1,
+  title text NOT NULL,
+  description text,
+  summary text,
+  pdf_url text,
+  questions_url text,
+  file_url text,
+  video_url text,
+  play_link text,
+  download_url text,
+  youtube_video_id text,
+  thumbnail_url text,
+  cover_image_url text,
+  duration_text text DEFAULT '15 mins',
+  order_index integer NOT NULL DEFAULT 1,
+  is_active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 4. STUDENT PROGRESS (Practice Accuracy & Grade 12 Entrance Leaderboard)
+CREATE TABLE IF NOT EXISTS public.student_progress (
+  id text PRIMARY KEY,
+  record_type text NOT NULL DEFAULT 'progress',
+  student_phone text NOT NULL,
+  student_name text NOT NULL DEFAULT 'Student',
+  grade integer NOT NULL DEFAULT 9,
+  subject text NOT NULL DEFAULT 'General',
+  practice_questions_solved integer NOT NULL DEFAULT 0,
+  practice_accuracy integer NOT NULL DEFAULT 0,
+  exam_attempts integer NOT NULL DEFAULT 0,
+  exam_average_score integer NOT NULL DEFAULT 0,
+  exam_12_score integer NOT NULL DEFAULT 0,
+  exam_12_time_seconds integer NOT NULL DEFAULT 0,
+  exam_12_correct_count integer NOT NULL DEFAULT 0,
+  exam_12_total_questions integer NOT NULL DEFAULT 0,
+  exam_12_stream text DEFAULT 'Natural',
+  exam_12_updated_at timestamptz,
+  report text,
+  last_activity_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 5. FEEDBACK & QUESTION ERROR REPORTS
+CREATE TABLE IF NOT EXISTS public.feedback_reports (
+  id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  type text NOT NULL DEFAULT 'feedback',
+  category text,
+  grade text,
+  subject text,
+  unit_number integer,
+  question_id text,
+  stream text,
+  question_number integer,
+  question_excerpt text,
+  report_reason text,
+  title text,
+  description text,
+  message text,
+  author_phone text,
+  author_name text,
+  student_phone text,
+  student_name text,
+  status text NOT NULL DEFAULT 'pending',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
