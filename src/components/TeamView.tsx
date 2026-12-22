@@ -20,6 +20,7 @@ import type {
   AdminTab,
 } from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
+import {TelegramBotPanel} from './TelegramBotPanel';
 
 interface TeamResponse {
   storage: 'supabase' | 'memory';
@@ -1037,6 +1038,8 @@ export const TeamView: React.FC<TeamViewProps> = ({currentUser}) => {
           </form>
         )}
       </BottomSheetModal>
+
+      <TelegramBotPanel />
     </div>
   );
 };

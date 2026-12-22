@@ -52,6 +52,21 @@ import {
   normalizeEthPhoneKey,
   phoneMatchesQuery,
 } from '../src/lib/phone.ts';
+import {
+  PUBLIC_SUPPORT_TEAM_LABEL,
+  createTelegramInvite,
+  getBotToken,
+  handleTelegramWebhookUpdate,
+  listTelegramAdmins,
+  listTelegramInvites,
+  resolveBotUsername,
+  revokeTelegramAdmin,
+  revokeTelegramInvite,
+  setupTelegramWebhook,
+  verifyTelegramWebhookSecret,
+  type TelegramBotContext,
+  type TelegramBotRole,
+} from './telegramBot.ts';
 
 // Per-process random fallback only when zero server secrets exist
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -2608,7 +2623,7 @@ export function createApiApp() {
         payment.duration_minutes = Math.round(durationMinutes);
         payment.reviewed_at = new Date().toISOString();
         payment.rejection_reason = null;
-        payment.approved_by = adminLabel;
+        payment.approved_by = PUBLIC_SUPPORT_TEAM_LABEL;
         if (dupInfo?.isApprovedMatch && overrideReason) {
           payment.duplicate_override_reason = overrideReason;
         }
@@ -2698,13 +2713,9 @@ export function createApiApp() {
         }
 
         const roundedMinutes = Math.round(durationMinutes);
-        const notesParts = [
-          `Approved (${formatDurationHuman(roundedMinutes)}) via Admin Dashboard by ${adminLabel}`,
-        ];
-        if (dupInfo?.isApprovedMatch && overrideReason) {
-          notesParts.push(`[SUPER ADMIN OVERRIDE: ${overrideReason}]`);
-        }
-        const adminNotes = notesParts.join(' ');
+        // Student-facing mobile app notes stay strictly general ("Support Team") —
+        // never leak admin personal name, email, or Telegram ID to students.
+        const adminNotes = `Approved (${formatDurationHuman(roundedMinutes)}) by ${PUBLIC_SUPPORT_TEAM_LABEL}`;
 
         // 4. Match Cloudflare Worker (workers.js) 3-arg signature first, then fall back
         let rpcResult = await supabase.rpc('approve_payment_submission', {
@@ -2750,9 +2761,10 @@ export function createApiApp() {
           return;
         }
 
-        // 5. Persist optional anti-duplicate audit columns gracefully if schema has them
+        // 5. Persist generic student-facing label ("Support Team") + separate internal audit column
         const auditCandidates: Array<[string, unknown]> = [
-          ['approved_by', adminLabel],
+          ['approved_by', PUBLIC_SUPPORT_TEAM_LABEL],
+          ['reviewed_by_internal', adminLabel],
         ];
         if (computedHashes?.sha256) {
           auditCandidates.push(['receipt_sha256', computedHashes.sha256]);
@@ -2845,7 +2857,8 @@ export function createApiApp() {
 
         const actor = (req as AuthedRequest).adminUser;
         const adminLabel = actor?.fullName || actor?.email || 'Admin';
-        const fullReason = `${reason} (by ${adminLabel})`;
+        // Student-facing rejection reason NEVER exposes admin personal name, email, or Telegram ID.
+        const fullReason = reason;
 
         let rpcResult = await supabase.rpc('reject_payment_submission', {
           p_submission_id: id,
@@ -2861,6 +2874,18 @@ export function createApiApp() {
             submission_id: id,
             reason: fullReason,
           });
+        }
+
+        const internalRejectPatch = pickExistingColumns(
+          existingRes.data as Record<string, unknown>,
+          [['reviewed_by_internal', adminLabel]],
+          {}
+        );
+        if (!rpcResult.error && Object.keys(internalRejectPatch).length > 0) {
+          await supabase
+            .from('payment_submissions')
+            .update(internalRejectPatch)
+            .eq('id', id);
         }
 
         if (rpcResult.error) throw rpcResult.error;
@@ -2890,6 +2915,201 @@ export function createApiApp() {
       } catch (err) {
         const msg = formatServerError(err, 'Failed to reject payment.');
         res.status(502).json({error: msg});
+      }
+    }
+  );
+
+  // ------------------------------------------------------------------
+  // Telegram Admin Bot Webhook & One-Time Invite Management APIs
+  // ------------------------------------------------------------------
+  const telegramBotCtx: TelegramBotContext = {
+    getSupabase,
+    sampleStore,
+    normalizePaymentRow: (r) => normalizePaymentRow(r) as PaymentSubmission,
+    normalizeStudentRow: (r) => normalizeStudentRow(r),
+    findDuplicatePayment,
+    fetchReceiptBytesForHashing,
+    pickExistingColumns,
+    formatDurationHuman,
+    escapeHtml: escapeHtmlTg,
+  };
+
+  app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
+    const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
+    if (
+      !verifyTelegramWebhookSecret(
+        typeof secretHeader === 'string' ? secretHeader : undefined
+      )
+    ) {
+      res.status(401).json({error: 'Invalid Telegram webhook secret.'});
+      return;
+    }
+
+    const update = req.body;
+    if (!update || typeof update !== 'object') {
+      res.status(400).json({error: 'Invalid update payload.'});
+      return;
+    }
+
+    try {
+      await handleTelegramWebhookUpdate(
+        update as Record<string, unknown>,
+        telegramBotCtx
+      );
+      res.json({ok: true});
+    } catch (err) {
+      console.error('[telegram-bot]', err instanceof Error ? err.message : err);
+      // Respond 200 to prevent Telegram retry storms while logging server-side
+      res.json({ok: true});
+    }
+  });
+
+  app.get(
+    '/api/telegram/status',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (_req: Request, res: Response) => {
+      try {
+        const supabase = getSupabase();
+        const botConfigured = Boolean(getBotToken());
+        const webhookSecretSet = Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || '').trim());
+        const [adminsRes, invitesRes, botUsername] = await Promise.all([
+          listTelegramAdmins(supabase),
+          listTelegramInvites(supabase),
+          botConfigured ? resolveBotUsername() : Promise.resolve(null),
+        ]);
+        res.json({
+          botConfigured,
+          webhookSecretSet,
+          botUsername,
+          storage: adminsRes.storage,
+          needsSql: adminsRes.needsSql || invitesRes.needsSql,
+          admins: adminsRes.admins,
+          invites: invitesRes.invites,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to load Telegram bot status.'),
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/telegram/setup-webhook',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      if (!getBotToken()) {
+        res.status(400).json({error: 'TELEGRAM_BOT_TOKEN is not configured on the server.'});
+        return;
+      }
+      const reqProto =
+        (typeof req.headers['x-forwarded-proto'] === 'string' &&
+          req.headers['x-forwarded-proto'].split(',')[0].trim()) ||
+        req.protocol ||
+        'https';
+      const reqHost =
+        (typeof req.headers['x-forwarded-host'] === 'string' &&
+          req.headers['x-forwarded-host'].split(',')[0].trim()) ||
+        req.get('host') ||
+        '';
+      const envUrl = (process.env.APP_URL || '').trim();
+      const baseUrl =
+        envUrl && envUrl.startsWith('https://')
+          ? envUrl
+          : reqHost
+            ? `${reqProto}://${reqHost}`
+            : '';
+
+      if (!baseUrl.startsWith('https://')) {
+        res.status(400).json({
+          error: 'An HTTPS APP_URL is required to register the Telegram webhook.',
+        });
+        return;
+      }
+
+      const result = await setupTelegramWebhook(baseUrl);
+      if (!result.ok) {
+        res.status(502).json({
+          error: result.description || 'Failed to register Telegram webhook.',
+          webhookUrl: result.webhookUrl,
+        });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.post(
+    '/api/telegram/invites',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const role = String(req.body?.role || 'support_admin') as TelegramBotRole;
+      const label =
+        typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 80) : null;
+      if (!['super_admin', 'finance_admin', 'support_admin'].includes(role)) {
+        res.status(400).json({error: 'Invalid bot admin role.'});
+        return;
+      }
+      try {
+        const actor = (req as AuthedRequest).adminUser;
+        const created = await createTelegramInvite({
+          supabase: getSupabase(),
+          role,
+          label,
+          createdBy: actor?.fullName || actor?.email || 'Super Admin',
+        });
+        res.status(201).json(created);
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to create Telegram invite link.'),
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/telegram/invites/:id',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      try {
+        const ok = await revokeTelegramInvite(
+          getSupabase(),
+          String(req.params.id || '').trim()
+        );
+        res.json({ok});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to revoke invite.'),
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/telegram/admins/:telegramUserId',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      try {
+        const ok = await revokeTelegramAdmin(
+          getSupabase(),
+          String(req.params.telegramUserId || '').trim()
+        );
+        if (!ok) {
+          res.status(400).json({
+            error: 'Cannot revoke owner defined in TELEGRAM_ADMIN_CHAT_ID.',
+          });
+          return;
+        }
+        res.json({ok: true});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to revoke bot admin.'),
+        });
       }
     }
   );

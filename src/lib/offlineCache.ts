@@ -108,10 +108,11 @@ export function clearMemoryCacheOnly(): void {
 
 export function shouldCacheGetUrl(url: string): boolean {
   if (!url.startsWith('/api/')) return false;
-  // Never cache authentication endpoints, invite tokens, password forms, or receipt blobs
+  // Never cache authentication endpoints, invite tokens, telegram bot management, or receipt blobs
   if (
     url.startsWith('/api/auth/') ||
     url.startsWith('/api/invites') ||
+    url.startsWith('/api/telegram/') ||
     url.startsWith('/api/team/test-email') ||
     url.startsWith('/api/receipt-image') ||
     (url.startsWith('/api/playstore/reviews/') && url.endsWith('/reply'))
