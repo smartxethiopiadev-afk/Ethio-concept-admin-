@@ -146,9 +146,12 @@ export default function App() {
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const prevOnlineRef = useRef<boolean>(isOnline);
 
-  // Auto-open Install App modal right when the website loads (unless already installed, dismissed this visit, or accepting an invite)
+  // Auto-open Install App modal right when the website loads (unless already installed, inside APK, dismissed this visit, or accepting an invite)
   useEffect(() => {
-    if (isInstalled || installDismissed || inviteToken) return;
+    const isNativeApk =
+      typeof navigator !== 'undefined' &&
+      /EthioConceptAdminAPK/i.test(navigator.userAgent || '');
+    if (isInstalled || isNativeApk || installDismissed || inviteToken) return;
     const timer = setTimeout(() => {
       setInstallModalOpen(true);
     }, 300);
@@ -652,17 +655,17 @@ export default function App() {
               onClick={togglePhoneMode}
               title={phoneMode ? 'Switch to Desktop view' : 'Use as a Phone (App Mode)'}
               aria-label={phoneMode ? 'Switch to Desktop view' : 'Switch to Phone mode'}
-              className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+              className="hidden sm:inline-flex items-center gap-1.5 min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
             >
               {phoneMode ? (
                 <>
                   <Monitor className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Desktop</span>
+                  <span>Desktop</span>
                 </>
               ) : (
                 <>
                   <Smartphone className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Phone Mode</span>
+                  <span>Phone Mode</span>
                 </>
               )}
             </button>
@@ -684,41 +687,13 @@ export default function App() {
         </div>
       </header>
 
-      {/* Mobile/Tablet Non-Sticky Scrollable Quick Menu (Standard Mode only) */}
-      {!phoneMode && (
-        <nav
-          aria-label="Mobile section links"
-          className="lg:hidden bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 overflow-x-auto no-scrollbar"
-        >
-          <div className="flex items-center gap-1 min-w-max py-1.5">
-            {visibleNavItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleNavigate(item.id)}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                    active
-                      ? 'bg-emerald-600/10 text-emerald-700 dark:text-emerald-400'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {item.shortLabel}
-                </button>
-              );
-            })}
-          </div>
-        </nav>
-      )}
-
       {/* Main Content */}
       <main
         ref={mainScrollRef}
         className={
           phoneMode
             ? 'flex-1 min-h-0 overflow-y-auto overscroll-contain w-full px-4 py-4 pb-6 space-y-4'
-            : 'flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5'
+            : 'flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 lg:pb-8 space-y-4 sm:space-y-5'
         }
       >
         {authStatus.demoMode && (
@@ -820,13 +795,16 @@ export default function App() {
         </div>
       </main>
 
-      {/* Native Mobile App Bottom Tab Bar (Pinned flush at bottom in Phone Mode) */}
-      {phoneMode && (
-        <nav
-          aria-label="Mobile app navigation"
-          className="shrink-0 z-40 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-lg border-t border-slate-200/90 dark:border-slate-800 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]"
-        >
-          <div className="grid grid-cols-5 h-[68px] px-1">
+      {/* Native Mobile App Bottom Tab Bar (Always shown on phones/APK and in Phone Mode) */}
+      <nav
+        aria-label="Mobile app navigation"
+        className={`${
+          phoneMode
+            ? 'shrink-0 z-40'
+            : 'lg:hidden fixed bottom-0 left-0 right-0 z-40'
+        } pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-lg border-t border-slate-200/90 dark:border-slate-800 shadow-[0_-4px_20px_rgba(15,23,42,0.06)]`}
+      >
+        <div className="grid grid-cols-5 h-[68px] px-1">
             {phoneBottomItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -874,9 +852,8 @@ export default function App() {
               </span>
               <span className="leading-none">More</span>
             </button>
-          </div>
-        </nav>
-      )}
+        </div>
+      </nav>
 
       {/* Full Navigation Drawer */}
       {menuOpen && (
@@ -982,7 +959,7 @@ export default function App() {
         <div
           role="status"
           className={`fixed ${
-            phoneMode ? 'bottom-20 left-3 right-3' : 'bottom-4 left-4 right-4 sm:left-auto sm:right-4'
+            phoneMode ? 'bottom-20 left-3 right-3' : 'bottom-20 lg:bottom-4 left-4 right-4 sm:left-auto sm:right-4'
           } z-50 flex items-center gap-2.5 rounded-xl bg-amber-600 text-white px-4 py-2.5 text-xs font-medium shadow-lg`}
         >
           <WifiOff className="w-4 h-4 shrink-0" />

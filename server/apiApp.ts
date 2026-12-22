@@ -3328,6 +3328,178 @@ export function createApiApp() {
     }
   });
 
+  app.post(
+    '/api/students',
+    requireAdminAuth,
+    requireModuleAccess('students'),
+    async (req: Request, res: Response) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const fullName =
+        typeof body.full_name === 'string'
+          ? body.full_name.trim()
+          : typeof body.fullName === 'string'
+            ? body.fullName.trim()
+            : '';
+      const rawPhone =
+        typeof body.phone_number === 'string'
+          ? body.phone_number.trim()
+          : typeof body.phone === 'string'
+            ? body.phone.trim()
+            : '';
+      const phoneKey = normalizeEthPhoneKey(rawPhone);
+      const gradeRaw = Number(body.grade);
+      const grade = [9, 10, 11, 12].includes(gradeRaw) ? gradeRaw : 12;
+      const streamRaw =
+        typeof body.stream === 'string' ? body.stream.trim() : 'General';
+      const stream = /^nat/i.test(streamRaw)
+        ? 'Natural'
+        : /^soc/i.test(streamRaw)
+          ? 'Social'
+          : 'General';
+      const pkgMinutes = Number(body.package_minutes || body.packageMinutes || 0);
+      const suppliedPassword =
+        typeof body.password === 'string' ? body.password.trim() : '';
+
+      if (fullName.length < 2 || fullName.length > 120) {
+        res.status(400).json({error: 'Full name must be at least 2 characters.'});
+        return;
+      }
+      if (!phoneKey || phoneKey.length < 9) {
+        res
+          .status(400)
+          .json({error: 'Enter a valid Ethiopian phone number (09... / +2519... / 07...).'});
+        return;
+      }
+
+      const generated = suppliedPassword.length === 0;
+      const plainPassword = generated
+        ? `EC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`
+        : suppliedPassword;
+
+      if (plainPassword.length < 6 || plainPassword.length > 128) {
+        res.status(400).json({
+          error: 'Password must be between 6 and 128 characters.',
+        });
+        return;
+      }
+
+      const canonicalPhone = rawPhone.startsWith('+')
+        ? rawPhone.replace(/\s+/g, '')
+        : `0${phoneKey}`;
+      const expiresAt =
+        Number.isFinite(pkgMinutes) && pkgMinutes > 0
+          ? new Date(Date.now() + pkgMinutes * 60 * 1000).toISOString()
+          : null;
+      const {salt, hash} = hashPassword(plainPassword);
+      const formattedScrypt = `scrypt$${salt}$${hash}`;
+      const nowIso = new Date().toISOString();
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const dup = sampleStore.students.find(
+          (s) => normalizeEthPhoneKey(s.phone_number) === phoneKey
+        );
+        if (dup) {
+          res.status(409).json({
+            error: `A student with this phone number already exists (${dup.full_name}).`,
+          });
+          return;
+        }
+        const created = {
+          id: `stu-${crypto.randomBytes(6).toString('hex')}`,
+          full_name: fullName,
+          phone_number: canonicalPhone,
+          grade,
+          stream,
+          is_active: true,
+          active_device_id: null,
+          active_session_token: null,
+          package_expires_at: expiresAt,
+          pending_packages: [],
+          created_at: nowIso,
+        };
+        sampleStore.students.unshift(created);
+        res.status(201).json({
+          ok: true,
+          demoMode: true,
+          student: normalizeStudentRow(created as unknown as Record<string, unknown>),
+          temporaryPassword: generated ? plainPassword : null,
+        });
+        return;
+      }
+
+      try {
+        // Check for existing duplicate phone across formats (09... / +2519... / 07...)
+        const existingRes = await supabase
+          .from('students')
+          .select('*')
+          .limit(500);
+        if (existingRes.error) throw existingRes.error;
+        const rows = (existingRes.data || []) as Record<string, unknown>[];
+        const dupRow = rows.find((r) => {
+          const p = String(r.phone_number ?? r.phone ?? '');
+          return p && normalizeEthPhoneKey(p) === phoneKey;
+        });
+        if (dupRow) {
+          const dupName = String(dupRow.full_name ?? dupRow.name ?? 'Existing student');
+          res.status(409).json({
+            error: `A student with this phone number already exists (${dupName}).`,
+          });
+          return;
+        }
+
+        const sampleRow = rows[0] || null;
+        const payload = pickExistingColumns(
+          sampleRow,
+          [
+            ['full_name', fullName],
+            ['name', fullName],
+            ['phone_number', canonicalPhone],
+            ['phone', canonicalPhone],
+            ['grade', grade],
+            ['stream', stream],
+            ['is_active', true],
+            ['package_expires_at', expiresAt],
+            ['password_salt', sampleRow && 'password_salt' in sampleRow ? salt : undefined],
+            [
+              'password_hash',
+              sampleRow && 'password_salt' in sampleRow ? hash : formattedScrypt,
+            ],
+            ['hashed_password', formattedScrypt],
+            ['password', formattedScrypt],
+            ['created_at', nowIso],
+          ].filter(([, v]) => v !== undefined) as Array<[string, unknown]>,
+          {
+            full_name: fullName,
+            phone_number: canonicalPhone,
+            grade,
+            stream,
+            is_active: true,
+            package_expires_at: expiresAt,
+            created_at: nowIso,
+          }
+        );
+
+        const inserted = await supabase
+          .from('students')
+          .insert(payload)
+          .select('*')
+          .single();
+        if (inserted.error) throw inserted.error;
+
+        res.status(201).json({
+          ok: true,
+          demoMode: false,
+          student: normalizeStudentRow(inserted.data as Record<string, unknown>),
+          temporaryPassword: generated ? plainPassword : null,
+        });
+      } catch (err) {
+        const msg = formatServerError(err, 'Failed to register student.');
+        res.status(502).json({error: msg});
+      }
+    }
+  );
+
   app.get(
     '/api/students/:id/payments',
     requireAdminAuth,

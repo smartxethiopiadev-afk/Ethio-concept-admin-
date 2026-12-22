@@ -355,6 +355,7 @@ jobs:
                   s.setLoadWithOverviewMode(true);
                   s.setUseWideViewPort(true);
                   s.setSupportMultipleWindows(false);
+                  s.setUserAgentString(s.getUserAgentString() + " EthioConceptAdminAPK/1.0");
 
                   CookieManager.getInstance().setAcceptCookie(true);
                   CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false);

@@ -15,16 +15,25 @@ import {
   BookOpen,
   Clock,
   CreditCard,
+  Download,
   RefreshCw,
   Users,
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
 import {formatEtb, formatRelativeTime, isOverdue12h} from '../lib/format';
 import {TOTAL_UNITS_PER_SUBJECT, normalizeSubjectName} from '../lib/curriculum';
+import {
+  ENTRANCE_EXAM_SAMPLES,
+  PRACTICE_QUIZ_SAMPLES,
+  downloadQuestionsAsCsv,
+  downloadQuestionsAsExcel,
+  downloadQuestionsAsJson,
+} from '../lib/questionIO';
 import type {
   AdminTab,
   DailyTrendPoint,
   DashboardStats,
+  HuggingFaceOverview,
   LearningContent,
   PaymentSubmission,
 } from '../types/admin';
@@ -50,6 +59,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
   const [error, setError] = useState<string | null>(null);
   const [chartMetric, setChartMetric] = useState<'revenue' | 'signups'>('revenue');
   const [contentItems, setContentItems] = useState<LearningContent[]>([]);
+  const [hfStats, setHfStats] = useState<HuggingFaceOverview | null>(null);
 
   const loadStats = useCallback(async () => {
     setLoading(true);
@@ -73,6 +83,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
       })
       .catch(() => {
         // Gracefully ignore if role lacks contents access
+      });
+
+    apiRequest<HuggingFaceOverview>('/api/huggingface/overview')
+      .then((res) => {
+        if (res && typeof res.totalQuestions === 'number') {
+          setHfStats(res);
+        }
+      })
+      .catch(() => {
+        // Gracefully ignore if HF overview is unavailable
       });
   }, []);
 
@@ -446,23 +466,80 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800 mt-2">
                 {[
+                  {
+                    label: 'Total Questions (Live)',
+                    val: hfStats
+                      ? `${hfStats.totalQuestions.toLocaleString()} (${hfStats.practiceCount}P/${hfStats.examCount}E)`
+                      : '—',
+                    highlight: true,
+                  },
                   {label: 'Short Note PDFs', val: stats.contentCounts.short_note},
-                  {label: 'Question Units', val: stats.contentCounts.question_json},
+                  {label: 'Question Packs', val: stats.contentCounts.question_json},
                   {label: 'Entrance Exams', val: stats.contentCounts.entrance_json},
                   {label: 'Video Lessons', val: stats.contentCounts.video},
                 ].map((row) => (
                   <div
                     key={row.label}
-                    className="py-2.5 flex items-center justify-between text-sm"
+                    className="py-2 flex items-center justify-between gap-2 text-sm"
                   >
                     <span className="text-slate-600 dark:text-slate-400">
                       {row.label}
                     </span>
-                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                    <span
+                      className={`font-mono font-semibold tabular-nums ${
+                        'highlight' in row && row.highlight
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
                       {row.val}
                     </span>
                   </div>
                 ))}
+              </div>
+              <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2">
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Sample Question Templates</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadQuestionsAsJson(
+                        [...ENTRANCE_EXAM_SAMPLES, ...PRACTICE_QUIZ_SAMPLES],
+                        'ethio-sample-questions.json'
+                      )
+                    }
+                    className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadQuestionsAsExcel(
+                        [...ENTRANCE_EXAM_SAMPLES, ...PRACTICE_QUIZ_SAMPLES],
+                        'ethio-sample-questions.xlsx'
+                      )
+                    }
+                    className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Excel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadQuestionsAsCsv(
+                        [...ENTRANCE_EXAM_SAMPLES, ...PRACTICE_QUIZ_SAMPLES],
+                        'ethio-sample-questions.csv'
+                      )
+                    }
+                    className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    CSV
+                  </button>
+                </div>
               </div>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-2">
