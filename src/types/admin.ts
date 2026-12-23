@@ -331,6 +331,18 @@ export interface GradeQuestionSummary {
   exam: number;
   packsCount: number;
   subjectsCount: number;
+  coveredUnits?: number;
+}
+
+export interface QuestionUnitStat {
+  grade: number;
+  subject: string;
+  unit: number;
+  total: number;
+  practice: number;
+  exam: number;
+  quiz: number;
+  packsCount: number;
 }
 
 export interface HuggingFaceFileStat {

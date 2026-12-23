@@ -26,12 +26,15 @@ import {
 import {apiRequest} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
+  OFFICIAL_CURRICULUM_SUBJECTS,
   STREAM_OPTIONS,
   formatStreamLabel,
   getCurriculumUnits,
   getCurriculumUnitTitle,
+  getOfficialGradeUnitCount,
   getSubjectsForGrade,
   getUnitNumbersFor,
+  matchesStreamFilter,
   normalizeSubjectName,
 } from '../lib/curriculum';
 import {
@@ -51,6 +54,7 @@ import type {
   HuggingFaceOverview,
   QuestionItem,
   QuestionPackSummary,
+  QuestionUnitStat,
 } from '../types/admin';
 import {BottomSheetModal} from './BottomSheetModal';
 
@@ -64,6 +68,21 @@ interface OverallQuestionCounts {
   exam: number;
   packsCount: number;
   subjectsCount: number;
+  failedPacksCount?: number;
+  expectedTotal?: number;
+}
+
+interface QuestionDiagnostics {
+  failedPacksCount: number;
+  failedPacks: Array<{
+    id: string;
+    title: string;
+    grade: number;
+    subject: string;
+    unit_number: number;
+    error?: string | null;
+  }>;
+  dbTableCount?: number;
 }
 
 interface QuestionsResponse {
@@ -73,7 +92,9 @@ interface QuestionsResponse {
   repo?: string;
   packs?: QuestionPackSummary[];
   gradeBreakdown?: GradeQuestionSummary[];
+  unitBreakdown?: QuestionUnitStat[];
   overallCounts?: OverallQuestionCounts;
+  diagnostics?: QuestionDiagnostics;
   filteredTotal?: number;
   items: QuestionItem[];
 }
@@ -111,7 +132,7 @@ interface HfPushResponse {
 
 type WorkspaceTab = 'bank' | 'huggingface' | 'io';
 
-const PAGE_SIZE = 50;
+const CHUNK_FETCH_SIZE = 2000;
 
 const EMPTY_FORM = {
   content_id: '',
@@ -141,15 +162,19 @@ function formatFileBytes(bytes: number | null): string {
 export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [subTab, setSubTab] = useState<WorkspaceTab>('bank');
 
-  // Question bank state (backed by learning_contents + Hugging Face JSON packs)
-  const [questions, setQuestions] = useState<QuestionItem[]>([]);
+  // Question bank state (all real questions loaded from learning_contents + Hugging Face JSON packs + Supabase)
+  const [allQuestions, setAllQuestions] = useState<QuestionItem[]>([]);
   const [packs, setPacks] = useState<QuestionPackSummary[]>([]);
   const [gradeBreakdown, setGradeBreakdown] = useState<GradeQuestionSummary[]>([]);
+  const [unitBreakdown, setUnitBreakdown] = useState<QuestionUnitStat[]>([]);
   const [overallCounts, setOverallCounts] = useState<OverallQuestionCounts | null>(null);
-  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [diagnostics, setDiagnostics] = useState<QuestionDiagnostics | null>(null);
   const [hasWriteToken, setHasWriteToken] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingProgress, setLoadingProgress] = useState<{loaded: number; total: number} | null>(
+    null
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -162,7 +187,15 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [unitFilter, setUnitFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [streamFilter, setStreamFilter] = useState('all');
+  const [pageSize, setPageSize] = useState<number | 'all'>(100);
   const [page, setPage] = useState(1);
+
+  // Subject-by-Unit Matrix UI state
+  const [unitMatrixOpen, setUnitMatrixOpen] = useState(true);
+  const [unitCoverageFilter, setUnitCoverageFilter] = useState<
+    'all' | 'remaining' | 'covered'
+  >('all');
+  const [expandedSubjects, setExpandedSubjects] = useState<Record<string, boolean>>({});
 
   // Expanded preview + reader modal + inline delete confirm
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -196,6 +229,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
   // Import / Export state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
   const [dragActive, setDragActive] = useState(false);
   const [importFileName, setImportFileName] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<ParsedImportResult | null>(null);
@@ -207,87 +241,84 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   useEffect(() => {
     const t = setTimeout(() => {
       setDebouncedSearch(searchQuery.trim());
-    }, 220);
+    }, 180);
     return () => clearTimeout(t);
   }, [searchQuery]);
 
-  const buildFilterParams = useCallback(() => {
-    const qs = new URLSearchParams();
-    if (packFilter !== 'all') qs.set('content_id', packFilter);
-    if (gradeFilter !== 'all') qs.set('grade', gradeFilter);
-    if (subjectFilter !== 'all') qs.set('subject', subjectFilter);
-    if (unitFilter !== 'all') qs.set('unit', unitFilter);
-    if (categoryFilter !== 'all') qs.set('category', categoryFilter);
-    if (streamFilter !== 'all') qs.set('stream', streamFilter);
-    if (debouncedSearch) qs.set('q', debouncedSearch);
-    return qs;
-  }, [
-    packFilter,
-    gradeFilter,
-    subjectFilter,
-    unitFilter,
-    categoryFilter,
-    streamFilter,
-    debouncedSearch,
-  ]);
+  // Fetches ALL real questions in one seamless multi-chunk pass (using server HF cache)
+  const loadQuestions = useCallback(async (refresh = false) => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setError(null);
+    setLoadingProgress(null);
 
-  const loadQuestions = useCallback(
-    async (refresh = false) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const qs = buildFilterParams();
-        qs.set('limit', String(PAGE_SIZE));
-        qs.set('offset', String((page - 1) * PAGE_SIZE));
-        if (refresh) qs.set('refresh', 'true');
-        const res = await apiRequest<QuestionsResponse>(
-          `/api/questions?${qs.toString()}`
+    try {
+      const qs = new URLSearchParams();
+      qs.set('limit', String(CHUNK_FETCH_SIZE));
+      qs.set('offset', '0');
+      if (refresh) qs.set('refresh', 'true');
+
+      const firstRes = await apiRequest<QuestionsResponse>(
+        `/api/questions?${qs.toString()}`
+      );
+      if (loadSeqRef.current !== seq) return;
+
+      const totalAvail = firstRes.filteredTotal ?? (firstRes.items || []).length;
+      const collected: QuestionItem[] = [...(firstRes.items || [])];
+
+      setPacks(firstRes.packs || []);
+      setGradeBreakdown(firstRes.gradeBreakdown || []);
+      setUnitBreakdown(firstRes.unitBreakdown || []);
+      setOverallCounts(firstRes.overallCounts || null);
+      setDiagnostics(firstRes.diagnostics || null);
+      setHasWriteToken(firstRes.hasWriteToken !== false);
+      setDemoMode(Boolean(firstRes.demoMode));
+      setAllQuestions(collected);
+
+      let offset = collected.length;
+      while (
+        collected.length < totalAvail &&
+        offset < 30000 &&
+        loadSeqRef.current === seq
+      ) {
+        setLoadingProgress({loaded: collected.length, total: totalAvail});
+        const nextQs = new URLSearchParams();
+        nextQs.set('limit', String(CHUNK_FETCH_SIZE));
+        nextQs.set('offset', String(offset));
+        const nextRes = await apiRequest<QuestionsResponse>(
+          `/api/questions?${nextQs.toString()}`
         );
-        setQuestions(res.items || []);
-        setPacks(res.packs || []);
-        setGradeBreakdown(res.gradeBreakdown || []);
-        setOverallCounts(res.overallCounts || null);
-        setFilteredTotal(res.filteredTotal ?? (res.items || []).length);
-        setHasWriteToken(res.hasWriteToken !== false);
-        setDemoMode(Boolean(res.demoMode));
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to load questions from learning_contents.'
-        );
-      } finally {
+        if (loadSeqRef.current !== seq) return;
+        const batch = nextRes.items || [];
+        if (batch.length === 0) break;
+        collected.push(...batch);
+        offset += batch.length;
+        setAllQuestions([...collected]);
+        if (batch.length < CHUNK_FETCH_SIZE) break;
+      }
+      setLoadingProgress(null);
+    } catch (err) {
+      if (loadSeqRef.current !== seq) return;
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to load questions from learning_contents.'
+      );
+    } finally {
+      if (loadSeqRef.current === seq) {
         setLoading(false);
+        setLoadingProgress(null);
       }
-    },
-    [buildFilterParams, page]
-  );
-
-  const fetchAllFilteredQuestions = useCallback(async (): Promise<QuestionItem[]> => {
-    const all: QuestionItem[] = [];
-    let offset = 0;
-    const chunkSize = 2000;
-    while (true) {
-      const qs = buildFilterParams();
-      qs.set('limit', String(chunkSize));
-      qs.set('offset', String(offset));
-      const res = await apiRequest<QuestionsResponse>(`/api/questions?${qs.toString()}`);
-      const batch = res.items || [];
-      all.push(...batch);
-      const totalAvail = res.filteredTotal ?? all.length;
-      if (batch.length < chunkSize || all.length >= totalAvail || all.length >= 25000) {
-        break;
-      }
-      offset += chunkSize;
     }
-    return all;
-  }, [buildFilterParams]);
+  }, []);
 
-  const loadHfOverview = useCallback(async () => {
+  const loadHfOverview = useCallback(async (refresh = false) => {
     setHfLoading(true);
     setHfError(null);
     try {
-      const res = await apiRequest<HuggingFaceOverview>('/api/huggingface/overview');
+      const res = await apiRequest<HuggingFaceOverview>(
+        refresh ? '/api/huggingface/overview?refresh=true' : '/api/huggingface/overview'
+      );
       setHfOverview(res);
     } catch (err) {
       setHfError(
@@ -300,11 +331,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
   useEffect(() => {
     loadQuestions();
-  }, [loadQuestions]);
-
-  useEffect(() => {
     loadHfOverview();
-  }, [loadHfOverview]);
+  }, [loadQuestions, loadHfOverview]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -312,6 +340,64 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       setNotice((prev) => (prev === msg ? null : prev));
     }, 5500);
   }, []);
+
+  // Instant client-side filtering across ALL loaded questions
+  const filteredQuestions = useMemo(() => {
+    const qLower = debouncedSearch.toLowerCase();
+    return allQuestions.filter((item) => {
+      if (packFilter !== 'all' && item.content_id !== packFilter) return false;
+      if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) return false;
+      if (subjectFilter !== 'all') {
+        const normSub = (normalizeSubjectName(item.subject) || item.subject).toLowerCase();
+        if (normSub !== subjectFilter.toLowerCase()) return false;
+      }
+      if (unitFilter !== 'all' && String(item.unit) !== unitFilter) return false;
+      if (
+        categoryFilter !== 'all' &&
+        item.category.toLowerCase() !== categoryFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (streamFilter !== 'all' && !matchesStreamFilter(item.stream, streamFilter)) {
+        return false;
+      }
+      if (!qLower) return true;
+      return `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`
+        .toLowerCase()
+        .includes(qLower);
+    });
+  }, [
+    allQuestions,
+    packFilter,
+    gradeFilter,
+    subjectFilter,
+    unitFilter,
+    categoryFilter,
+    streamFilter,
+    debouncedSearch,
+  ]);
+
+  const filteredTotal = filteredQuestions.length;
+
+  const effectivePageSize = pageSize === 'all' ? Math.max(1, filteredTotal) : pageSize;
+  const totalPages =
+    pageSize === 'all' ? 1 : Math.max(1, Math.ceil(filteredTotal / effectivePageSize));
+  const safePage = Math.min(page, totalPages);
+  const pageStart = filteredTotal === 0 ? 0 : (safePage - 1) * effectivePageSize + 1;
+  const pageEnd =
+    pageSize === 'all'
+      ? filteredTotal
+      : Math.min(filteredTotal, safePage * effectivePageSize);
+
+  const questions = useMemo(() => {
+    if (pageSize === 'all') return filteredQuestions;
+    const startIdx = (safePage - 1) * effectivePageSize;
+    return filteredQuestions.slice(startIdx, startIdx + effectivePageSize);
+  }, [filteredQuestions, pageSize, safePage, effectivePageSize]);
+
+  const fetchAllFilteredQuestions = useCallback(async (): Promise<QuestionItem[]> => {
+    return filteredQuestions;
+  }, [filteredQuestions]);
 
   const visiblePacks = useMemo(() => {
     return packs.filter((p) => {
@@ -338,25 +424,30 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       const normalized = normalizeSubjectName(p.subject);
       if (normalized) set.add(normalized);
     }
+    for (const q of allQuestions) {
+      if (gradeFilter !== 'all' && String(q.grade) !== gradeFilter) continue;
+      const normalized = normalizeSubjectName(q.subject);
+      if (normalized) set.add(normalized);
+    }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [packs, gradeFilter]);
+  }, [packs, allQuestions, gradeFilter]);
 
   const availableUnits = useMemo(() => {
     const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
     const set = new Set<number>(getUnitNumbersFor(subjectFilter, gNum));
-    for (const p of packs) {
-      if (gradeFilter !== 'all' && String(p.grade) !== gradeFilter) continue;
+    for (const q of allQuestions) {
+      if (gradeFilter !== 'all' && String(q.grade) !== gradeFilter) continue;
       if (
         subjectFilter !== 'all' &&
-        (normalizeSubjectName(p.subject) || p.subject).toLowerCase() !==
+        (normalizeSubjectName(q.subject) || q.subject).toLowerCase() !==
           subjectFilter.toLowerCase()
       ) {
         continue;
       }
-      if (Number.isFinite(p.unit_number) && p.unit_number >= 1) set.add(p.unit_number);
+      if (Number.isFinite(q.unit) && q.unit >= 1) set.add(q.unit);
     }
     return Array.from(set).sort((a, b) => a - b);
-  }, [packs, gradeFilter, subjectFilter]);
+  }, [allQuestions, gradeFilter, subjectFilter]);
 
   const selectedUnitCatalog = useMemo(() => {
     if (gradeFilter === 'all' || subjectFilter === 'all') return [];
@@ -392,42 +483,215 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   }, [previewQuestion, previewIndex, questions]);
 
   const summaryCounts = useMemo<OverallQuestionCounts>(() => {
-    if (overallCounts) return overallCounts;
-    let exam = 0;
-    let practice = 0;
-    const subSet = new Set<string>();
-    for (const p of packs) {
-      exam += p.exam;
-      practice += p.practice;
-      if (p.subject) subSet.add(normalizeSubjectName(p.subject) || p.subject);
+    if (allQuestions.length > 0) {
+      let exam = 0;
+      let practice = 0;
+      const subSet = new Set<string>();
+      for (const q of allQuestions) {
+        if (q.category === 'exam') exam += 1;
+        else practice += 1;
+        const norm = normalizeSubjectName(q.subject) || q.subject;
+        if (norm) subSet.add(norm);
+      }
+      return {
+        total: Math.max(allQuestions.length, overallCounts?.total ?? 0),
+        exam,
+        practice,
+        packsCount: packs.length || overallCounts?.packsCount || 0,
+        subjectsCount: subSet.size || overallCounts?.subjectsCount || 0,
+        failedPacksCount: overallCounts?.failedPacksCount,
+        expectedTotal: overallCounts?.expectedTotal,
+      };
     }
+    if (overallCounts) return overallCounts;
     return {
-      total: exam + practice || questions.length,
-      exam,
-      practice,
+      total: 0,
+      exam: 0,
+      practice: 0,
       packsCount: packs.length,
-      subjectsCount: subSet.size || subjects.length,
+      subjectsCount: subjects.length,
     };
-  }, [overallCounts, packs, questions.length, subjects.length]);
+  }, [allQuestions, overallCounts, packs.length, subjects.length]);
 
   const resolvedGradeBreakdown = useMemo<GradeQuestionSummary[]>(() => {
+    if (allQuestions.length > 0) {
+      return [9, 10, 11, 12].map((g) => {
+        const gq = allQuestions.filter((q) => q.grade === g);
+        const gp = packs.filter((p) => p.grade === g);
+        const subs = new Set<string>();
+        const units = new Set<string>();
+        let exam = 0;
+        let practice = 0;
+        for (const q of gq) {
+          if (q.category === 'exam') exam += 1;
+          else practice += 1;
+          const s = normalizeSubjectName(q.subject) || q.subject || 'General';
+          if (s) subs.add(s);
+          units.add(`${s.toLowerCase()}|${q.unit || 1}`);
+        }
+        return {
+          grade: g,
+          total: gq.length,
+          practice,
+          exam,
+          packsCount: gp.length,
+          subjectsCount: subs.size,
+          coveredUnits: units.size,
+        };
+      });
+    }
     if (gradeBreakdown.length > 0) return gradeBreakdown;
-    return [9, 10, 11, 12].map((g) => {
-      const gp = packs.filter((p) => p.grade === g);
+    return [9, 10, 11, 12].map((g) => ({
+      grade: g,
+      total: 0,
+      practice: 0,
+      exam: 0,
+      packsCount: 0,
+      subjectsCount: 0,
+      coveredUnits: 0,
+    }));
+  }, [allQuestions, gradeBreakdown, packs]);
+
+  // Build exact Grade -> Subject -> Unit + Remaining Units map from real loaded questions (or server unitBreakdown while streaming)
+  const gradeSubjectUnitTree = useMemo(() => {
+    const unitStatMap = new Map<
+      string,
+      {total: number; practice: number; exam: number; quiz: number}
+    >();
+
+    if (allQuestions.length > 0) {
+      for (const q of allQuestions) {
+        const sub = (normalizeSubjectName(q.subject) || q.subject || 'General').trim();
+        const u = Math.max(1, Number(q.unit) || 1);
+        const key = `${q.grade}|${sub.toLowerCase()}|${u}`;
+        const cur = unitStatMap.get(key) || {total: 0, practice: 0, exam: 0, quiz: 0};
+        cur.total += 1;
+        if (q.category === 'exam') cur.exam += 1;
+        else if (q.category === 'quiz') cur.quiz += 1;
+        else cur.practice += 1;
+        unitStatMap.set(key, cur);
+      }
+    } else {
+      for (const ub of unitBreakdown) {
+        const sub = (normalizeSubjectName(ub.subject) || ub.subject || 'General').trim();
+        const key = `${ub.grade}|${sub.toLowerCase()}|${ub.unit}`;
+        const cur = unitStatMap.get(key) || {total: 0, practice: 0, exam: 0, quiz: 0};
+        cur.total += ub.total;
+        cur.practice += ub.practice;
+        cur.exam += ub.exam;
+        cur.quiz += ub.quiz;
+        unitStatMap.set(key, cur);
+      }
+    }
+
+    const gradesToShow =
+      gradeFilter === 'all' ? [9, 10, 11, 12] : [Number(gradeFilter)];
+
+    return gradesToShow.map((g) => {
+      const subjectSet = new Set<string>(getSubjectsForGrade(g));
+      for (const q of allQuestions) {
+        if (q.grade !== g) continue;
+        const s = normalizeSubjectName(q.subject) || q.subject;
+        if (s) subjectSet.add(s);
+      }
+      for (const p of packs) {
+        if (p.grade !== g) continue;
+        const s = normalizeSubjectName(p.subject) || p.subject;
+        if (s) subjectSet.add(s);
+      }
+      if (subjectFilter !== 'all') {
+        const wanted = subjectFilter.toLowerCase();
+        for (const s of Array.from(subjectSet)) {
+          if (s.toLowerCase() !== wanted) subjectSet.delete(s);
+        }
+      }
+
+      const subjectList = Array.from(subjectSet)
+        .sort((a, b) => a.localeCompare(b))
+        .map((sub) => {
+          const officialUnits = getCurriculumUnits(sub, g);
+          const unitNums = new Set<number>(officialUnits.map((u) => u.unitNumber));
+          // Also include any extra unit numbers found in live data (e.g. Amharic / Aptitude / Entrance)
+          for (const key of unitStatMap.keys()) {
+            const [kg, ks, ku] = key.split('|');
+            if (Number(kg) === g && ks === sub.toLowerCase()) {
+              unitNums.add(Number(ku));
+            }
+          }
+          if (unitNums.size === 0) {
+            unitNums.add(1);
+          }
+
+          const units = Array.from(unitNums)
+            .sort((a, b) => a - b)
+            .map((unitNum) => {
+              const def = officialUnits.find((u) => u.unitNumber === unitNum);
+              const stats = unitStatMap.get(`${g}|${sub.toLowerCase()}|${unitNum}`) || {
+                total: 0,
+                practice: 0,
+                exam: 0,
+                quiz: 0,
+              };
+              const fullTitle = def?.enUnit || `Unit ${unitNum}`;
+              const shortTitle = fullTitle.replace(/^Unit\s+\d+:\s*/i, '');
+              return {
+                unitNumber: unitNum,
+                fullTitle,
+                shortTitle: shortTitle !== fullTitle ? shortTitle : '',
+                ...stats,
+              };
+            });
+
+          const totalQ = units.reduce((s, u) => s + u.total, 0);
+          const practiceQ = units.reduce((s, u) => s + u.practice + u.quiz, 0);
+          const examQ = units.reduce((s, u) => s + u.exam, 0);
+          const coveredUnits = units.filter((u) => u.total > 0);
+          const remainingUnits = units.filter((u) => u.total === 0);
+
+          return {
+            key: `${g}|${sub.toLowerCase()}`,
+            grade: g,
+            subject: sub,
+            totalQ,
+            practiceQ,
+            examQ,
+            units,
+            coveredCount: coveredUnits.length,
+            remainingUnits,
+          };
+        })
+        .filter((s) => {
+          if (unitCoverageFilter === 'remaining') return s.remainingUnits.length > 0;
+          if (unitCoverageFilter === 'covered') return s.remainingUnits.length === 0 && s.totalQ > 0;
+          return true;
+        });
+
+      const totalGradeQ = subjectList.reduce((acc, s) => acc + s.totalQ, 0);
+      const totalUnits = subjectList.reduce((acc, s) => acc + s.units.length, 0);
+      const coveredUnits = subjectList.reduce((acc, s) => acc + s.coveredCount, 0);
+      const remainingCount = subjectList.reduce(
+        (acc, s) => acc + s.remainingUnits.length,
+        0
+      );
+
       return {
         grade: g,
-        total: gp.reduce((acc, p) => acc + p.total, 0),
-        practice: gp.reduce((acc, p) => acc + p.practice, 0),
-        exam: gp.reduce((acc, p) => acc + p.exam, 0),
-        packsCount: gp.length,
-        subjectsCount: new Set(gp.map((p) => p.subject).filter(Boolean)).size,
+        totalGradeQ,
+        totalUnits,
+        coveredUnits,
+        remainingCount,
+        officialTotalUnits: getOfficialGradeUnitCount(g),
+        subjects: subjectList,
       };
     });
-  }, [gradeBreakdown, packs]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE));
-  const pageStart = filteredTotal === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
-  const pageEnd = Math.min(filteredTotal, page * PAGE_SIZE);
+  }, [
+    allQuestions,
+    unitBreakdown,
+    packs,
+    gradeFilter,
+    subjectFilter,
+    unitCoverageFilter,
+  ]);
 
   const selectGradeTab = (nextGrade: string) => {
     setGradeFilter(nextGrade);
@@ -442,12 +706,22 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }
   };
 
-  const openCreateModal = () => {
+  const openCreateModal = (preset?: {
+    grade?: number;
+    subject?: string;
+    unit?: number;
+  }) => {
     setEditingId(null);
     const activePack =
-      packFilter !== 'all' ? packs.find((p) => p.id === packFilter) : undefined;
-    const defaultGrade = activePack?.grade ?? (gradeFilter !== 'all' ? Number(gradeFilter) : 12);
+      !preset && packFilter !== 'all'
+        ? packs.find((p) => p.id === packFilter)
+        : undefined;
+    const defaultGrade =
+      preset?.grade ??
+      activePack?.grade ??
+      (gradeFilter !== 'all' ? Number(gradeFilter) : 12);
     const defaultSub =
+      preset?.subject ??
       activePack?.subject ??
       (subjectFilter !== 'all' ? subjectFilter : getSubjectsForGrade(defaultGrade)[0] || 'Physics');
     setForm({
@@ -455,7 +729,10 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       content_id: activePack?.id || '',
       grade: defaultGrade,
       subject: defaultSub,
-      unit: activePack?.unit_number ?? (unitFilter !== 'all' ? Number(unitFilter) : 1),
+      unit:
+        preset?.unit ??
+        activePack?.unit_number ??
+        (unitFilter !== 'all' ? Number(unitFilter) : 1),
       category:
         activePack?.content_type === 'entrance_json'
           ? 'exam'
@@ -463,7 +740,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             ? 'practice'
             : categoryFilter === 'practice' || categoryFilter === 'quiz'
               ? categoryFilter
-              : 'exam',
+              : defaultGrade === 12
+                ? 'exam'
+                : 'practice',
     });
     setFormError(null);
     setEditorOpen(true);
@@ -799,7 +1078,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             type="button"
             onClick={() => {
               loadQuestions(true);
-              loadHfOverview();
+              loadHfOverview(true);
             }}
             disabled={loading || hfLoading}
             aria-label="Refresh questions and Hugging Face counts"
@@ -819,7 +1098,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           </button>
           <button
             type="button"
-            onClick={openCreateModal}
+            onClick={() => openCreateModal()}
             className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap transition-colors"
           >
             <Plus className="w-4 h-4" />
@@ -837,6 +1116,50 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <span>
             Reading live questions from <span className="font-mono font-semibold">learning_contents</span> Hugging Face JSON links. To add, edit, delete, or import directly back to Hugging Face, set a write-enabled <span className="font-mono font-semibold">HF_TOKEN</span> in Vercel environment variables.
+          </span>
+        </div>
+      )}
+
+      {diagnostics && diagnostics.failedPacksCount > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold tabular-nums">
+                {diagnostics.failedPacksCount} question{' '}
+                {diagnostics.failedPacksCount === 1 ? 'pack' : 'packs'} could not be fetched from Hugging Face right now.
+              </div>
+              <div className="text-[11px] text-amber-800 dark:text-amber-300 truncate">
+                {diagnostics.failedPacks
+                  .slice(0, 3)
+                  .map((p) => `G${p.grade} ${p.subject} U${p.unit_number} (${p.error || 'Error'})`)
+                  .join(' · ')}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadQuestions(true)}
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Retry Failed Packs</span>
+          </button>
+        </div>
+      )}
+
+      {loadingProgress && (
+        <div
+          role="status"
+          className="rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 flex items-center justify-between gap-3"
+        >
+          <span>Loading all real questions in batches...</span>
+          <span className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+            {loadingProgress.loaded.toLocaleString()} / {loadingProgress.total.toLocaleString()}
           </span>
         </div>
       )}
@@ -872,7 +1195,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           className="p-4 text-left border-r lg:border-r-0 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
         >
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Question Bank
+            Real Questions Loaded
           </div>
           <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
             {summaryCounts.total.toLocaleString()}
@@ -970,6 +1293,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
           {resolvedGradeBreakdown.map((g) => {
             const active = gradeFilter === String(g.grade);
+            const totalOfficial = getOfficialGradeUnitCount(g.grade);
             return (
               <button
                 key={g.grade}
@@ -990,12 +1314,301 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   </span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                  {g.practice.toLocaleString()}P · {g.exam.toLocaleString()}E · {g.packsCount}p
+                  {g.practice.toLocaleString()}P · {g.exam.toLocaleString()}E ·{' '}
+                  {g.coveredUnits ?? 0}/{totalOfficial}U
                 </div>
               </button>
             );
           })}
         </div>
+      )}
+
+      {/* Grade -> Subject -> Unit Coverage & Remaining Units Panel */}
+      {subTab === 'bank' && (
+        <section className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <button
+              type="button"
+              onClick={() => setUnitMatrixOpen((v) => !v)}
+              className="flex items-center gap-2 text-left min-w-0"
+            >
+              {unitMatrixOpen ? (
+                <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {gradeFilter === 'all'
+                    ? 'Grade 9–12 · Subject by Unit & Remaining Units'
+                    : `Grade ${gradeFilter} · Subject by Unit & Remaining Units`}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  {gradeSubjectUnitTree
+                    .reduce((acc, g) => acc + g.coveredUnits, 0)
+                    .toLocaleString()}{' '}
+                  /{' '}
+                  {gradeSubjectUnitTree
+                    .reduce((acc, g) => acc + g.totalUnits, 0)
+                    .toLocaleString()}{' '}
+                  units covered ·{' '}
+                  <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                    {gradeSubjectUnitTree
+                      .reduce((acc, g) => acc + g.remainingCount, 0)
+                      .toLocaleString()}{' '}
+                    units remaining
+                  </span>
+                </p>
+              </div>
+            </button>
+
+            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800 self-start sm:self-auto shrink-0">
+              {(
+                [
+                  {id: 'all', label: 'All'},
+                  {id: 'remaining', label: 'Remaining'},
+                  {id: 'covered', label: 'Complete'},
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setUnitCoverageFilter(opt.id);
+                    setUnitMatrixOpen(true);
+                  }}
+                  className={`min-h-[30px] px-2.5 rounded-md text-xs font-semibold whitespace-nowrap transition-colors ${
+                    unitCoverageFilter === opt.id
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {unitMatrixOpen && (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {gradeSubjectUnitTree.map((gradeBlock) => (
+                <div key={gradeBlock.grade} className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {/* Grade Banner inside tree */}
+                  <div className="px-4 py-2.5 bg-slate-50/40 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900">
+                        G{gradeBlock.grade}
+                      </span>
+                      <span className="font-display text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                        Grade {gradeBlock.grade}
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                        {gradeBlock.subjects.length} subjects
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs font-mono tabular-nums">
+                      <span className="font-bold text-slate-900 dark:text-slate-100">
+                        {gradeBlock.totalGradeQ.toLocaleString()} Q
+                      </span>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                        {gradeBlock.coveredUnits}/{gradeBlock.totalUnits} covered
+                      </span>
+                      {gradeBlock.remainingCount > 0 ? (
+                        <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                          {gradeBlock.remainingCount} remaining
+                        </span>
+                      ) : (
+                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                          0 remaining
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {gradeBlock.subjects.length === 0 ? (
+                    <div className="px-4 py-5 text-xs text-slate-500 dark:text-slate-400">
+                      No subjects match the selected coverage filter for Grade {gradeBlock.grade}.
+                    </div>
+                  ) : (
+                    gradeBlock.subjects.map((sub) => {
+                      const isExpanded =
+                        expandedSubjects[sub.key] ??
+                        (gradeFilter !== 'all' || subjectFilter !== 'all');
+                      const pct = Math.round(
+                        (sub.coveredCount / Math.max(1, sub.units.length)) * 100
+                      );
+                      const remainingLabels = sub.remainingUnits
+                        .map((u) => `U${u.unitNumber}`)
+                        .join(', ');
+
+                      return (
+                        <div key={sub.key} className="px-4 py-3 space-y-2.5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSubjects((prev) => ({
+                                  ...prev,
+                                  [sub.key]: !isExpanded,
+                                }))
+                              }
+                              className="flex items-start sm:items-center gap-2 text-left min-w-0 flex-1"
+                            >
+                              {isExpanded ? (
+                                <ChevronUp className="w-4 h-4 text-slate-400 shrink-0 mt-0.5 sm:mt-0" />
+                              ) : (
+                                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 mt-0.5 sm:mt-0" />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  <span className="font-display text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                    {sub.subject}
+                                  </span>
+                                  <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                    {sub.totalQ.toLocaleString()} Q
+                                  </span>
+                                  {sub.examQ > 0 && (
+                                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                      ({sub.practiceQ}P · {sub.examQ}E)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 text-[11px] tabular-nums">
+                                  <span className="text-slate-600 dark:text-slate-400">
+                                    {sub.coveredCount}/{sub.units.length} units
+                                  </span>
+                                  {sub.remainingUnits.length > 0 ? (
+                                    <span className="text-amber-700 dark:text-amber-400 font-medium ml-1.5">
+                                      · Remaining ({sub.remainingUnits.length}): {remainingLabels}
+                                    </span>
+                                  ) : (
+                                    <span className="text-emerald-700 dark:text-emerald-400 font-medium ml-1.5">
+                                      · All units covered
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </button>
+
+                            <div className="flex items-center gap-2.5 shrink-0 pl-6 sm:pl-0">
+                              <div className="w-24 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    sub.remainingUnits.length === 0
+                                      ? 'bg-emerald-500'
+                                      : 'bg-amber-500'
+                                  }`}
+                                  style={{width: `${pct}%`}}
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setGradeFilter(String(sub.grade));
+                                  setSubjectFilter(sub.subject);
+                                  setUnitFilter('all');
+                                  setPackFilter('all');
+                                  setPage(1);
+                                }}
+                                className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                              >
+                                Filter
+                              </button>
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2 pl-0 sm:pl-6">
+                              {sub.units.map((u) => {
+                                const isMissing = u.total === 0;
+                                const isSelected =
+                                  gradeFilter === String(sub.grade) &&
+                                  subjectFilter.toLowerCase() === sub.subject.toLowerCase() &&
+                                  unitFilter === String(u.unitNumber);
+                                return (
+                                  <div
+                                    key={u.unitNumber}
+                                    className={`rounded-lg border p-2.5 flex flex-col justify-between gap-1.5 transition-colors ${
+                                      isSelected
+                                        ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/40'
+                                        : isMissing
+                                          ? 'border-dashed border-amber-300 dark:border-amber-800/80 bg-amber-50/30 dark:bg-amber-950/15'
+                                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-emerald-400'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setGradeFilter(String(sub.grade));
+                                        setSubjectFilter(sub.subject);
+                                        setUnitFilter(String(u.unitNumber));
+                                        setPackFilter('all');
+                                        setPage(1);
+                                      }}
+                                      title={u.fullTitle}
+                                      className="text-left space-y-0.5 min-w-0"
+                                    >
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="font-mono text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                                          U{u.unitNumber}
+                                        </span>
+                                        <span
+                                          className={`font-mono text-xs font-bold tabular-nums ${
+                                            isMissing
+                                              ? 'text-amber-700 dark:text-amber-400'
+                                              : 'text-emerald-700 dark:text-emerald-400'
+                                          }`}
+                                        >
+                                          {u.total > 0 ? `${u.total} Q` : '0 Q'}
+                                        </span>
+                                      </div>
+                                      {u.shortTitle && (
+                                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                          {u.shortTitle}
+                                        </div>
+                                      )}
+                                    </button>
+
+                                    <div className="flex items-center justify-between gap-1 text-[10px] tabular-nums">
+                                      {isMissing ? (
+                                        <>
+                                          <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                                            Remaining
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              openCreateModal({
+                                                grade: sub.grade,
+                                                subject: sub.subject,
+                                                unit: u.unitNumber,
+                                              })
+                                            }
+                                            className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                                          >
+                                            + Add
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <span className="text-slate-500 dark:text-slate-400 font-mono">
+                                          {u.practice + u.quiz}P{u.exam > 0 ? ` · ${u.exam}E` : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Underline Workspace Tabs */}
@@ -1187,7 +1800,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 <div className="flex items-center justify-center gap-2 flex-wrap">
                   <button
                     type="button"
-                    onClick={openCreateModal}
+                    onClick={() => openCreateModal()}
                     className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-lg bg-emerald-600 text-white text-xs font-semibold"
                   >
                     <Plus className="w-4 h-4" />
@@ -1210,31 +1823,48 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                     Showing {pageStart.toLocaleString()}–{pageEnd.toLocaleString()} of{' '}
                     {filteredTotal.toLocaleString()}
                   </span>
-                  {totalPages > 1 && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={page <= 1 || loading}
-                        onClick={() => setPage((p) => Math.max(1, p - 1))}
-                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
-                      >
-                        <ChevronLeft className="w-3.5 h-3.5" />
-                        <span>Prev</span>
-                      </button>
-                      <span className="font-mono px-1.5 tabular-nums">
-                        {page} / {totalPages}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={page >= totalPages || loading}
-                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
-                      >
-                        <span>Next</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <select
+                      aria-label="Questions per page"
+                      value={pageSize === 'all' ? 'all' : String(pageSize)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPageSize(val === 'all' ? 'all' : Number(val));
+                        setPage(1);
+                      }}
+                      className="min-h-[32px] px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold"
+                    >
+                      <option value="50">50 / page</option>
+                      <option value="100">100 / page</option>
+                      <option value="250">250 / page</option>
+                      <option value="all">Show All ({filteredTotal.toLocaleString()})</option>
+                    </select>
+                    {totalPages > 1 && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safePage <= 1 || loading}
+                          onClick={() => setPage((p) => Math.max(1, p - 1))}
+                          className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                          <span>Prev</span>
+                        </button>
+                        <span className="font-mono px-1.5 tabular-nums">
+                          {safePage} / {totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safePage >= totalPages || loading}
+                          onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                          className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
+                        >
+                          <span>Next</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1410,12 +2040,12 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 {totalPages > 1 && (
                   <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
                     <span className="font-mono tabular-nums">
-                      Page {page} of {totalPages}
+                      Page {safePage} of {totalPages}
                     </span>
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={page <= 1 || loading}
+                        disabled={safePage <= 1 || loading}
                         onClick={() => setPage((p) => Math.max(1, p - 1))}
                         className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
                       >
@@ -1424,7 +2054,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                       </button>
                       <button
                         type="button"
-                        disabled={page >= totalPages || loading}
+                        disabled={safePage >= totalPages || loading}
                         onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                         className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
                       >
@@ -1486,7 +2116,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             </div>
             <button
               type="button"
-              onClick={loadHfOverview}
+              onClick={() => loadHfOverview(true)}
               disabled={hfLoading}
               className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
             >
