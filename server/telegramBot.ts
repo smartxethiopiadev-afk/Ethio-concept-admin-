@@ -91,8 +91,15 @@ const memoryBotInvites = new Map<string, TelegramInviteRecord>();
 
 // Short-lived conversational state (also backed by stateless #REQ:... tags in ForceReply text)
 type PendingPrompt =
+  | {type: 'birr_amount'; paymentId: string; durationMinutes: number; expiresAt: number}
   | {type: 'reject_custom'; paymentId: string; expiresAt: number}
-  | {type: 'override_reason'; paymentId: string; durationMinutes: number; expiresAt: number}
+  | {
+      type: 'override_reason';
+      paymentId: string;
+      durationMinutes: number;
+      birrAmount: number;
+      expiresAt: number;
+    }
   | {type: 'custom_duration'; paymentId: string; expiresAt: number}
   | {type: 'student_grant_custom'; studentId: string; expiresAt: number}
   | {type: 'find_student'; expiresAt: number}
@@ -196,6 +203,7 @@ export async function registerTelegramCommands(): Promise<{ok: boolean; descript
       {command: 'overdue', description: 'Pending receipts older than 12h'},
       {command: 'duplicates', description: 'Inspect flagged duplicate receipts'},
       {command: 'recent', description: 'Recently approved or rejected receipts'},
+      {command: 'approve', description: 'Approve a receipt by ID (Birr required)'},
       {command: 'tx', description: 'Search payments by TX ref, phone, or name'},
       {command: 'report', description: 'Revenue, approval rate & bank breakdown'},
       {command: 'find', description: 'Lookup student by phone or name'},
@@ -476,25 +484,53 @@ function parseCustomDurationInput(raw: string): number | null {
   return rounded;
 }
 
+function parseBirrAmountInput(raw: string): number | null {
+  const cleaned = String(raw || '')
+    .replace(/,/g, '')
+    .replace(/\b(etb|birr|br)\b/gi, '')
+    .trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned)) return null;
+  const val = Number(cleaned);
+  // Reject 0, negative, or accidental phone numbers (> 500,000 ETB)
+  if (!Number.isFinite(val) || val <= 0 || val > 500000) return null;
+  return Math.round(val * 100) / 100;
+}
+
 function parseStatelessReplyPrompt(replyText: string | undefined): PendingPrompt | null {
   if (!replyText) return null;
   const m = replyText.match(/#REQ:([A-Z_]+)(?::([^\s\]]+))?/);
   if (!m) return null;
   const kind = m[1];
   const arg = m[2] || '';
-  const expiresAt = Date.now() + 5 * 60 * 1000;
+  const expiresAt = Date.now() + 10 * 60 * 1000;
   if (kind === 'FIND') return {type: 'find_student', expiresAt};
   if (kind === 'TX') return {type: 'search_tx', expiresAt};
   if (kind === 'REG') return {type: 'register_student', expiresAt};
   if (kind === 'RX' && arg) return {type: 'reject_custom', paymentId: arg, expiresAt};
   if (kind === 'DM' && arg) return {type: 'custom_duration', paymentId: arg, expiresAt};
   if (kind === 'SGM' && arg) return {type: 'student_grant_custom', studentId: arg, expiresAt};
+  if (kind === 'BIRR' && arg) {
+    const parts = arg.includes('|') ? arg.split('|') : [];
+    const paymentId = parts.length === 2 ? parts[0] : arg.slice(0, arg.lastIndexOf('_'));
+    const minsStr = parts.length === 2 ? parts[1] : arg.slice(arg.lastIndexOf('_') + 1);
+    const durationMinutes = Number(minsStr) || 525600;
+    if (paymentId) return {type: 'birr_amount', paymentId, durationMinutes, expiresAt};
+  }
   if (kind === 'OV' && arg) {
-    const idx = arg.lastIndexOf('_');
-    if (idx > 0) {
-      const paymentId = arg.slice(0, idx);
-      const durationMinutes = Number(arg.slice(idx + 1)) || 525600;
-      return {type: 'override_reason', paymentId, durationMinutes, expiresAt};
+    if (arg.includes('|')) {
+      const [paymentId, minsStr, birrStr] = arg.split('|');
+      const durationMinutes = Number(minsStr) || 525600;
+      const birrAmount = Number(birrStr) || 0;
+      if (paymentId && birrAmount > 0) {
+        return {type: 'override_reason', paymentId, durationMinutes, birrAmount, expiresAt};
+      }
+    } else {
+      const idx = arg.lastIndexOf('_');
+      if (idx > 0) {
+        const paymentId = arg.slice(0, idx);
+        const durationMinutes = Number(arg.slice(idx + 1)) || 525600;
+        return {type: 'override_reason', paymentId, durationMinutes, birrAmount: 0, expiresAt};
+      }
     }
   }
   return null;
@@ -530,6 +566,7 @@ async function syncOriginalTelegramCard(params: {
   rawRow: Record<string, unknown>;
   action: 'approved' | 'rejected';
   durationLabel?: string;
+  verifiedAmount?: number;
   reason?: string;
   actorLabel: string;
   escapeHtml: (s: unknown) => string;
@@ -548,7 +585,10 @@ async function syncOriginalTelegramCard(params: {
 
   const studentName = String(params.rawRow.student_name || 'Student');
   const phone = String(params.rawRow.user_phone || params.rawRow.student_phone || '');
-  const amount = Number(params.rawRow.amount_paid ?? params.rawRow.amount ?? 0);
+  const amount =
+    typeof params.verifiedAmount === 'number' && params.verifiedAmount > 0
+      ? params.verifiedAmount
+      : Number(params.rawRow.amount_paid ?? params.rawRow.amount ?? 0);
   const ref = String(params.rawRow.transaction_ref || '—');
 
   const statusBlock =
@@ -727,7 +767,15 @@ async function sendMainMenu(
     const pending = all.filter((p) => p.status.toLowerCase() === 'pending');
     const overdue = pending.filter((p) => isOverdue(p.created_at)).length;
     const dupCount = pending.filter((p) => ctx.findDuplicatePayment(p, all)).length;
-    summaryLine = `\n⏳ Pending: <b>${pending.length}</b> · ⏰ Overdue: <b>${overdue}</b> · 🚨 Dup Flags: <b>${dupCount}</b>`;
+    const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const todayRev = all
+      .filter((p) => {
+        if (p.status.toLowerCase() !== 'approved') return false;
+        const ts = new Date(p.reviewed_at || p.created_at).getTime();
+        return Number.isFinite(ts) && ts >= dayAgo;
+      })
+      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    summaryLine = `\n⏳ Pending: <b>${pending.length}</b> · ⏰ Overdue: <b>${overdue}</b> · 🚨 Dups: <b>${dupCount}</b>\n💰 Last 24h Verified: <b>${todayRev.toLocaleString()} ETB</b>`;
   } catch {
     // non-fatal
   }
@@ -738,7 +786,7 @@ async function sendMainMenu(
     '',
     '<b>Quick Commands:</b>',
     canPayments(role) ? '• /pending · /overdue · /duplicates · /recent' : null,
-    canPayments(role) ? '• /tx <code>FT25...</code> · /report' : '• /report',
+    canPayments(role) ? '• /approve <code>ID</code> · /tx <code>FT25...</code> · /report' : '• /report',
     canStudents(role) ? '• /find <code>0911...</code> · /register' : null,
     role === 'super_admin' ? '• /invite · /team · /audit · /setcommands' : null,
     '• /status · /cancel',
@@ -1143,17 +1191,109 @@ async function sendPaymentDetail(
   });
 }
 
+async function promptRequiredBirrAmount(params: {
+  chatId: string;
+  paymentId: string;
+  durationMinutes: number;
+  actorId: string;
+  role: TelegramBotRole;
+  errorNotice?: string;
+  ctx: TelegramBotContext;
+}): Promise<void> {
+  const {ctx, paymentId, durationMinutes, chatId, actorId, role} = params;
+  const all = await loadAllPayments(ctx);
+  const p = all.find((x) => x.id === paymentId);
+  if (!p) {
+    await tgCall('sendMessage', {chat_id: chatId, text: 'Payment submission not found.'});
+    return;
+  }
+  if (String(p.status).toLowerCase() !== 'pending') {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `⚠️ This payment is already <b>${ctx.escapeHtml(p.status.toUpperCase())}</b>.`,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  const dup = ctx.findDuplicatePayment(p, all);
+  if (dup?.isApprovedMatch && role !== 'super_admin') {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `🚫 <b>Duplicate Blocked</b>\nAlready approved for ${ctx.escapeHtml(dup.matchedPayment.student_name)} (${dup.matchedPayment.amount} ETB).\nOnly a Super Admin can override.`,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  pendingPrompts.set(actorId, {
+    type: 'birr_amount',
+    paymentId,
+    durationMinutes,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+
+  const submittedNote =
+    p.amount > 0
+      ? `<b>${ctx.escapeHtml(p.amount)} ETB</b>`
+      : '<i>0 ETB (Not specified by student)</i>';
+
+  const lines = [
+    params.errorNotice ? `⚠️ ${ctx.escapeHtml(params.errorNotice)}\n` : null,
+    '💰 <b>Birr (ETB) Amount Required to Approve</b>',
+    '',
+    `👤 <b>Student:</b> ${ctx.escapeHtml(p.student_name)} (<code>${ctx.escapeHtml(p.student_phone)}</code>)`,
+    `📦 <b>Package:</b> ${ctx.escapeHtml(p.package_name || 'Standard')}`,
+    `💳 <b>Method:</b> ${ctx.escapeHtml(p.payment_method || 'Transfer')}`,
+    `🆔 <b>Ref:</b> <code>${ctx.escapeHtml(p.transaction_ref || '—')}</code>`,
+    `⏱ <b>Duration:</b> <b>${ctx.escapeHtml(ctx.formatDurationHuman(durationMinutes))}</b>`,
+    `📄 <b>Submitted Amount:</b> ${submittedNote}`,
+    dup?.isApprovedMatch
+      ? '🚨 <b>Warning:</b> Duplicate match — Super Admin override reason will be requested next.'
+      : null,
+    '',
+    '✍️ <b>Reply to this message with the exact Birr (ETB) amount</b> verified on the receipt (e.g. <code>250</code> or <code>500</code>):',
+    '',
+    `[#REQ:BIRR:${paymentId}|${durationMinutes}]`,
+  ]
+    .filter((x) => x !== null)
+    .join('\n');
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: lines,
+    parse_mode: 'HTML',
+    reply_markup: {force_reply: true},
+  });
+}
+
 async function performTelegramApprove(params: {
   chatId: string;
   paymentId: string;
   durationMinutes: number;
+  birrAmount: number;
   actorId: string;
   actorLabel: string;
   role: TelegramBotRole;
   overrideReason?: string;
   ctx: TelegramBotContext;
 }) {
-  const {ctx, paymentId, durationMinutes, role} = params;
+  const {ctx, paymentId, durationMinutes, birrAmount, role} = params;
+
+  // Hard guard: never allow Telegram approval without a positive verified Birr amount!
+  if (!Number.isFinite(birrAmount) || birrAmount <= 0 || birrAmount > 500000) {
+    await promptRequiredBirrAmount({
+      chatId: params.chatId,
+      paymentId,
+      durationMinutes,
+      actorId: params.actorId,
+      role,
+      errorNotice: 'Birr amount is mandatory (> 0 ETB) before approving.',
+      ctx,
+    });
+    return;
+  }
+
   const supabase = ctx.getSupabase();
 
   if (!supabase) {
@@ -1179,16 +1319,19 @@ async function performTelegramApprove(params: {
           type: 'override_reason',
           paymentId,
           durationMinutes,
-          expiresAt: Date.now() + 5 * 60 * 1000,
+          birrAmount,
+          expiresAt: Date.now() + 10 * 60 * 1000,
         });
         await tgCall('sendMessage', {
           chat_id: params.chatId,
-          text: `⚠️ Duplicate detected. Reply with an audit reason (min 5 characters) to override & approve:\n\n[#REQ:OV:${paymentId}_${durationMinutes}]`,
+          text: `⚠️ Duplicate detected (${birrAmount} ETB). Reply with an audit reason (min 5 characters) to override & approve:\n\n[#REQ:OV:${paymentId}|${durationMinutes}|${birrAmount}]`,
           reply_markup: {force_reply: true},
         });
         return;
       }
     }
+    const prevAmount = Number(payment.amount || 0);
+    payment.amount = birrAmount;
     payment.status = 'approved';
     payment.duration_minutes = durationMinutes;
     payment.reviewed_at = new Date().toISOString();
@@ -1196,11 +1339,15 @@ async function performTelegramApprove(params: {
     if (dup?.isApprovedMatch && params.overrideReason) {
       payment.duplicate_override_reason = params.overrideReason.trim();
     }
+    const diffLine =
+      prevAmount > 0 && Math.abs(prevAmount - birrAmount) >= 0.01
+        ? `\n📝 Amount updated: ${prevAmount} ETB → <b>${birrAmount} ETB</b>`
+        : '';
     await tgCall('sendMessage', {
       chat_id: params.chatId,
-      text: `✅ <b>Approved (${ctx.escapeHtml(ctx.formatDurationHuman(durationMinutes))})</b>\n💰 Amount confirmed: <b>${payment.amount} ETB</b>\n📱 Mobile app label: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
+      text: `✅ <b>Approved (${ctx.escapeHtml(ctx.formatDurationHuman(durationMinutes))})</b>\n💰 Verified Birr: <b>${birrAmount} ETB</b>${diffLine}\n📱 Mobile app label: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
       parse_mode: 'HTML',
-      reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
+      reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}, {text: '📊 Report', callback_data: 'm:report'}]]},
     });
     return;
   }
@@ -1260,11 +1407,12 @@ async function performTelegramApprove(params: {
         type: 'override_reason',
         paymentId,
         durationMinutes,
-        expiresAt: Date.now() + 5 * 60 * 1000,
+        birrAmount,
+        expiresAt: Date.now() + 10 * 60 * 1000,
       });
       await tgCall('sendMessage', {
         chat_id: params.chatId,
-        text: `⚠️ Duplicate receipt detected. Reply with an audit reason (min 5 chars) to override & approve:\n\n[#REQ:OV:${paymentId}_${durationMinutes}]`,
+        text: `⚠️ Duplicate receipt detected (${birrAmount} ETB). Reply with an audit reason (min 5 chars) to override & approve:\n\n[#REQ:OV:${paymentId}|${durationMinutes}|${birrAmount}]`,
         reply_markup: {force_reply: true},
       });
       return;
@@ -1296,9 +1444,12 @@ async function performTelegramApprove(params: {
     return;
   }
 
+  // Persist verified Birr amount + internal audit columns
   const auditPatch = ctx.pickExistingColumns(
     rawRow,
     [
+      ['amount_paid', birrAmount],
+      ['amount', birrAmount],
       ['approved_by', PUBLIC_SUPPORT_TEAM_LABEL],
       ['reviewed_by_internal', `${params.actorLabel} (tg:${params.actorId})`],
       ...(hashes?.sha256 ? ([['receipt_sha256', hashes.sha256]] as Array<[string, unknown]>) : []),
@@ -1307,11 +1458,17 @@ async function performTelegramApprove(params: {
         ? ([['duplicate_override_reason', params.overrideReason.trim()]] as Array<[string, unknown]>)
         : []),
     ],
-    {}
+    {amount_paid: birrAmount}
   );
   if (Object.keys(auditPatch).length > 0) {
     await supabase.from('payment_submissions').update(auditPatch).eq('id', paymentId);
   }
+
+  const submittedAmount = Number(target.amount || 0);
+  const amountChangeNote =
+    submittedAmount > 0 && Math.abs(submittedAmount - birrAmount) >= 0.01
+      ? ` (submitted ${submittedAmount} ETB)`
+      : '';
 
   await logInternalAudit(supabase, {
     actorTelegramId: params.actorId,
@@ -1319,7 +1476,7 @@ async function performTelegramApprove(params: {
     action: dup?.isApprovedMatch ? 'payment.approve_override' : 'payment.approve',
     targetType: 'payment_submission',
     targetId: paymentId,
-    details: `${target.amount} ETB · ${durationHuman}${params.overrideReason ? ` · Override: ${params.overrideReason}` : ''}`,
+    details: `${birrAmount} ETB${amountChangeNote} · ${durationHuman}${params.overrideReason ? ` · Override: ${params.overrideReason}` : ''}`,
   });
 
   // Sync original receipt message caption & clear buttons so no second admin double-clicks
@@ -1327,6 +1484,7 @@ async function performTelegramApprove(params: {
     rawRow,
     action: 'approved',
     durationLabel: durationHuman,
+    verifiedAmount: birrAmount,
     actorLabel: params.actorLabel,
     escapeHtml: ctx.escapeHtml,
   }).catch(() => {});
@@ -1336,11 +1494,18 @@ async function performTelegramApprove(params: {
     text: [
       `✅ <b>Approved (${ctx.escapeHtml(durationHuman)})</b>`,
       `👤 ${ctx.escapeHtml(target.student_name)} · <code>${ctx.escapeHtml(target.student_phone)}</code>`,
-      `💰 Confirmed: <b>${target.amount} ETB</b>`,
+      `💰 Verified Birr: <b>${birrAmount} ETB</b>${amountChangeNote ? ctx.escapeHtml(amountChangeNote) : ''}`,
       `📱 Shown on student app: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
     ].join('\n'),
     parse_mode: 'HTML',
-    reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {text: '« Pending Queue', callback_data: 'm:pending:0'},
+          {text: '📊 Report', callback_data: 'm:report'},
+        ],
+      ],
+    },
   });
 }
 
@@ -2046,27 +2211,14 @@ export async function handleTelegramWebhookUpdate(
       const rest = data.slice(4);
       const splitIdx = rest.lastIndexOf(':');
       const paymentId = rest.slice(0, splitIdx);
-      const minutes = Number(rest.slice(splitIdx + 1));
-      const all = await loadAllPayments(ctx);
-      const p = all.find((x) => x.id === paymentId);
-      if (!p) return;
-      // Mandatory Birr amount confirmation step!
-      await tgCall('sendMessage', {
-        chat_id: chatId,
-        text: [
-          '💰 <b>Confirm Received Birr Amount</b>',
-          '',
-          `Did you verify <b>${p.amount} ETB</b> from <b>${ctx.escapeHtml(p.student_name)}</b> (${ctx.escapeHtml(p.payment_method || 'Transfer')})?`,
-          `🆔 Ref: <code>${ctx.escapeHtml(p.transaction_ref || '—')}</code>`,
-          `⏱ Duration: <b>${ctx.escapeHtml(ctx.formatDurationHuman(minutes))}</b>`,
-        ].join('\n'),
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [{text: `✅ Confirm ${p.amount} ETB & Approve`, callback_data: `p:c:${paymentId}:${minutes}`}],
-            [{text: 'Cancel', callback_data: `p:v:${paymentId}`}],
-          ],
-        },
+      const minutes = Number(rest.slice(splitIdx + 1)) || 525600;
+      await promptRequiredBirrAmount({
+        chatId,
+        paymentId,
+        durationMinutes: minutes,
+        actorId: userId,
+        role: caller.role,
+        ctx,
       });
       return;
     }
@@ -2074,13 +2226,12 @@ export async function handleTelegramWebhookUpdate(
       const rest = data.slice(4);
       const splitIdx = rest.lastIndexOf(':');
       const paymentId = rest.slice(0, splitIdx);
-      const minutes = Number(rest.slice(splitIdx + 1));
-      await performTelegramApprove({
+      const minutes = Number(rest.slice(splitIdx + 1)) || 525600;
+      await promptRequiredBirrAmount({
         chatId,
         paymentId,
         durationMinutes: minutes,
         actorId: userId,
-        actorLabel: displayName,
         role: caller.role,
         ctx,
       });
@@ -2458,19 +2609,39 @@ export async function handleTelegramWebhookUpdate(
           });
           return;
         }
-        const all = await loadAllPayments(ctx);
-        const p = all.find((x) => x.id === activePrompt.paymentId);
-        if (!p) return;
-        await tgCall('sendMessage', {
-          chat_id: chatId,
-          text: `💰 <b>Confirm Received Birr Amount</b>\n\nDid you verify <b>${p.amount} ETB</b> from <b>${ctx.escapeHtml(p.student_name)}</b> (${ctx.escapeHtml(p.payment_method || 'Transfer')})?\n⏱ Custom Duration: <b>${ctx.escapeHtml(ctx.formatDurationHuman(mins))}</b>`,
-          parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [
-              [{text: `✅ Confirm ${p.amount} ETB & Approve`, callback_data: `p:c:${p.id}:${mins}`}],
-              [{text: 'Cancel', callback_data: `p:v:${p.id}`}],
-            ],
-          },
+        await promptRequiredBirrAmount({
+          chatId,
+          paymentId: activePrompt.paymentId,
+          durationMinutes: mins,
+          actorId: userId,
+          role: caller.role,
+          ctx,
+        });
+        return;
+      }
+      if (activePrompt.type === 'birr_amount' && canPayments(caller.role)) {
+        const birr = parseBirrAmountInput(text);
+        if (!birr) {
+          await promptRequiredBirrAmount({
+            chatId,
+            paymentId: activePrompt.paymentId,
+            durationMinutes: activePrompt.durationMinutes,
+            actorId: userId,
+            role: caller.role,
+            errorNotice: 'Invalid Birr amount. Enter a positive number up to 500,000 ETB (e.g. 250). Do not enter a phone number.',
+            ctx,
+          });
+          return;
+        }
+        await performTelegramApprove({
+          chatId,
+          paymentId: activePrompt.paymentId,
+          durationMinutes: activePrompt.durationMinutes,
+          birrAmount: birr,
+          actorId: userId,
+          actorLabel: displayName,
+          role: caller.role,
+          ctx,
         });
         return;
       }
@@ -2495,10 +2666,23 @@ export async function handleTelegramWebhookUpdate(
         return;
       }
       if (activePrompt.type === 'override_reason' && caller.role === 'super_admin') {
+        if (!activePrompt.birrAmount || activePrompt.birrAmount <= 0) {
+          await promptRequiredBirrAmount({
+            chatId,
+            paymentId: activePrompt.paymentId,
+            durationMinutes: activePrompt.durationMinutes,
+            actorId: userId,
+            role: caller.role,
+            errorNotice: 'Verified Birr amount is required before override approval.',
+            ctx,
+          });
+          return;
+        }
         await performTelegramApprove({
           chatId,
           paymentId: activePrompt.paymentId,
           durationMinutes: activePrompt.durationMinutes,
+          birrAmount: activePrompt.birrAmount,
           actorId: userId,
           actorLabel: displayName,
           role: caller.role,
@@ -2530,6 +2714,14 @@ export async function handleTelegramWebhookUpdate(
     }
     if (cmd === '/recent' && canPayments(caller.role)) {
       await sendRecentDecisions(chatId, ctx);
+      return;
+    }
+    if (cmd === '/approve' && canPayments(caller.role)) {
+      if (!arg) {
+        await sendPendingQueue(chatId, ctx, 0);
+        return;
+      }
+      await sendTxSearch(chatId, arg, caller.role, ctx);
       return;
     }
     if (cmd === '/tx' && canPayments(caller.role)) {

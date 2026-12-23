@@ -181,7 +181,7 @@ export const TelegramBotPanel: React.FC = () => {
               Telegram Admin Bot & Invite Links
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Manage payments, duplicates, student passwords, device locks, and staff invites via Telegram. Students only ever see &ldquo;Support Team&rdquo; in the mobile app.
+              Manage payments (with mandatory Birr amount verification on approve), duplicates, student passwords, device locks, and staff invites via Telegram. Students only ever see &ldquo;Support Team&rdquo; in the mobile app.
             </p>
           </div>
         </div>
