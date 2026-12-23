@@ -64,6 +64,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
   const [chartMetric, setChartMetric] = useState<'revenue' | 'signups'>('revenue');
   const [contentItems, setContentItems] = useState<LearningContent[]>([]);
   const [hfStats, setHfStats] = useState<HuggingFaceOverview | null>(null);
+  const hfTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadStats = useCallback(async () => {
     setLoading(true);
@@ -89,19 +90,29 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
         // Gracefully ignore if role lacks contents access
       });
 
-    apiRequest<HuggingFaceOverview>('/api/huggingface/overview')
-      .then((res) => {
-        if (res && typeof res.totalQuestions === 'number') {
-          setHfStats(res);
-        }
-      })
-      .catch(() => {
-        // Gracefully ignore if HF overview is unavailable
-      });
+    if (hfTimerRef.current) clearTimeout(hfTimerRef.current);
+    hfTimerRef.current = setTimeout(() => {
+      hfTimerRef.current = null;
+      apiRequest<HuggingFaceOverview>('/api/huggingface/overview')
+        .then((res) => {
+          if (res && typeof res.totalQuestions === 'number') {
+            setHfStats(res);
+          }
+        })
+        .catch(() => {
+          // Gracefully ignore if HF overview is unavailable
+        });
+    }, 700);
   }, []);
 
   useEffect(() => {
     loadStats();
+    return () => {
+      if (hfTimerRef.current) {
+        clearTimeout(hfTimerRef.current);
+        hfTimerRef.current = null;
+      }
+    };
   }, [loadStats]);
 
   const trends = data?.trends || [];

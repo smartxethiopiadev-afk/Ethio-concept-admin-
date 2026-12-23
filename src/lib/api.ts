@@ -48,9 +48,27 @@ export function restoreAuthTokenFromCache(): AdminSessionUser | null {
   return null;
 }
 
+// Fast in-memory GET deduplication and short TTL cache for instant tab switching.
+// Cleared on sign-out, lock, 401, or any mutating request.
+const FAST_CACHE_TTL_MS = 60_000;
+const fastGetCache = new Map<string, {data: unknown; savedAt: number}>();
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
+
+export function invalidateFastGetCache(prefix?: string): void {
+  if (!prefix) {
+    fastGetCache.clear();
+    return;
+  }
+  for (const key of Array.from(fastGetCache.keys())) {
+    if (key.startsWith(prefix)) fastGetCache.delete(key);
+  }
+}
+
 export function lockOfflineSession(): void {
   offlineReadOnly = false;
   authToken = null;
+  fastGetCache.clear();
+  inFlightGetRequests.clear();
   lockOfflineVaultInMemory();
   clearMemoryCacheOnly();
 }
@@ -58,6 +76,8 @@ export function lockOfflineSession(): void {
 export async function clearSessionAndOfflineData(): Promise<void> {
   authToken = null;
   offlineReadOnly = false;
+  fastGetCache.clear();
+  inFlightGetRequests.clear();
   clearPersistedSession();
   await clearOfflineApiCache();
 }
@@ -112,68 +132,111 @@ export async function apiRequest<T>(
     throw new Error("You're offline. Reconnect to save changes.");
   }
 
-  const headers = new Headers(options.headers);
-  if (!headers.has('Content-Type') && options.body) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  const bypassFastCache =
+    method !== 'GET' ||
+    url.includes('refresh=true') ||
+    url.startsWith('/api/auth/') ||
+    url.startsWith('/api/invites') ||
+    url.startsWith('/api/telegram/');
+
+  // Instant in-memory serve for repeated GETs while switching tabs
+  if (method === 'GET' && !bypassFastCache) {
+    const memEntry = fastGetCache.get(url);
+    if (memEntry && Date.now() - memEntry.savedAt < FAST_CACHE_TTL_MS) {
+      return memEntry.data as T;
+    }
+    const existing = inFlightGetRequests.get(url);
+    if (existing) {
+      return existing as Promise<T>;
+    }
   }
 
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      ...options,
-      headers,
+  const execute = async (): Promise<T> => {
+    const headers = new Headers(options.headers);
+    if (!headers.has('Content-Type') && options.body) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (authToken) {
+      headers.set('Authorization', `Bearer ${authToken}`);
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...options,
+        headers,
+      });
+    } catch (err) {
+      if (isCacheableGet && isNetworkFailure(err)) {
+        const cached = getCachedResponse<T>(url);
+        if (cached) {
+          notifyCacheServed(url, cached.cachedAt);
+          return cached.data;
+        }
+        throw new Error(
+          'Offline Mode — Could not reach server and no cached snapshot is available yet.'
+        );
+      }
+      if (isNetworkFailure(err)) {
+        throw new Error('Network unavailable. Check your connection and try again.');
+      }
+      throw err;
+    }
+
+    if (res.status === 401 && authToken) {
+      await clearSessionAndOfflineData();
+      if (onUnauthorizedCallback) onUnauthorizedCallback();
+      throw new Error('Session expired. Please sign in again.');
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    const data = contentType.includes('application/json')
+      ? await res.json()
+      : null;
+
+    if (!res.ok) {
+      // On flaky gateways (502/503/504), gracefully show last cached GET data if available
+      if (isCacheableGet && (res.status === 502 || res.status === 503 || res.status === 504)) {
+        const cached = getCachedResponse<T>(url);
+        if (cached) {
+          notifyCacheServed(url, cached.cachedAt);
+          return cached.data;
+        }
+      }
+      const message =
+        (data && typeof data.error === 'string' && data.error) ||
+        `Request failed (${res.status})`;
+      throw new Error(message);
+    }
+
+    if (method !== 'GET') {
+      // Clear fast memory cache on mutations so subsequent views stay fresh
+      fastGetCache.clear();
+    } else if (data !== null) {
+      if (!url.startsWith('/api/auth/') && !url.startsWith('/api/invites')) {
+        fastGetCache.set(url, {data, savedAt: Date.now()});
+        if (fastGetCache.size > 60) {
+          const oldestKey = fastGetCache.keys().next().value;
+          if (oldestKey) fastGetCache.delete(oldestKey);
+        }
+      }
+      if (isCacheableGet) {
+        saveCachedResponse(url, data);
+      }
+    }
+
+    return data as T;
+  };
+
+  if (method === 'GET' && !bypassFastCache) {
+    const p = execute().finally(() => {
+      inFlightGetRequests.delete(url);
     });
-  } catch (err) {
-    if (isCacheableGet && isNetworkFailure(err)) {
-      const cached = getCachedResponse<T>(url);
-      if (cached) {
-        notifyCacheServed(url, cached.cachedAt);
-        return cached.data;
-      }
-      throw new Error(
-        'Offline Mode — Could not reach server and no cached snapshot is available yet.'
-      );
-    }
-    if (isNetworkFailure(err)) {
-      throw new Error('Network unavailable. Check your connection and try again.');
-    }
-    throw err;
+    inFlightGetRequests.set(url, p);
+    return p;
   }
 
-  if (res.status === 401 && authToken) {
-    await clearSessionAndOfflineData();
-    if (onUnauthorizedCallback) onUnauthorizedCallback();
-    throw new Error('Session expired. Please sign in again.');
-  }
-
-  const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json')
-    ? await res.json()
-    : null;
-
-  if (!res.ok) {
-    // On flaky gateways (502/503/504), gracefully show last cached GET data if available
-    if (isCacheableGet && (res.status === 502 || res.status === 503 || res.status === 504)) {
-      const cached = getCachedResponse<T>(url);
-      if (cached) {
-        notifyCacheServed(url, cached.cachedAt);
-        return cached.data;
-      }
-    }
-    const message =
-      (data && typeof data.error === 'string' && data.error) ||
-      `Request failed (${res.status})`;
-    throw new Error(message);
-  }
-
-  if (isCacheableGet && data !== null) {
-    saveCachedResponse(url, data);
-  }
-
-  return data as T;
+  return execute();
 }
 
 export async function fetchProtectedReceiptBlobUrl(
@@ -265,29 +328,34 @@ export async function prefetchAdminData(
 
   const urls: string[] = [];
   if (can('overview')) urls.push('/api/stats');
+  if (can('payments')) urls.push('/api/payments?status=pending');
   if (can('analytics')) urls.push('/api/analytics');
-  if (can('payments')) {
-    urls.push('/api/payments?status=pending');
-    urls.push('/api/payments?status=all');
-  }
+  if (can('contents')) urls.push('/api/contents?grade=all&content_type=all');
   if (can('students')) urls.push('/api/students');
-  if (can('questions') || can('contents')) urls.push('/api/questions');
-  if (can('contents')) urls.push('/api/contents');
   if (can('leaderboard')) urls.push('/api/leaderboard');
   if (can('feedback')) urls.push('/api/feedback?status=all');
   if (user.role === 'super_admin') urls.push('/api/team');
 
+  // Stagger lightweight prefetches (2 at a time) so the UI never freezes after login
   let succeeded = 0;
-  await Promise.allSettled(
-    urls.map(async (u) => {
-      try {
-        await apiRequest(u);
-        succeeded += 1;
-      } catch {
-        // Ignore individual endpoint errors during background prefetch
-      }
-    })
-  );
+  for (let i = 0; i < urls.length; i += 2) {
+    if (!authToken) break;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+    const batch = urls.slice(i, i + 2);
+    await Promise.allSettled(
+      batch.map(async (u) => {
+        try {
+          await apiRequest(u);
+          succeeded += 1;
+        } catch {
+          // Ignore individual endpoint errors during background prefetch
+        }
+      })
+    );
+    if (i + 2 < urls.length) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
   if (succeeded > 0) {
     await flushEncryptedCacheNow();
   }

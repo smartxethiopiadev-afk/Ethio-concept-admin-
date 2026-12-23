@@ -4241,6 +4241,7 @@ export function createApiApp() {
           .select()
           .single();
         if (error) throw error;
+        invalidateQuestionDataCaches();
         res.status(201).json({
           ok: true,
           item: normalizeContentRow(data as Record<string, unknown>),
@@ -4366,6 +4367,7 @@ export function createApiApp() {
           .select()
           .single();
         if (error) throw error;
+        invalidateQuestionDataCaches();
         res.json({
           ok: true,
           item: normalizeContentRow(data as Record<string, unknown>),
@@ -4428,6 +4430,7 @@ export function createApiApp() {
           .delete()
           .eq('id', id);
         if (error) throw error;
+        invalidateQuestionDataCaches();
         res.json({ok: true, hfDeleted: hfDeleteResult});
       } catch (err) {
         const msg = formatServerError(err, 'Failed to delete content.');
@@ -4704,6 +4707,20 @@ export function createApiApp() {
   >();
   const HF_JSON_CACHE_TTL_MS = 15 * 60_000;
 
+  const QUESTION_ROWS_CACHE_TTL_MS = 60_000;
+  let questionPackRowsCache: {fetchedAt: number; rows: LearningContent[]} | null = null;
+  let supabaseQuestionsCache: {fetchedAt: number; items: QuestionItem[]} | null = null;
+
+  const HF_OVERVIEW_CACHE_TTL_MS = 5 * 60_000;
+  let hfOverviewCache: {fetchedAt: number; data: HuggingFaceOverview} | null = null;
+  let inFlightHfOverview: Promise<HuggingFaceOverview> | null = null;
+
+  const invalidateQuestionDataCaches = () => {
+    questionPackRowsCache = null;
+    supabaseQuestionsCache = null;
+    hfOverviewCache = null;
+  };
+
   const mapInBatches = async <T, R>(
     list: T[],
     batchSize: number,
@@ -4738,6 +4755,7 @@ export function createApiApp() {
   };
 
   const invalidateHfJsonCache = (url?: string | null) => {
+    invalidateQuestionDataCaches();
     if (!url) {
       hfJsonCache.clear();
       return;
@@ -4795,7 +4813,8 @@ export function createApiApp() {
   };
 
   const loadQuestionPackRows = async (
-    supabase: SupabaseClient | null
+    supabase: SupabaseClient | null,
+    forceRefresh = false
   ): Promise<LearningContent[]> => {
     if (!supabase) {
       return sampleStore.contents
@@ -4811,6 +4830,13 @@ export function createApiApp() {
             a.part_number - b.part_number
         );
     }
+    if (
+      !forceRefresh &&
+      questionPackRowsCache &&
+      Date.now() - questionPackRowsCache.fetchedAt < QUESTION_ROWS_CACHE_TTL_MS
+    ) {
+      return questionPackRowsCache.rows;
+    }
     const {data, error} = await supabase
       .from('learning_contents')
       .select('*')
@@ -4821,9 +4847,11 @@ export function createApiApp() {
       .order('part_number', {ascending: true})
       .limit(2000);
     if (error) throw error;
-    return (data || []).map((row) =>
+    const rows = (data || []).map((row) =>
       normalizeContentRow(row as Record<string, unknown>)
     );
+    questionPackRowsCache = {fetchedAt: Date.now(), rows};
+    return rows;
   };
 
   const fetchJsonPackWithRetry = async (opts: {
@@ -5320,8 +5348,16 @@ export function createApiApp() {
   };
 
   const loadSupabaseQuestionsTable = async (
-    supabase: SupabaseClient
+    supabase: SupabaseClient,
+    forceRefresh = false
   ): Promise<QuestionItem[]> => {
+    if (
+      !forceRefresh &&
+      supabaseQuestionsCache &&
+      Date.now() - supabaseQuestionsCache.fetchedAt < QUESTION_ROWS_CACHE_TTL_MS
+    ) {
+      return supabaseQuestionsCache.items;
+    }
     try {
       const {data, error} = await supabase
         .from('questions')
@@ -5351,6 +5387,7 @@ export function createApiApp() {
           updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : null,
         });
       }
+      supabaseQuestionsCache = {fetchedAt: Date.now(), items: out};
       return out;
     } catch {
       return [];
@@ -5408,7 +5445,8 @@ export function createApiApp() {
       const repo = await resolveHfRepoName(supabase);
 
       try {
-        const packRows = await loadQuestionPackRows(supabase);
+        const shouldRefreshRows = forceRefresh && packOffset === 0;
+        const packRows = await loadQuestionPackRows(supabase, shouldRefreshRows);
 
         // Demo mode without Supabase: serve sampleStore.questions grouped onto learning_contents packs
         if (!supabase) {
@@ -6030,6 +6068,7 @@ export function createApiApp() {
             .select()
             .maybeSingle();
           if (error) throw new Error(error.message);
+          invalidateQuestionDataCaches();
           res.json({
             ok: true,
             item: {
@@ -6162,6 +6201,7 @@ export function createApiApp() {
         try {
           const {error} = await supabase.from('questions').delete().eq('id', rowId);
           if (error) throw new Error(error.message);
+          invalidateQuestionDataCaches();
           res.json({ok: true});
         } catch (err) {
           res.status(502).json({
@@ -6303,7 +6343,10 @@ export function createApiApp() {
 
         if (dbIds.length > 0) {
           const {error} = await supabase.from('questions').delete().in('id', dbIds);
-          if (!error) deleted += dbIds.length;
+          if (!error) {
+            deleted += dbIds.length;
+            invalidateQuestionDataCaches();
+          }
         }
 
         if (packIndicesMap.size > 0) {
@@ -6471,7 +6514,10 @@ export function createApiApp() {
           if (patchFields.stream !== undefined) dbPatch.stream = patchFields.stream;
           if (patchFields.difficulty !== undefined) dbPatch.difficulty = patchFields.difficulty;
           const {error} = await supabase.from('questions').update(dbPatch).in('id', dbIds);
-          if (!error) updated += dbIds.length;
+          if (!error) {
+            updated += dbIds.length;
+            invalidateQuestionDataCaches();
+          }
         }
 
         if (packIndicesMap.size > 0) {
@@ -6775,7 +6821,28 @@ export function createApiApp() {
     async (req: Request, res: Response) => {
       const hfToken = (process.env.HF_TOKEN || '').trim();
       const forceRefresh = req.query.refresh === 'true';
+
+      if (
+        !forceRefresh &&
+        hfOverviewCache &&
+        Date.now() - hfOverviewCache.fetchedAt < HF_OVERVIEW_CACHE_TTL_MS
+      ) {
+        res.json(hfOverviewCache.data);
+        return;
+      }
+
+      if (!forceRefresh && inFlightHfOverview) {
+        try {
+          const shared = await inFlightHfOverview;
+          res.json(shared);
+          return;
+        } catch {
+          // Fall through to rebuild
+        }
+      }
+
       const supabase = getSupabase();
+      const buildOverview = async (): Promise<HuggingFaceOverview> => {
       const repo = await resolveHfRepoName(supabase);
 
       const authHeaders: Record<string, string> = {};
@@ -7069,7 +7136,22 @@ export function createApiApp() {
         unitBreakdown,
       };
 
-      res.json(overview);
+      hfOverviewCache = {fetchedAt: Date.now(), data: overview};
+      return overview;
+      };
+
+      const task = buildOverview();
+      if (!forceRefresh) inFlightHfOverview = task;
+      try {
+        const overview = await task;
+        res.json(overview);
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Could not build Hugging Face overview.'),
+        });
+      } finally {
+        if (inFlightHfOverview === task) inFlightHfOverview = null;
+      }
     }
   );
 
@@ -7119,6 +7201,8 @@ export function createApiApp() {
           if (!error) removedDb = true;
         }
       }
+
+      invalidateQuestionDataCaches();
 
       res.json({
         ok: true,

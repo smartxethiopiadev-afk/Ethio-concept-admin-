@@ -307,15 +307,18 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
   }, [loadContents]);
 
   useEffect(() => {
-    loadHfOverview();
-    loadAllItemsForCoverage();
-  }, [loadHfOverview, loadAllItemsForCoverage]);
+    if ((viewMode === 'hf' || viewMode === 'matrix') && !hfOverview && !hfLoading) {
+      loadHfOverview();
+    }
+  }, [viewMode, hfOverview, hfLoading, loadHfOverview]);
 
   const refreshAll = useCallback(() => {
     loadContents();
     loadAllItemsForCoverage();
-    loadHfOverview();
-  }, [loadContents, loadAllItemsForCoverage, loadHfOverview]);
+    if (viewMode === 'hf' || viewMode === 'matrix' || hfOverview) {
+      loadHfOverview();
+    }
+  }, [loadContents, loadAllItemsForCoverage, loadHfOverview, viewMode, hfOverview]);
 
   const hfUnitMap = useMemo(() => {
     const map = new Map<

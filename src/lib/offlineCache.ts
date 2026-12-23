@@ -72,9 +72,20 @@ function scheduleEncryptedPersist(): void {
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    memoryCacheMap = pruneCacheMap(memoryCacheMap);
-    saveEncryptedCachePayload(memoryCacheMap).catch(() => {});
-  }, 250);
+    const run = () => {
+      memoryCacheMap = pruneCacheMap(memoryCacheMap);
+      saveEncryptedCachePayload(memoryCacheMap).catch(() => {});
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      (
+        window as Window & {
+          requestIdleCallback: (cb: () => void, opts?: {timeout: number}) => number;
+        }
+      ).requestIdleCallback(run, {timeout: 3000});
+    } else {
+      run();
+    }
+  }, 2000);
 }
 
 export async function flushEncryptedCacheNow(): Promise<void> {
@@ -108,13 +119,16 @@ export function clearMemoryCacheOnly(): void {
 
 export function shouldCacheGetUrl(url: string): boolean {
   if (!url.startsWith('/api/')) return false;
-  // Never cache authentication endpoints, invite tokens, telegram bot management, or receipt blobs
+  // Never cache authentication endpoints, invite tokens, telegram bot management,
+  // receipt blobs, or multi-MB question bank / Hugging Face scan payloads that freeze the UI.
   if (
     url.startsWith('/api/auth/') ||
     url.startsWith('/api/invites') ||
     url.startsWith('/api/telegram/') ||
     url.startsWith('/api/team/test-email') ||
     url.startsWith('/api/receipt-image') ||
+    url.startsWith('/api/questions') ||
+    url.startsWith('/api/huggingface/overview') ||
     (url.startsWith('/api/playstore/reviews/') && url.endsWith('/reply'))
   ) {
     return false;
@@ -140,7 +154,7 @@ export function getCachedResponse<T>(url: string): CachedEntry<T> | null {
   const entry = memoryCacheMap[url];
   if (!entry || entry.data === undefined) return null;
   return {
-    data: stripSensitiveFields(entry.data) as T,
+    data: entry.data as T,
     cachedAt: entry.cachedAt,
   };
 }

@@ -1,4 +1,13 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {
+  memo,
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertTriangle,
   Check,
@@ -25,7 +34,7 @@ import {
   Unlink,
   Upload,
 } from 'lucide-react';
-import {apiRequest} from '../lib/api';
+import {apiRequest, getAuthToken} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
   STREAM_OPTIONS,
@@ -161,6 +170,250 @@ const EMPTY_FORM = {
   explanation: '',
 };
 
+const QUESTION_MEMORY_CACHE_TTL_MS = 10 * 60_000;
+
+interface QuestionsMemorySnapshot {
+  token: string | null;
+  savedAt: number;
+  allQuestions: QuestionItem[];
+  packs: QuestionPackSummary[];
+  gradeBreakdown: GradeQuestionSummary[];
+  unitBreakdown: QuestionUnitStat[];
+  overallCounts: OverallQuestionCounts | null;
+  diagnostics: QuestionDiagnostics | null;
+  hasWriteToken: boolean;
+  demoMode: boolean;
+}
+
+let questionsMemoryCache: QuestionsMemorySnapshot | null = null;
+
+// Per-object WeakMap caches so filtering & aggregation never recompute lowercase strings or normalized subjects
+const questionSearchIndex = new WeakMap<QuestionItem, string>();
+const questionNormSubIndex = new WeakMap<QuestionItem, string>();
+
+function getNormalizedQuestionSubject(item: QuestionItem): string {
+  const cached = questionNormSubIndex.get(item);
+  if (cached !== undefined) return cached;
+  const norm = (normalizeSubjectName(item.subject) || item.subject || 'General').trim();
+  questionNormSubIndex.set(item, norm);
+  return norm;
+}
+
+function getQuestionSearchBlob(item: QuestionItem): string {
+  const cached = questionSearchIndex.get(item);
+  if (cached !== undefined) return cached;
+  const blob =
+    `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`.toLowerCase();
+  questionSearchIndex.set(item, blob);
+  return blob;
+}
+
+interface QuestionRowProps {
+  item: QuestionItem;
+  isExpanded: boolean;
+  isConfirming: boolean;
+  isChecked: boolean;
+  isDeleting: boolean;
+  onToggleSelect: (id: string) => void;
+  onPreview: (id: string) => void;
+  onToggleExpand: (id: string) => void;
+  onEdit: (item: QuestionItem) => void;
+  onRequestDelete: (id: string) => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: (id: string) => void;
+}
+
+const QuestionRow = memo<QuestionRowProps>(
+  ({
+    item,
+    isExpanded,
+    isConfirming,
+    isChecked,
+    isDeleting,
+    onToggleSelect,
+    onPreview,
+    onToggleExpand,
+    onEdit,
+    onRequestDelete,
+    onCancelDelete,
+    onConfirmDelete,
+  }) => {
+    const cleanSub = getNormalizedQuestionSubject(item) || 'No subject';
+    const unitTitle = getCurriculumUnitTitle(cleanSub, item.grade, item.unit);
+    const shortUnitTitle = unitTitle.replace(/^Unit\s+\d+:\s*/i, '');
+
+    return (
+      <div
+        className={`transition-colors ${
+          isChecked
+            ? 'bg-emerald-50/50 dark:bg-emerald-950/20'
+            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+        }`}
+      >
+        <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="flex items-start gap-3 flex-1 min-w-0">
+            <input
+              type="checkbox"
+              checked={isChecked}
+              onChange={() => onToggleSelect(item.id)}
+              aria-label="Select question"
+              className="mt-1 w-4 h-4 accent-emerald-600 rounded shrink-0 cursor-pointer"
+            />
+            <button
+              type="button"
+              onClick={() => onPreview(item.id)}
+              className="text-left flex-1 min-w-0 space-y-1.5"
+            >
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                  G{item.grade}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  {cleanSub}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">
+                  Unit {item.unit}
+                  {shortUnitTitle && shortUnitTitle !== `Unit ${item.unit}`
+                    ? ` (${shortUnitTitle})`
+                    : ''}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    item.category === 'exam'
+                      ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                      : 'font-medium text-slate-600 dark:text-slate-400'
+                  }
+                >
+                  {item.category === 'exam'
+                    ? `Entrance${item.exam_year ? ` ${item.exam_year}` : ''}`
+                    : item.category === 'quiz'
+                      ? 'Quiz'
+                      : 'Practice'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{formatStreamLabel(item.stream)}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                  Ans: {item.correct_answer}
+                </span>
+              </div>
+              <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+                {item.question_text}
+              </p>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
+            <button
+              type="button"
+              onClick={() => onPreview(item.id)}
+              aria-label="Open question preview"
+              title="Open & read question"
+              className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">View</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleExpand(item.id)}
+              aria-label={isExpanded ? 'Collapse preview' : 'Expand options'}
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {isExpanded ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => onEdit(item)}
+              aria-label="Edit question"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+            </button>
+            {isConfirming ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => onConfirmDelete(item.id)}
+                  className="min-h-[36px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {isDeleting ? '...' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onCancelDelete}
+                  className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onRequestDelete(item.id)}
+                aria-label="Delete question"
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/40 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+              {(['A', 'B', 'C', 'D'] as const).map((key) => {
+                const optText = item.options[key];
+                if (!optText) return null;
+                const isRight = item.correct_answer === key;
+                return (
+                  <div
+                    key={key}
+                    className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
+                      isRight
+                        ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <span className="font-mono font-bold shrink-0">{key}.</span>
+                    <span className="flex-1">{optText}</span>
+                    {isRight && (
+                      <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {item.explanation && (
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                <strong className="font-semibold text-slate-800 dark:text-slate-200">
+                  Explanation:{' '}
+                </strong>
+                {item.explanation}
+              </p>
+            )}
+            {item.source_file && (
+              <p className="text-[11px] font-mono text-slate-400">
+                Source: {item.source_file}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+QuestionRow.displayName = 'QuestionRow';
+
 function formatFileBytes(bytes: number | null): string {
   if (!bytes || bytes <= 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
@@ -200,7 +453,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [unitFilter, setUnitFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [streamFilter, setStreamFilter] = useState('all');
-  const [pageSize, setPageSize] = useState<number | 'all'>(100);
+  const [pageSize, setPageSize] = useState<number | 'all'>(50);
   const [page, setPage] = useState(1);
 
   // Selection & Filter-level Bulk Edit / Delete state
@@ -289,7 +542,29 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   }, [searchQuery]);
 
   // Streams ALL real questions from Hugging Face pack-by-pack (0% -> 100%)
+  // and hydrates instantly from module-level memory cache when switching tabs.
   const loadQuestions = useCallback(async (refresh = false) => {
+    const currentToken = getAuthToken();
+    if (
+      !refresh &&
+      questionsMemoryCache &&
+      questionsMemoryCache.token === currentToken &&
+      Date.now() - questionsMemoryCache.savedAt < QUESTION_MEMORY_CACHE_TTL_MS &&
+      questionsMemoryCache.allQuestions.length > 0
+    ) {
+      setAllQuestions(questionsMemoryCache.allQuestions);
+      setPacks(questionsMemoryCache.packs);
+      setGradeBreakdown(questionsMemoryCache.gradeBreakdown);
+      setUnitBreakdown(questionsMemoryCache.unitBreakdown);
+      setOverallCounts(questionsMemoryCache.overallCounts);
+      setDiagnostics(questionsMemoryCache.diagnostics);
+      setHasWriteToken(questionsMemoryCache.hasWriteToken);
+      setDemoMode(questionsMemoryCache.demoMode);
+      setLoadingProgress(null);
+      setLoading(false);
+      return;
+    }
+
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
@@ -301,6 +576,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       percent: 0,
     });
     if (refresh) {
+      questionsMemoryCache = null;
       setAllQuestions([]);
       setPacks([]);
       setDiagnostics(null);
@@ -311,11 +587,18 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       const collected: QuestionItem[] = [];
       const seenItemKeys = new Set<string>();
       const failedPacksList: QuestionDiagnostics['failedPacks'] = [];
+      const subjectSet = new Set<string>();
+      let practiceCount = 0;
+      let examCount = 0;
       let dbTableCount = 0;
       let expectedTotal = 0;
       let totalPacks = 0;
       let packOffset = 0;
       let hasMore = true;
+      let latestHasWriteToken = true;
+      let latestDemoMode = false;
+      let latestGradeBreakdown: GradeQuestionSummary[] = [];
+      let latestUnitBreakdown: QuestionUnitStat[] = [];
 
       while (hasMore && packOffset < 2000 && loadSeqRef.current === seq) {
         const qs = new URLSearchParams();
@@ -327,8 +610,10 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         if (loadSeqRef.current !== seq) return;
 
         if (packOffset === 0) {
-          setHasWriteToken(res.hasWriteToken !== false);
-          setDemoMode(Boolean(res.demoMode));
+          latestHasWriteToken = res.hasWriteToken !== false;
+          latestDemoMode = Boolean(res.demoMode);
+          setHasWriteToken(latestHasWriteToken);
+          setDemoMode(latestDemoMode);
           if (res.overallCounts?.expectedTotal) {
             expectedTotal = res.overallCounts.expectedTotal;
           }
@@ -340,12 +625,18 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         }
 
         for (const item of res.items || []) {
-          const sub = (normalizeSubjectName(item.subject) || item.subject).toLowerCase();
+          const normSub = getNormalizedQuestionSubject(item);
+          const subLower = normSub.toLowerCase();
           const textKey = item.question_text.trim().toLowerCase().replace(/\s+/g, ' ');
-          const dedupKey = `${item.grade}|${sub}|${item.unit}|${item.category}|${textKey}`;
+          const dedupKey = `${item.grade}|${subLower}|${item.unit}|${item.category}|${textKey}`;
           if (seenItemKeys.has(dedupKey)) continue;
           seenItemKeys.add(dedupKey);
+          // Warm WeakMap search blob once during load so typing/filtering later is instant
+          getQuestionSearchBlob(item);
           collected.push(item);
+          if (item.category === 'exam') examCount += 1;
+          else practiceCount += 1;
+          if (normSub) subjectSet.add(normSub);
         }
 
         if (res.diagnostics?.failedPacks?.length) {
@@ -356,31 +647,29 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           }
         }
 
+        if (res.gradeBreakdown?.length) latestGradeBreakdown = res.gradeBreakdown;
+        if (res.unitBreakdown?.length) latestUnitBreakdown = res.unitBreakdown;
+
         totalPacks = res.totalPacks ?? packMap.size;
         const processedPacks = res.processedPacks ?? packMap.size;
         hasMore = Boolean(res.hasMorePacks);
 
         const nextPacks = Array.from(packMap.values());
-        setPacks(nextPacks);
-        setAllQuestions([...collected]);
-        if (res.gradeBreakdown?.length) setGradeBreakdown(res.gradeBreakdown);
-        if (res.unitBreakdown?.length) setUnitBreakdown(res.unitBreakdown);
-        setOverallCounts({
+        const nextOverall: OverallQuestionCounts = {
           total: collected.length,
-          practice: collected.filter((q) => q.category !== 'exam').length,
-          exam: collected.filter((q) => q.category === 'exam').length,
+          practice: practiceCount,
+          exam: examCount,
           packsCount: totalPacks || nextPacks.length,
-          subjectsCount: new Set(
-            collected.map((q) => normalizeSubjectName(q.subject) || q.subject).filter(Boolean)
-          ).size,
+          subjectsCount: subjectSet.size,
           failedPacksCount: failedPacksList.length,
           expectedTotal: Math.max(expectedTotal, collected.length),
-        });
-        setDiagnostics({
+        };
+        const nextDiagnostics: QuestionDiagnostics = {
           failedPacksCount: failedPacksList.length,
           failedPacks: failedPacksList.slice(0, 20),
           dbTableCount,
-        });
+        };
+        const snapshotItems = collected.slice();
 
         const pct =
           totalPacks > 0
@@ -394,7 +683,30 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           percent: hasMore ? Math.min(99, pct) : 100,
         });
 
-        if (!hasMore || (res.packs || []).length === 0) break;
+        startTransition(() => {
+          setPacks(nextPacks);
+          setAllQuestions(snapshotItems);
+          if (latestGradeBreakdown.length) setGradeBreakdown(latestGradeBreakdown);
+          if (latestUnitBreakdown.length) setUnitBreakdown(latestUnitBreakdown);
+          setOverallCounts(nextOverall);
+          setDiagnostics(nextDiagnostics);
+        });
+
+        if (!hasMore || (res.packs || []).length === 0) {
+          questionsMemoryCache = {
+            token: currentToken,
+            savedAt: Date.now(),
+            allQuestions: snapshotItems,
+            packs: nextPacks,
+            gradeBreakdown: latestGradeBreakdown,
+            unitBreakdown: latestUnitBreakdown,
+            overallCounts: nextOverall,
+            diagnostics: nextDiagnostics,
+            hasWriteToken: latestHasWriteToken,
+            demoMode: latestDemoMode,
+          };
+          break;
+        }
         packOffset = processedPacks;
       }
       setLoadingProgress(null);
@@ -432,8 +744,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
   useEffect(() => {
     loadQuestions();
-    loadHfOverview();
-  }, [loadQuestions, loadHfOverview]);
+  }, [loadQuestions]);
+
+  // Lazy-load Hugging Face sync tree only when the user actually opens the Hugging Face tab
+  useEffect(() => {
+    if (subTab === 'huggingface' && !hfOverview && !hfLoading) {
+      loadHfOverview();
+    }
+  }, [subTab, hfOverview, hfLoading, loadHfOverview]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -442,40 +760,52 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }, 5500);
   }, []);
 
-  // Instant client-side filtering across ALL loaded questions
+  // Defer filter values so clicks on grade/subject/unit/search controls always stay 60fps
+  const deferredSearch = useDeferredValue(debouncedSearch);
+  const deferredPackFilter = useDeferredValue(packFilter);
+  const deferredGradeFilter = useDeferredValue(gradeFilter);
+  const deferredSubjectFilter = useDeferredValue(subjectFilter);
+  const deferredUnitFilter = useDeferredValue(unitFilter);
+  const deferredCategoryFilter = useDeferredValue(categoryFilter);
+  const deferredStreamFilter = useDeferredValue(streamFilter);
+
+  // Instant client-side filtering across ALL loaded questions using precomputed WeakMap blobs
   const filteredQuestions = useMemo(() => {
-    const qLower = debouncedSearch.toLowerCase();
+    const qLower = deferredSearch.toLowerCase();
+    const wantedSubLower = deferredSubjectFilter.toLowerCase();
+    const wantedCatLower = deferredCategoryFilter.toLowerCase();
     return allQuestions.filter((item) => {
-      if (packFilter !== 'all' && item.content_id !== packFilter) return false;
-      if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) return false;
-      if (subjectFilter !== 'all') {
-        const normSub = (normalizeSubjectName(item.subject) || item.subject).toLowerCase();
-        if (normSub !== subjectFilter.toLowerCase()) return false;
+      if (deferredPackFilter !== 'all' && item.content_id !== deferredPackFilter) return false;
+      if (deferredGradeFilter !== 'all' && String(item.grade) !== deferredGradeFilter)
+        return false;
+      if (deferredSubjectFilter !== 'all') {
+        if (getNormalizedQuestionSubject(item).toLowerCase() !== wantedSubLower) return false;
       }
-      if (unitFilter !== 'all' && String(item.unit) !== unitFilter) return false;
+      if (deferredUnitFilter !== 'all' && String(item.unit) !== deferredUnitFilter) return false;
       if (
-        categoryFilter !== 'all' &&
-        item.category.toLowerCase() !== categoryFilter.toLowerCase()
+        deferredCategoryFilter !== 'all' &&
+        item.category.toLowerCase() !== wantedCatLower
       ) {
         return false;
       }
-      if (streamFilter !== 'all' && !matchesStreamFilter(item.stream, streamFilter)) {
+      if (
+        deferredStreamFilter !== 'all' &&
+        !matchesStreamFilter(item.stream, deferredStreamFilter)
+      ) {
         return false;
       }
       if (!qLower) return true;
-      return `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`
-        .toLowerCase()
-        .includes(qLower);
+      return getQuestionSearchBlob(item).includes(qLower);
     });
   }, [
     allQuestions,
-    packFilter,
-    gradeFilter,
-    subjectFilter,
-    unitFilter,
-    categoryFilter,
-    streamFilter,
-    debouncedSearch,
+    deferredPackFilter,
+    deferredGradeFilter,
+    deferredSubjectFilter,
+    deferredUnitFilter,
+    deferredCategoryFilter,
+    deferredStreamFilter,
+    deferredSearch,
   ]);
 
   const filteredTotal = filteredQuestions.length;
@@ -583,23 +913,127 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     return () => window.removeEventListener('keydown', onKey);
   }, [previewQuestion, previewIndex, questions]);
 
+  // Single-pass index of all questions by Grade / Subject / Unit so summary cards & matrix update in O(N)
+  const indexedStats = useMemo(() => {
+    const allSubjects = new Set<string>();
+    const gradeMap = new Map<
+      number,
+      {
+        total: number;
+        exam: number;
+        practice: number;
+        packsCount: number;
+        subjects: Set<string>;
+        units: Set<string>;
+      }
+    >();
+    const unitStatMap = new Map<
+      string,
+      {total: number; practice: number; exam: number; quiz: number}
+    >();
+    const unitsByGradeSubject = new Map<string, Set<number>>();
+    let totalExam = 0;
+    let totalPractice = 0;
+
+    for (const g of [9, 10, 11, 12]) {
+      gradeMap.set(g, {
+        total: 0,
+        exam: 0,
+        practice: 0,
+        packsCount: 0,
+        subjects: new Set(),
+        units: new Set(),
+      });
+    }
+    for (const p of packs) {
+      const gm = gradeMap.get(p.grade);
+      if (gm) {
+        gm.packsCount += 1;
+        const ps = normalizeSubjectName(p.subject) || p.subject;
+        if (ps) gm.subjects.add(ps);
+      }
+    }
+
+    if (allQuestions.length > 0) {
+      for (const q of allQuestions) {
+        const sub = getNormalizedQuestionSubject(q);
+        const subLower = sub.toLowerCase();
+        const u = Math.max(1, Number(q.unit) || 1);
+        if (sub) allSubjects.add(sub);
+        if (q.category === 'exam') totalExam += 1;
+        else totalPractice += 1;
+
+        const gm = gradeMap.get(q.grade);
+        if (gm) {
+          gm.total += 1;
+          if (q.category === 'exam') gm.exam += 1;
+          else gm.practice += 1;
+          if (sub) gm.subjects.add(sub);
+          gm.units.add(`${subLower}|${u}`);
+        }
+
+        const uKey = `${q.grade}|${subLower}|${u}`;
+        let cur = unitStatMap.get(uKey);
+        if (!cur) {
+          cur = {total: 0, practice: 0, exam: 0, quiz: 0};
+          unitStatMap.set(uKey, cur);
+        }
+        cur.total += 1;
+        if (q.category === 'exam') cur.exam += 1;
+        else if (q.category === 'quiz') cur.quiz += 1;
+        else cur.practice += 1;
+
+        const gsKey = `${q.grade}|${subLower}`;
+        let uSet = unitsByGradeSubject.get(gsKey);
+        if (!uSet) {
+          uSet = new Set();
+          unitsByGradeSubject.set(gsKey, uSet);
+        }
+        uSet.add(u);
+      }
+    } else {
+      for (const ub of unitBreakdown) {
+        const sub = (normalizeSubjectName(ub.subject) || ub.subject || 'General').trim();
+        const subLower = sub.toLowerCase();
+        const uKey = `${ub.grade}|${subLower}|${ub.unit}`;
+        let cur = unitStatMap.get(uKey);
+        if (!cur) {
+          cur = {total: 0, practice: 0, exam: 0, quiz: 0};
+          unitStatMap.set(uKey, cur);
+        }
+        cur.total += ub.total;
+        cur.practice += ub.practice;
+        cur.exam += ub.exam;
+        cur.quiz += ub.quiz;
+
+        const gsKey = `${ub.grade}|${subLower}`;
+        let uSet = unitsByGradeSubject.get(gsKey);
+        if (!uSet) {
+          uSet = new Set();
+          unitsByGradeSubject.set(gsKey, uSet);
+        }
+        uSet.add(ub.unit);
+      }
+    }
+
+    return {
+      totalExam,
+      totalPractice,
+      subjectsCount: allSubjects.size,
+      gradeMap,
+      unitStatMap,
+      unitsByGradeSubject,
+    };
+  }, [allQuestions, packs, unitBreakdown]);
+
   const summaryCounts = useMemo<OverallQuestionCounts>(() => {
     if (allQuestions.length > 0) {
-      let exam = 0;
-      let practice = 0;
-      const subSet = new Set<string>();
-      for (const q of allQuestions) {
-        if (q.category === 'exam') exam += 1;
-        else practice += 1;
-        const norm = normalizeSubjectName(q.subject) || q.subject;
-        if (norm) subSet.add(norm);
-      }
       return {
         total: Math.max(allQuestions.length, overallCounts?.total ?? 0),
-        exam,
-        practice,
+        exam: indexedStats.totalExam,
+        practice: indexedStats.totalPractice,
         packsCount: packs.length || overallCounts?.packsCount || 0,
-        subjectsCount: subSet.size || overallCounts?.subjectsCount || 0,
+        subjectsCount: indexedStats.subjectsCount || overallCounts?.subjectsCount || 0,
         failedPacksCount: overallCounts?.failedPacksCount,
         expectedTotal: overallCounts?.expectedTotal,
       };
@@ -612,32 +1046,20 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       packsCount: packs.length,
       subjectsCount: subjects.length,
     };
-  }, [allQuestions, overallCounts, packs.length, subjects.length]);
+  }, [allQuestions.length, indexedStats, overallCounts, packs.length, subjects.length]);
 
   const resolvedGradeBreakdown = useMemo<GradeQuestionSummary[]>(() => {
     if (allQuestions.length > 0) {
       return [9, 10, 11, 12].map((g) => {
-        const gq = allQuestions.filter((q) => q.grade === g);
-        const gp = packs.filter((p) => p.grade === g);
-        const subs = new Set<string>();
-        const units = new Set<string>();
-        let exam = 0;
-        let practice = 0;
-        for (const q of gq) {
-          if (q.category === 'exam') exam += 1;
-          else practice += 1;
-          const s = normalizeSubjectName(q.subject) || q.subject || 'General';
-          if (s) subs.add(s);
-          units.add(`${s.toLowerCase()}|${q.unit || 1}`);
-        }
+        const gm = indexedStats.gradeMap.get(g)!;
         return {
           grade: g,
-          total: gq.length,
-          practice,
-          exam,
-          packsCount: gp.length,
-          subjectsCount: subs.size,
-          coveredUnits: units.size,
+          total: gm.total,
+          practice: gm.practice,
+          exam: gm.exam,
+          packsCount: gm.packsCount,
+          subjectsCount: gm.subjects.size,
+          coveredUnits: gm.units.size,
         };
       });
     }
@@ -651,54 +1073,19 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       subjectsCount: 0,
       coveredUnits: 0,
     }));
-  }, [allQuestions, gradeBreakdown, packs]);
+  }, [allQuestions.length, indexedStats, gradeBreakdown]);
 
-  // Build exact Grade -> Subject -> Unit + Remaining Units map from real loaded questions (or server unitBreakdown while streaming)
+  // Build exact Grade -> Subject -> Unit + Remaining Units map from indexed stats
   const gradeSubjectUnitTree = useMemo(() => {
-    const unitStatMap = new Map<
-      string,
-      {total: number; practice: number; exam: number; quiz: number}
-    >();
-
-    if (allQuestions.length > 0) {
-      for (const q of allQuestions) {
-        const sub = (normalizeSubjectName(q.subject) || q.subject || 'General').trim();
-        const u = Math.max(1, Number(q.unit) || 1);
-        const key = `${q.grade}|${sub.toLowerCase()}|${u}`;
-        const cur = unitStatMap.get(key) || {total: 0, practice: 0, exam: 0, quiz: 0};
-        cur.total += 1;
-        if (q.category === 'exam') cur.exam += 1;
-        else if (q.category === 'quiz') cur.quiz += 1;
-        else cur.practice += 1;
-        unitStatMap.set(key, cur);
-      }
-    } else {
-      for (const ub of unitBreakdown) {
-        const sub = (normalizeSubjectName(ub.subject) || ub.subject || 'General').trim();
-        const key = `${ub.grade}|${sub.toLowerCase()}|${ub.unit}`;
-        const cur = unitStatMap.get(key) || {total: 0, practice: 0, exam: 0, quiz: 0};
-        cur.total += ub.total;
-        cur.practice += ub.practice;
-        cur.exam += ub.exam;
-        cur.quiz += ub.quiz;
-        unitStatMap.set(key, cur);
-      }
-    }
-
+    const {unitStatMap, unitsByGradeSubject, gradeMap} = indexedStats;
     const gradesToShow =
       gradeFilter === 'all' ? [9, 10, 11, 12] : [Number(gradeFilter)];
 
     return gradesToShow.map((g) => {
       const subjectSet = new Set<string>(getSubjectsForGrade(g));
-      for (const q of allQuestions) {
-        if (q.grade !== g) continue;
-        const s = normalizeSubjectName(q.subject) || q.subject;
-        if (s) subjectSet.add(s);
-      }
-      for (const p of packs) {
-        if (p.grade !== g) continue;
-        const s = normalizeSubjectName(p.subject) || p.subject;
-        if (s) subjectSet.add(s);
+      const gm = gradeMap.get(g);
+      if (gm) {
+        for (const s of gm.subjects) subjectSet.add(s);
       }
       if (subjectFilter !== 'all') {
         const wanted = subjectFilter.toLowerCase();
@@ -712,12 +1099,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         .map((sub) => {
           const officialUnits = getCurriculumUnits(sub, g);
           const unitNums = new Set<number>(officialUnits.map((u) => u.unitNumber));
-          // Also include any extra unit numbers found in live data (e.g. Amharic / Aptitude / Entrance)
-          for (const key of unitStatMap.keys()) {
-            const [kg, ks, ku] = key.split('|');
-            if (Number(kg) === g && ks === sub.toLowerCase()) {
-              unitNums.add(Number(ku));
-            }
+          const extraUnits = unitsByGradeSubject.get(`${g}|${sub.toLowerCase()}`);
+          if (extraUnits) {
+            for (const u of extraUnits) unitNums.add(u);
           }
           if (unitNums.size === 0) {
             unitNums.add(1);
@@ -786,9 +1170,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       };
     });
   }, [
-    allQuestions,
-    unitBreakdown,
-    packs,
+    indexedStats,
     gradeFilter,
     subjectFilter,
     unitCoverageFilter,
@@ -849,7 +1231,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     setEditorOpen(true);
   };
 
-  const openEditModal = (item: QuestionItem) => {
+  const openEditModal = useCallback((item: QuestionItem) => {
     setEditingId(item.id);
     setForm({
       content_id: item.content_id || '',
@@ -881,7 +1263,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     });
     setFormError(null);
     setEditorOpen(true);
-  };
+  }, []);
 
   const handleSaveQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -926,7 +1308,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       }
       setEditorOpen(false);
       await loadQuestions(true);
-      loadHfOverview();
+      if (subTab === 'huggingface') loadHfOverview(true);
+      else setHfOverview(null);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save question.');
     } finally {
@@ -934,33 +1317,45 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }
   };
 
-  const handleDeleteQuestion = async (id: string) => {
-    setDeletingId(id);
-    setError(null);
-    try {
-      await apiRequest(`/api/questions/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-      });
-      setConfirmDeleteId(null);
-      if (expandedId === id) setExpandedId(null);
-      if (previewId === id) setPreviewId(null);
-      setSelectedIds((prev) => {
-        if (!prev.has(id)) return prev;
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-      showNotice('Question deleted from learning_contents pack.');
-      await loadQuestions(true);
-      loadHfOverview();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete question.');
-    } finally {
-      setDeletingId(null);
-    }
-  };
+  const handleDeleteQuestion = useCallback(
+    async (id: string) => {
+      setDeletingId(id);
+      setError(null);
+      try {
+        await apiRequest(`/api/questions/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        });
+        setConfirmDeleteId(null);
+        setExpandedId((prev) => (prev === id ? null : prev));
+        setPreviewId((prev) => (prev === id ? null : prev));
+        setSelectedIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+        showNotice('Question deleted from learning_contents pack.');
+        await loadQuestions(true);
+        if (subTab === 'huggingface') loadHfOverview(true);
+        else setHfOverview(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to delete question.');
+      } finally {
+        setDeletingId(null);
+      }
+    },
+    [loadQuestions, loadHfOverview, showNotice, subTab]
+  );
 
-  const toggleSelectId = (id: string) => {
+  const handleToggleExpand = useCallback((id: string) => {
+    setExpandedId((prev) => (prev === id ? null : id));
+  }, []);
+
+  const handleCancelDelete = useCallback(() => {
+    setConfirmDeleteId(null);
+  }, []);
+
+  const toggleSelectId = useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -968,7 +1363,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       return next;
     });
     setConfirmBulkDelete('none');
-  };
+  }, []);
 
   const handleBulkDeleteIds = async (target: 'selected' | 'filtered') => {
     const idsToDelete =
@@ -2038,7 +2433,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             <button
               key={tab.id}
               type="button"
-              onClick={() => setSubTab(tab.id)}
+              onClick={() => startTransition(() => setSubTab(tab.id))}
               className={`relative pb-3 text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 active
                   ? 'text-emerald-700 dark:text-emerald-400'
@@ -2429,187 +2824,23 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 </div>
 
                 <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {questions.map((item) => {
-                    const isExpanded = expandedId === item.id;
-                    const isConfirming = confirmDeleteId === item.id;
-                    const isChecked = selectedIds.has(item.id);
-                    const cleanSub = normalizeSubjectName(item.subject) || 'No subject';
-                    const unitTitle = getCurriculumUnitTitle(cleanSub, item.grade, item.unit);
-                    const shortUnitTitle = unitTitle.replace(/^Unit\s+\d+:\s*/i, '');
-                    return (
-                      <div
-                        key={item.id}
-                        className={`transition-colors ${
-                          isChecked
-                            ? 'bg-emerald-50/50 dark:bg-emerald-950/20'
-                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
-                        }`}
-                      >
-                        <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                          <div className="flex items-start gap-3 flex-1 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={() => toggleSelectId(item.id)}
-                              aria-label="Select question"
-                              className="mt-1 w-4 h-4 accent-emerald-600 rounded shrink-0 cursor-pointer"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setPreviewId(item.id)}
-                              className="text-left flex-1 min-w-0 space-y-1.5"
-                            >
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
-                                G{item.grade}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-medium text-slate-700 dark:text-slate-300">
-                                {cleanSub}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                Unit {item.unit}
-                                {shortUnitTitle && shortUnitTitle !== `Unit ${item.unit}`
-                                  ? ` (${shortUnitTitle})`
-                                  : ''}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span
-                                className={
-                                  item.category === 'exam'
-                                    ? 'font-semibold text-emerald-700 dark:text-emerald-400'
-                                    : 'font-medium text-slate-600 dark:text-slate-400'
-                                }
-                              >
-                                {item.category === 'exam'
-                                  ? `Entrance${item.exam_year ? ` ${item.exam_year}` : ''}`
-                                  : item.category === 'quiz'
-                                    ? 'Quiz'
-                                    : 'Practice'}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>{formatStreamLabel(item.stream)}</span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                                Ans: {item.correct_answer}
-                              </span>
-                            </div>
-                            <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
-                              {item.question_text}
-                            </p>
-                          </button>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewId(item.id)}
-                              aria-label="Open question preview"
-                              title="Open & read question"
-                              className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span className="hidden sm:inline">View</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedId((prev) => (prev === item.id ? null : item.id))
-                              }
-                              aria-label={isExpanded ? 'Collapse preview' : 'Expand options'}
-                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              {isExpanded ? (
-                                <ChevronUp className="w-4 h-4" />
-                              ) : (
-                                <ChevronDown className="w-4 h-4" />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(item)}
-                              aria-label="Edit question"
-                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                            {isConfirming ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  disabled={deletingId === item.id}
-                                  onClick={() => handleDeleteQuestion(item.id)}
-                                  className="min-h-[36px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
-                                >
-                                  {deletingId === item.id ? '...' : 'Confirm'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(item.id)}
-                                aria-label="Delete question"
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {isExpanded && (
-                          <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/40 space-y-3">
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
-                              {(['A', 'B', 'C', 'D'] as const).map((key) => {
-                                const optText = item.options[key];
-                                if (!optText) return null;
-                                const isRight = item.correct_answer === key;
-                                return (
-                                  <div
-                                    key={key}
-                                    className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
-                                      isRight
-                                        ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
-                                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                                    }`}
-                                  >
-                                    <span className="font-mono font-bold shrink-0">
-                                      {key}.
-                                    </span>
-                                    <span className="flex-1">{optText}</span>
-                                    {isRight && (
-                                      <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                            {item.explanation && (
-                              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                                <strong className="font-semibold text-slate-800 dark:text-slate-200">
-                                  Explanation:{' '}
-                                </strong>
-                                {item.explanation}
-                              </p>
-                            )}
-                            {item.source_file && (
-                              <p className="text-[11px] font-mono text-slate-400">
-                                Source: {item.source_file}
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {questions.map((item) => (
+                    <QuestionRow
+                      key={item.id}
+                      item={item}
+                      isExpanded={expandedId === item.id}
+                      isConfirming={confirmDeleteId === item.id}
+                      isChecked={selectedIds.has(item.id)}
+                      isDeleting={deletingId === item.id}
+                      onToggleSelect={toggleSelectId}
+                      onPreview={setPreviewId}
+                      onToggleExpand={handleToggleExpand}
+                      onEdit={openEditModal}
+                      onRequestDelete={setConfirmDeleteId}
+                      onCancelDelete={handleCancelDelete}
+                      onConfirmDelete={handleDeleteQuestion}
+                    />
+                  ))}
                 </div>
 
                 {totalPages > 1 && (
