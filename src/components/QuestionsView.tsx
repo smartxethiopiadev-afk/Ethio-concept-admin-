@@ -8,6 +8,8 @@ import {
   ChevronRight,
   ChevronUp,
   CloudUpload,
+  Code2,
+  Copy,
   Download,
   Edit3,
   ExternalLink,
@@ -26,7 +28,6 @@ import {
 import {apiRequest} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
-  OFFICIAL_CURRICULUM_SUBJECTS,
   STREAM_OPTIONS,
   formatStreamLabel,
   getCurriculumUnits,
@@ -40,10 +41,14 @@ import {
 import {
   ENTRANCE_EXAM_SAMPLES,
   PRACTICE_QUIZ_SAMPLES,
+  buildSampleJsonText,
   downloadQuestionsAsCsv,
   downloadQuestionsAsExcel,
   downloadQuestionsAsJson,
-  parseQuestionsFile,
+  parseMultipleQuestionFiles,
+  parseQuestionsFromJsonObject,
+  rebuildMultiFileSummary,
+  type ParsedFileEntry,
   type ParsedImportResult,
   type ParsedQuestionDraft,
 } from '../lib/questionIO';
@@ -227,8 +232,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [hfDeleteDbToo, setHfDeleteDbToo] = useState(false);
   const [deletingHfPath, setDeletingHfPath] = useState<string | null>(null);
 
-  // Import / Export state
+  // Import / Export & Sample JSON Form state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const addMoreFileInputRef = useRef<HTMLInputElement | null>(null);
   const loadSeqRef = useRef(0);
   const [dragActive, setDragActive] = useState(false);
   const [importFileName, setImportFileName] = useState<string | null>(null);
@@ -236,6 +242,16 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [parsingFile, setParsingFile] = useState(false);
   const [importTargetPackId, setImportTargetPackId] = useState('');
   const [committingImport, setCommittingImport] = useState(false);
+  const [importProgress, setImportProgress] = useState<{
+    batch: number;
+    totalBatches: number;
+    saved: number;
+    total: number;
+  } | null>(null);
+  const [jsonFormMode, setJsonFormMode] = useState<'practice' | 'exam' | 'pack'>('practice');
+  const [jsonFormText, setJsonFormText] = useState(() => buildSampleJsonText('practice'));
+  const [jsonFormError, setJsonFormError] = useState<string | null>(null);
+  const [copiedJsonSample, setCopiedJsonSample] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
 
   useEffect(() => {
@@ -852,22 +868,94 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }
   };
 
-  // File Import Handlers
-  const handleFileSelected = async (file: File | null) => {
-    if (!file) return;
+  // File Import Handlers (Multi-file + Sample JSON Form)
+  const formatImportLabel = (files: ParsedFileEntry[] | undefined, fallback: string) => {
+    if (!files || files.length === 0) return fallback;
+    if (files.length === 1) return files[0].fileName;
+    return `${files.length} files (${files.reduce((acc, f) => acc + f.valid.length, 0).toLocaleString()} valid)`;
+  };
+
+  const handleFilesSelected = async (fileList: File[] | FileList | null, append = false) => {
+    const files = fileList ? Array.from(fileList) : [];
+    if (files.length === 0) return;
     setParsingFile(true);
     setError(null);
-    setImportFileName(file.name);
     try {
-      const parsed = await parseQuestionsFile(file);
+      const existing = append && importPreview?.files ? importPreview.files : [];
+      const parsed = await parseMultipleQuestionFiles(files, existing);
       setImportPreview(parsed);
+      setImportFileName(formatImportLabel(parsed.files, files[0].name));
+      showNotice(
+        `Parsed ${files.length} ${files.length === 1 ? 'file' : 'files'}: ${parsed.valid.length.toLocaleString()} valid question(s) ready.`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not parse uploaded file.');
-      setImportPreview(null);
+      setError(err instanceof Error ? err.message : 'Could not parse uploaded files.');
+      if (!append) setImportPreview(null);
     } finally {
       setParsingFile(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      if (addMoreFileInputRef.current) addMoreFileInputRef.current.value = '';
     }
+  };
+
+  const handleRemoveImportFile = (fileId: string) => {
+    if (!importPreview?.files) return;
+    const nextFiles = importPreview.files.filter((f) => f.id !== fileId);
+    if (nextFiles.length === 0) {
+      setImportPreview(null);
+      setImportFileName(null);
+      return;
+    }
+    const rebuilt = rebuildMultiFileSummary(nextFiles);
+    setImportPreview(rebuilt);
+    setImportFileName(formatImportLabel(rebuilt.files, 'bulk-upload'));
+  };
+
+  const commitBulkItemsInBatches = async (
+    itemsToSave: ParsedQuestionDraft[],
+    sourceLabel: string
+  ) => {
+    const BATCH_SIZE = 500;
+    // Sort by grade -> subject -> unit -> category so each pack stays grouped in fewer commits
+    const ordered = [...itemsToSave].sort((a, b) => {
+      if (a.grade !== b.grade) return a.grade - b.grade;
+      const subCmp = a.subject.localeCompare(b.subject);
+      if (subCmp !== 0) return subCmp;
+      if (a.unit !== b.unit) return a.unit - b.unit;
+      return a.category.localeCompare(b.category);
+    });
+
+    const batches: ParsedQuestionDraft[][] = [];
+    for (let i = 0; i < ordered.length; i += BATCH_SIZE) {
+      batches.push(ordered.slice(i, i + BATCH_SIZE));
+    }
+
+    let totalInserted = 0;
+    let totalSkipped = 0;
+    let maxPacksUpdated = 0;
+
+    for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+      const batch = batches[bIdx];
+      setImportProgress({
+        batch: bIdx + 1,
+        totalBatches: batches.length,
+        saved: totalInserted,
+        total: ordered.length,
+      });
+      const res = await apiRequest<BulkImportResponse>('/api/questions/bulk', {
+        method: 'POST',
+        body: JSON.stringify({
+          content_id: importTargetPackId || undefined,
+          source_file: sourceLabel || 'bulk-upload',
+          items: batch,
+        }),
+      });
+      totalInserted += res.inserted || 0;
+      totalSkipped += res.skipped || 0;
+      maxPacksUpdated = Math.max(maxPacksUpdated, res.packsUpdated || 1);
+    }
+
+    return {totalInserted, totalSkipped, packsUpdated: maxPacksUpdated};
   };
 
   const handleCommitBulkImport = async () => {
@@ -875,17 +963,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     setCommittingImport(true);
     setError(null);
     try {
-      const res = await apiRequest<BulkImportResponse>('/api/questions/bulk', {
-        method: 'POST',
-        body: JSON.stringify({
-          content_id: importTargetPackId || undefined,
-          source_file: importFileName || 'bulk-upload',
-          items: importPreview.valid,
-        }),
-      });
+      const res = await commitBulkItemsInBatches(
+        importPreview.valid,
+        importFileName || 'bulk-upload'
+      );
       showNotice(
-        `Saved ${res.inserted} questions into ${res.packsUpdated || 1} learning_contents pack(s)${
-          res.skipped > 0 ? ` (${res.skipped} skipped)` : ''
+        `Saved ${res.totalInserted.toLocaleString()} questions across ${res.packsUpdated} pack(s)${
+          res.totalSkipped > 0 ? ` (${res.totalSkipped} skipped)` : ''
         }.`
       );
       setImportPreview(null);
@@ -898,6 +982,108 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       setError(err instanceof Error ? err.message : 'Bulk import failed.');
     } finally {
       setCommittingImport(false);
+      setImportProgress(null);
+    }
+  };
+
+  const handleLoadJsonSample = (mode: 'practice' | 'exam' | 'pack') => {
+    setJsonFormMode(mode);
+    setJsonFormError(null);
+    const activeOverrides = {
+      grade: gradeFilter !== 'all' ? Number(gradeFilter) : undefined,
+      subject: subjectFilter !== 'all' ? subjectFilter : undefined,
+      unit: unitFilter !== 'all' ? Number(unitFilter) : undefined,
+    };
+    setJsonFormText(buildSampleJsonText(mode, activeOverrides));
+  };
+
+  const handleCopyJsonSample = async () => {
+    try {
+      await navigator.clipboard.writeText(jsonFormText);
+      setCopiedJsonSample(true);
+      setTimeout(() => setCopiedJsonSample(false), 2000);
+    } catch {
+      setJsonFormError('Could not copy automatically. Select the text and copy manually.');
+    }
+  };
+
+  const parseJsonFormPayload = (): ParsedImportResult | null => {
+    setJsonFormError(null);
+    const trimmed = jsonFormText.trim();
+    if (!trimmed) {
+      setJsonFormError('Paste or write JSON questions before validating.');
+      return null;
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(trimmed);
+    } catch {
+      setJsonFormError('Invalid JSON syntax. Check commas, quotes, and brackets.');
+      return null;
+    }
+    const result = parseQuestionsFromJsonObject(parsedJson, `json-form-${jsonFormMode}.json`);
+    if (result.valid.length === 0 && result.errors.length === 0) {
+      setJsonFormError(
+        'No questions found. Use { "questions": [...] }, { "practice": [...], "exam": [...] }, or an array [...].'
+      );
+      return null;
+    }
+    return result;
+  };
+
+  const handlePreviewJsonForm = () => {
+    const parsed = parseJsonFormPayload();
+    if (!parsed) return;
+    const entryName = `json-form-${jsonFormMode}.json`;
+    const newEntry: ParsedFileEntry = {
+      id: `${entryName}-${Date.now()}`,
+      fileName: entryName,
+      fileSize: new Blob([jsonFormText]).size,
+      sourceType: 'json',
+      valid: parsed.valid,
+      errors: parsed.errors,
+    };
+    const existing = (importPreview?.files || []).filter(
+      (f) => !f.fileName.startsWith('json-form-')
+    );
+    const merged = rebuildMultiFileSummary([...existing, newEntry]);
+    setImportPreview(merged);
+    setImportFileName(formatImportLabel(merged.files, entryName));
+    if (parsed.valid.length === 0) {
+      setJsonFormError(parsed.errors[0]?.message || 'All JSON items failed validation.');
+    } else {
+      showNotice(
+        `Added ${parsed.valid.length} question(s) from Sample JSON Form to preview.`
+      );
+    }
+  };
+
+  const handleSaveJsonFormDirectly = async () => {
+    const parsed = parseJsonFormPayload();
+    if (!parsed) return;
+    if (parsed.valid.length === 0) {
+      setJsonFormError(parsed.errors[0]?.message || 'Fix JSON errors before saving.');
+      return;
+    }
+    setCommittingImport(true);
+    setError(null);
+    setJsonFormError(null);
+    try {
+      const res = await commitBulkItemsInBatches(
+        parsed.valid,
+        `json-form-${jsonFormMode}.json`
+      );
+      showNotice(
+        `Saved ${res.totalInserted.toLocaleString()} question(s) from JSON Form into ${res.packsUpdated} pack(s).`
+      );
+      await loadQuestions(true);
+      loadHfOverview();
+      setSubTab('bank');
+    } catch (err) {
+      setJsonFormError(err instanceof Error ? err.message : 'Failed to save JSON questions.');
+    } finally {
+      setCommittingImport(false);
+      setImportProgress(null);
     }
   };
 
@@ -2550,7 +2736,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       {/* ==================== TAB 3: IMPORT / EXPORT & SAMPLES ==================== */}
       {subTab === 'io' && (
         <div className="space-y-4">
-          {/* Drag & Drop File Upload */}
+          {/* Multi-File Drag & Drop Upload */}
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -2560,8 +2746,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             onDrop={(e) => {
               e.preventDefault();
               setDragActive(false);
-              const file = e.dataTransfer.files?.[0] || null;
-              handleFileSelected(file);
+              handleFilesSelected(e.dataTransfer.files, Boolean(importPreview?.files?.length));
             }}
             className={`rounded-xl border-2 border-dashed p-6 sm:p-8 text-center transition-colors ${
               dragActive
@@ -2571,43 +2756,78 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           >
             <FileUp className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
             <h3 className="mt-2 font-display text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
-              Upload Questions File (CSV, Excel, or JSON)
+              Upload Multiple Question Files (JSON, CSV, or Excel)
             </h3>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-              Supports <span className="font-mono">.xlsx</span>,{' '}
-              <span className="font-mono">.xls</span>,{' '}
-              <span className="font-mono">.csv</span>, and Hugging Face{' '}
-              <span className="font-mono">.json</span> formats with automatic column mapping &amp; validation preview.
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
+              Select or drag &amp; drop one or many <span className="font-mono">.json</span>,{' '}
+              <span className="font-mono">.xlsx</span>, <span className="font-mono">.xls</span>, or{' '}
+              <span className="font-mono">.csv</span> files at once. All files are combined, validated, and auto-grouped by Grade, Subject &amp; Unit.
             </p>
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept=".json,.csv,.xlsx,.xls"
               className="hidden"
-              onChange={(e) => handleFileSelected(e.target.files?.[0] || null)}
+              onChange={(e) => handleFilesSelected(e.target.files, false)}
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={parsingFile}
-              className="mt-4 inline-flex items-center justify-center gap-2 min-h-[42px] px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-60"
-            >
-              <Upload className="w-4 h-4" />
-              <span>{parsingFile ? 'Reading file...' : 'Choose File'}</span>
-            </button>
+            <input
+              ref={addMoreFileInputRef}
+              type="file"
+              multiple
+              accept=".json,.csv,.xlsx,.xls"
+              className="hidden"
+              onChange={(e) => handleFilesSelected(e.target.files, true)}
+            />
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={parsingFile}
+                className="inline-flex items-center justify-center gap-2 min-h-[42px] px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-60"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{parsingFile ? 'Reading files...' : 'Choose Multiple Files'}</span>
+              </button>
+              {importPreview?.files && importPreview.files.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => addMoreFileInputRef.current?.click()}
+                  disabled={parsingFile}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-60"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add More Files</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Live Import Preview */}
+          {importProgress && (
+            <div
+              role="status"
+              className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-3"
+            >
+              <span>
+                Uploading batch {importProgress.batch} of {importProgress.totalBatches} to Hugging Face &amp; learning_contents...
+              </span>
+              <span className="font-mono font-semibold tabular-nums">
+                {importProgress.saved.toLocaleString()} / {importProgress.total.toLocaleString()}
+              </span>
+            </div>
+          )}
+
+          {/* Live Multi-File Validation Preview */}
           {importPreview && (
             <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
               <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                     Validation Preview · <span className="font-mono">{importFileName}</span>
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                     <strong className="text-emerald-700 dark:text-emerald-400">
-                      {importPreview.valid.length} valid
+                      {importPreview.valid.length.toLocaleString()} valid
                     </strong>{' '}
                     ·{' '}
                     <strong
@@ -2617,8 +2837,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                           : 'text-slate-500'
                       }
                     >
-                      {importPreview.errors.length} errors
+                      {importPreview.errors.length.toLocaleString()} errors
                     </strong>
+                    {importPreview.files && importPreview.files.length > 1
+                      ? ` across ${importPreview.files.length} files`
+                      : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2645,7 +2868,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                     }}
                     className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
                   >
-                    Discard
+                    Discard All
                   </button>
                   <button
                     type="button"
@@ -2655,10 +2878,52 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   >
                     {committingImport
                       ? 'Saving...'
-                      : `Save ${importPreview.valid.length} to Pack`}
+                      : `Save ${importPreview.valid.length.toLocaleString()} to Pack`}
                   </button>
                 </div>
               </div>
+
+              {/* Per-File Breakdown */}
+              {importPreview.files && importPreview.files.length > 0 && (
+                <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                    Uploaded Files ({importPreview.files.length})
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {importPreview.files.map((f) => (
+                      <div
+                        key={f.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            {f.fileName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {formatFileBytes(f.fileSize)} ·{' '}
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                              {f.valid.length} valid
+                            </span>
+                            {f.errors.length > 0 && (
+                              <span className="text-red-600 dark:text-red-400 font-semibold ml-1.5">
+                                · {f.errors.length} err
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveImportFile(f.id)}
+                          aria-label={`Remove ${f.fileName}`}
+                          className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {importPreview.errors.length > 0 && (
                 <div className="px-4 sm:px-5 py-3 bg-red-50/60 dark:bg-red-950/30 border-b border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 space-y-1">
@@ -2666,7 +2931,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   <ul className="list-disc pl-5 space-y-0.5">
                     {importPreview.errors.slice(0, 8).map((err, i) => (
                       <li key={i}>
-                        Row {err.row}: {err.message}
+                        {err.fileName ? `[${err.fileName}] ` : ''}Row {err.row}: {err.message}
                       </li>
                     ))}
                     {importPreview.errors.length > 8 && (
@@ -2694,6 +2959,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                         <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
                           Ans: {q.correct_answer}
                         </span>
+                        {q.source_file && (
+                          <>
+                            <span>·</span>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {q.source_file}
+                            </span>
+                          </>
+                        )}
                       </div>
                       <p className="text-xs sm:text-sm text-slate-900 dark:text-slate-100">
                         {q.question_text}
@@ -2702,13 +2975,135 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   ))}
                   {importPreview.valid.length > 25 && (
                     <div className="px-5 py-2.5 text-xs text-slate-500 dark:text-slate-400 text-center">
-                      Showing first 25 of {importPreview.valid.length} valid questions
+                      Showing first 25 of {importPreview.valid.length.toLocaleString()} valid questions
                     </div>
                   )}
                 </div>
               )}
             </div>
           )}
+
+          {/* Sample JSON Form & Direct Paste */}
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Code2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Sample JSON Form &amp; Direct Paste
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Copy, edit, or paste valid JSON questions matching the mobile quiz schema and import directly.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    {id: 'practice' as const, label: 'Practice JSON'},
+                    {id: 'exam' as const, label: 'Entrance JSON'},
+                    {id: 'pack' as const, label: 'Full Pack JSON'},
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleLoadJsonSample(preset.id)}
+                    className={`min-h-[32px] px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                      jsonFormMode === preset.id
+                        ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {jsonFormError && (
+              <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3.5 py-2 text-xs text-red-700 dark:text-red-300">
+                {jsonFormError}
+              </div>
+            )}
+
+            <textarea
+              aria-label="Sample JSON question input form"
+              rows={11}
+              spellCheck={false}
+              value={jsonFormText}
+              onChange={(e) => {
+                setJsonFormText(e.target.value);
+                if (jsonFormError) setJsonFormError(null);
+              }}
+              placeholder='{"questions": [{"grade": 10, "subject": "Biology", "unit_number": 1, "question_text": "...", "options": {"A": "...", "B": "...", "C": "...", "D": "..."}, "correct_answer": "A"}]}'
+              className="w-full p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-slate-100 leading-relaxed focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyJsonSample}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  {copiedJsonSample ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedJsonSample ? 'Copied' : 'Copy JSON'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([jsonFormText], {type: 'application/json'});
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `sample_${jsonFormMode}_questions.json`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download .json</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setJsonFormText('');
+                    setJsonFormError(null);
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Clear
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={committingImport}
+                  onClick={handlePreviewJsonForm}
+                  className="min-h-[38px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  Validate &amp; Add to Preview
+                </button>
+                <button
+                  type="button"
+                  disabled={committingImport}
+                  onClick={handleSaveJsonFormDirectly}
+                  className="min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {committingImport ? 'Saving...' : 'Save JSON Questions'}
+                </button>
+              </div>
+            </div>
+          </div>
 
           {/* Sample Templates & Export */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -2883,6 +3278,31 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         subtitle="Add Grade 9–12 practice or entrance exam multiple-choice items"
       >
         <form onSubmit={handleSaveQuestion} className="space-y-4">
+          {!editingId && (
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-600 dark:text-slate-400">
+                Have multiple files or JSON text?
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditorOpen(false);
+                  setSubTab('io');
+                  setJsonFormText(
+                    buildSampleJsonText(form.category === 'exam' ? 'exam' : 'practice', {
+                      grade: form.grade,
+                      subject: form.subject,
+                      unit: form.unit,
+                    })
+                  );
+                }}
+                className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+              >
+                Open Sample JSON &amp; Multi-File →
+              </button>
+            </div>
+          )}
+
           {formError && (
             <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
               {formError}

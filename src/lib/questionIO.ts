@@ -22,10 +22,20 @@ export interface ParsedQuestionDraft {
   source_file?: string | null;
 }
 
+export interface ParsedFileEntry {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  sourceType: 'json' | 'csv' | 'excel';
+  valid: ParsedQuestionDraft[];
+  errors: Array<{row: number; message: string; fileName?: string}>;
+}
+
 export interface ParsedImportResult {
   valid: ParsedQuestionDraft[];
-  errors: Array<{row: number; message: string}>;
+  errors: Array<{row: number; message: string; fileName?: string}>;
   sourceType: 'json' | 'csv' | 'excel';
+  files?: ParsedFileEntry[];
 }
 
 export const ENTRANCE_EXAM_SAMPLES: ParsedQuestionDraft[] = [
@@ -162,6 +172,93 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
   },
 ];
 
+export function buildSampleJsonText(
+  mode: 'practice' | 'exam' | 'pack' = 'practice',
+  overrides?: {grade?: number; subject?: string; unit?: number}
+): string {
+  const grade =
+    overrides?.grade && [9, 10, 11, 12].includes(overrides.grade)
+      ? overrides.grade
+      : mode === 'exam'
+        ? 12
+        : 10;
+  const subject =
+    normalizeSubjectName(overrides?.subject || '') ||
+    (mode === 'exam' ? 'Physics' : 'Biology');
+  const unit = overrides?.unit && overrides.unit >= 1 ? overrides.unit : 1;
+
+  if (mode === 'exam') {
+    const sampleItems = ENTRANCE_EXAM_SAMPLES.slice(0, 2).map((q, idx) => ({
+      grade: idx === 0 ? grade : q.grade,
+      subject: idx === 0 ? subject : q.subject,
+      unit_number: idx === 0 ? unit : q.unit,
+      stream: q.stream || 'Natural',
+      category: 'exam',
+      exam_year: q.exam_year || 2016,
+      difficulty: q.difficulty,
+      question_text: q.question_text,
+      options: q.options,
+      correct_answer: q.correct_answer,
+      explanation: q.explanation,
+    }));
+    return JSON.stringify({exam: sampleItems}, null, 2);
+  }
+
+  if (mode === 'pack') {
+    return JSON.stringify(
+      {
+        metadata: {
+          grade,
+          subject,
+          unit_number: unit,
+          source: 'Ethio Concept Admin',
+        },
+        practice: PRACTICE_QUIZ_SAMPLES.slice(0, 2).map((q, idx) => ({
+          grade: idx === 0 ? grade : q.grade,
+          subject: idx === 0 ? subject : q.subject,
+          unit_number: idx === 0 ? unit : q.unit,
+          stream: q.stream || 'General',
+          category: 'practice',
+          difficulty: q.difficulty,
+          question_text: q.question_text,
+          options: q.options,
+          correct_answer: q.correct_answer,
+          explanation: q.explanation,
+        })),
+        exam: ENTRANCE_EXAM_SAMPLES.slice(0, 1).map((q) => ({
+          grade: 12,
+          subject,
+          unit_number: unit,
+          stream: q.stream || 'Natural',
+          category: 'exam',
+          exam_year: 2016,
+          difficulty: q.difficulty,
+          question_text: q.question_text,
+          options: q.options,
+          correct_answer: q.correct_answer,
+          explanation: q.explanation,
+        })),
+      },
+      null,
+      2
+    );
+  }
+
+  const practiceItems = PRACTICE_QUIZ_SAMPLES.slice(0, 2).map((q, idx) => ({
+    grade: idx === 0 ? grade : q.grade,
+    subject: idx === 0 ? subject : q.subject,
+    unit_number: idx === 0 ? unit : q.unit,
+    stream: q.stream || 'General',
+    category: 'practice',
+    difficulty: q.difficulty,
+    question_text: q.question_text,
+    options: q.options,
+    correct_answer: q.correct_answer,
+    explanation: q.explanation,
+  }));
+  return JSON.stringify({questions: practiceItems}, null, 2);
+}
+
 function getField(row: Record<string, unknown>, candidates: string[]): unknown {
   const lowerMap = new Map<string, unknown>();
   for (const [k, v] of Object.entries(row)) {
@@ -178,13 +275,28 @@ function getField(row: Record<string, unknown>, candidates: string[]): unknown {
 
 function normalizeAnswerLetter(raw: unknown): 'A' | 'B' | 'C' | 'D' | null {
   if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'boolean') return raw ? 'A' : 'B';
   const s = String(raw).trim().toUpperCase();
   if (['A', 'B', 'C', 'D'].includes(s)) return s as 'A' | 'B' | 'C' | 'D';
-  if (s === '0' || s === '1ST' || s === 'OPTION A' || s === 'CHOICE A') return 'A';
-  if (s === '1' || s === '2ND' || s === 'OPTION B' || s === 'CHOICE B') return 'B';
-  if (s === '2' || s === '3RD' || s === 'OPTION C' || s === 'CHOICE C') return 'C';
-  if (s === '3' || s === '4TH' || s === 'OPTION D' || s === 'CHOICE D') return 'D';
-  const lead = s.match(/^([ABCD])[).:\s]/);
+  if (s === 'TRUE' || s === 'T') return 'A';
+  if (s === 'FALSE' || s === 'F') return 'B';
+  if (s === '0' || s === '1ST' || s === 'OPTION A' || s === 'CHOICE A' || s === '(A)' || s === '[A]')
+    return 'A';
+  if (s === '1' || s === '2ND' || s === 'OPTION B' || s === 'CHOICE B' || s === '(B)' || s === '[B]')
+    return 'B';
+  if (s === '2' || s === '3RD' || s === 'OPTION C' || s === 'CHOICE C' || s === '(C)' || s === '[C]')
+    return 'C';
+  if (
+    s === '3' ||
+    s === '4' ||
+    s === '4TH' ||
+    s === 'OPTION D' ||
+    s === 'CHOICE D' ||
+    s === '(D)' ||
+    s === '[D]'
+  )
+    return 'D';
+  const lead = s.match(/^[\[(]?([ABCD])[\]).:\s]/);
   if (lead) return lead[1] as 'A' | 'B' | 'C' | 'D';
   return null;
 }
@@ -192,42 +304,46 @@ function normalizeAnswerLetter(raw: unknown): 'A' | 'B' | 'C' | 'D' | null {
 function normalizeSingleRow(
   raw: Record<string, unknown>,
   fallbackCategory: 'practice' | 'exam' | 'quiz' = 'practice',
-  fallbackSource?: string
+  fallbackSource?: string,
+  fallbackMeta?: {grade?: number; subject?: string; unit?: number}
 ): {item?: ParsedQuestionDraft; error?: string} {
   const qText = String(
-    getField(raw, ['question_text', 'question', 'stem', 'prompt', 'text']) ?? ''
+    getField(raw, ['question_text', 'question', 'stem', 'prompt', 'text', 'title']) ?? ''
   ).trim();
   if (!qText || qText.length < 4) {
-    return {error: 'Missing question text'};
+    return {error: 'Missing question text (minimum 4 characters)'};
   }
 
-  // Extract options from object `{ A, B, C, D }`, array `[a, b, c, d]`, or flat columns
   let optA = '';
   let optB = '';
   let optC = '';
   let optD = '';
 
-  const nestedOpts = getField(raw, ['options', 'choices']);
+  const nestedOpts = getField(raw, ['options', 'choices', 'o', 'answers']);
   if (nestedOpts && typeof nestedOpts === 'object' && !Array.isArray(nestedOpts)) {
     const o = nestedOpts as Record<string, unknown>;
-    optA = String(o.A ?? o.a ?? '').trim();
-    optB = String(o.B ?? o.b ?? '').trim();
-    optC = String(o.C ?? o.c ?? '').trim();
-    optD = String(o.D ?? o.d ?? '').trim();
+    optA = String(o.A ?? o.a ?? o['1'] ?? o['0'] ?? '').trim();
+    optB = String(o.B ?? o.b ?? o['2'] ?? o['1'] ?? '').trim();
+    optC = String(o.C ?? o.c ?? o['3'] ?? o['2'] ?? '').trim();
+    optD = String(o.D ?? o.d ?? o['4'] ?? o['3'] ?? '').trim();
   } else if (Array.isArray(nestedOpts)) {
     optA = String(nestedOpts[0] ?? '').trim();
     optB = String(nestedOpts[1] ?? '').trim();
     optC = String(nestedOpts[2] ?? '').trim();
     optD = String(nestedOpts[3] ?? '').trim();
   } else {
-    optA = String(getField(raw, ['option_a', 'a', 'choice_a', 'opt_a']) ?? '').trim();
-    optB = String(getField(raw, ['option_b', 'b', 'choice_b', 'opt_b']) ?? '').trim();
-    optC = String(getField(raw, ['option_c', 'c', 'choice_c', 'opt_c']) ?? '').trim();
-    optD = String(getField(raw, ['option_d', 'd', 'choice_d', 'opt_d']) ?? '').trim();
-  }
-
-  if (!optA || !optB) {
-    return {error: 'At least Option A and Option B are required'};
+    optA = String(
+      getField(raw, ['option_a', 'optiona', 'a', 'choice_a', 'opt_a', 'option1']) ?? ''
+    ).trim();
+    optB = String(
+      getField(raw, ['option_b', 'optionb', 'b', 'choice_b', 'opt_b', 'option2']) ?? ''
+    ).trim();
+    optC = String(
+      getField(raw, ['option_c', 'optionc', 'c', 'choice_c', 'opt_c', 'option3']) ?? ''
+    ).trim();
+    optD = String(
+      getField(raw, ['option_d', 'optiond', 'd', 'choice_d', 'opt_d', 'option4']) ?? ''
+    ).trim();
   }
 
   const ansRaw = getField(raw, [
@@ -235,12 +351,25 @@ function normalizeSingleRow(
     'answer',
     'correct',
     'correct_option',
+    'correctoption',
+    'correctanswer',
+    'right_answer',
     'correctindex',
     'correct_index',
+    'ans',
     'key',
   ]);
+
+  if (!optA && !optB && String(raw.type || raw.question_type || '').toLowerCase().includes('true')) {
+    optA = 'True';
+    optB = 'False';
+  }
+
+  if (!optA || !optB) {
+    return {error: 'At least Option A and Option B are required'};
+  }
+
   let ans = normalizeAnswerLetter(ansRaw);
-  // Match text answer to option value if provided as exact option string
   if (!ans && ansRaw !== undefined) {
     const ansText = String(ansRaw).trim().toLowerCase();
     if (ansText && ansText === optA.toLowerCase()) ans = 'A';
@@ -252,13 +381,16 @@ function normalizeSingleRow(
     return {error: `Invalid correct_answer (${String(ansRaw ?? 'empty')}); expected A, B, C, or D`};
   }
 
-  const gradeRaw = Number(getField(raw, ['grade', 'level', 'class']) ?? 12);
+  const gradeRaw = Number(getField(raw, ['grade', 'level', 'class']) ?? fallbackMeta?.grade ?? 12);
   const grade = [9, 10, 11, 12].includes(gradeRaw) ? gradeRaw : 12;
 
   const subject =
-    normalizeSubjectName(String(getField(raw, ['subject', 'course']) ?? '')) ||
-    'Mathematics';
-  const unitRaw = Number(getField(raw, ['unit', 'chapter', 'topic_unit']) ?? 1);
+    normalizeSubjectName(
+      String(getField(raw, ['subject', 'course']) ?? fallbackMeta?.subject ?? '')
+    ) || 'Mathematics';
+  const unitRaw = Number(
+    getField(raw, ['unit', 'unit_number', 'chapter', 'topic_unit']) ?? fallbackMeta?.unit ?? 1
+  );
   const unit = Number.isFinite(unitRaw) && unitRaw >= 1 ? Math.round(unitRaw) : 1;
 
   const streamRaw = String(getField(raw, ['stream', 'track']) ?? '').trim();
@@ -271,15 +403,20 @@ function normalizeSingleRow(
     : 'General';
 
   const catRaw = String(
-    getField(raw, ['category', 'type', 'question_type', 'mode']) ?? fallbackCategory
+    getField(raw, ['question_category', 'category', 'type', 'question_type', 'mode']) ??
+      fallbackCategory
   )
     .trim()
     .toLowerCase();
-  const category: 'practice' | 'exam' | 'quiz' = catRaw.includes('exam') || catRaw.includes('entrance')
-    ? 'exam'
-    : catRaw.includes('quiz')
-      ? 'quiz'
-      : 'practice';
+  const category: 'practice' | 'exam' | 'quiz' =
+    catRaw === 'exam' ||
+    catRaw === 'entrance_12' ||
+    catRaw.includes('exam') ||
+    catRaw.includes('entrance')
+      ? 'exam'
+      : catRaw.includes('quiz')
+        ? 'quiz'
+        : 'practice';
 
   const yearVal = getField(raw, ['exam_year', 'year']);
   const examYear =
@@ -319,21 +456,30 @@ export function parseQuestionsFromJsonObject(
   sourceName?: string
 ): ParsedImportResult {
   const valid: ParsedQuestionDraft[] = [];
-  const errors: Array<{row: number; message: string}> = [];
+  const errors: Array<{row: number; message: string; fileName?: string}> = [];
 
-  const pushRows = (rows: unknown[], fallbackCategory: 'practice' | 'exam' | 'quiz') => {
+  const pushRows = (
+    rows: unknown[],
+    fallbackCategory: 'practice' | 'exam' | 'quiz',
+    meta?: {grade?: number; subject?: string; unit?: number}
+  ) => {
     rows.forEach((row, idx) => {
       if (!row || typeof row !== 'object') {
-        errors.push({row: idx + 1, message: 'Row is not a JSON object'});
+        errors.push({
+          row: idx + 1,
+          message: 'Row is not a JSON object',
+          fileName: sourceName,
+        });
         return;
       }
       const res = normalizeSingleRow(
         row as Record<string, unknown>,
         fallbackCategory,
-        sourceName
+        sourceName,
+        meta
       );
       if (res.item) valid.push(res.item);
-      else errors.push({row: idx + 1, message: res.error || 'Invalid row'});
+      else errors.push({row: idx + 1, message: res.error || 'Invalid row', fileName: sourceName});
     });
   };
 
@@ -341,17 +487,69 @@ export function parseQuestionsFromJsonObject(
     pushRows(parsed, 'practice');
   } else if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
-    if (Array.isArray(obj.practice)) pushRows(obj.practice, 'practice');
-    if (Array.isArray(obj.exam)) pushRows(obj.exam, 'exam');
-    if (Array.isArray(obj.entrance)) pushRows(obj.entrance, 'exam');
-    if (Array.isArray(obj.quiz)) pushRows(obj.quiz, 'quiz');
-    if (Array.isArray(obj.questions)) pushRows(obj.questions, 'practice');
-    if (Array.isArray(obj.data)) pushRows(obj.data, 'practice');
-    if (valid.length === 0 && errors.length === 0 && ('question' in obj || 'question_text' in obj)) {
-      pushRows([obj], 'practice');
+    const metaObj =
+      obj.metadata && typeof obj.metadata === 'object'
+        ? (obj.metadata as Record<string, unknown>)
+        : {};
+    const topMeta = {
+      grade: [9, 10, 11, 12].includes(Number(obj.grade ?? metaObj.grade))
+        ? Number(obj.grade ?? metaObj.grade)
+        : undefined,
+      subject:
+        normalizeSubjectName(String(obj.subject ?? metaObj.subject ?? '')) || undefined,
+      unit:
+        Number(obj.unit ?? obj.unit_number ?? metaObj.unit ?? metaObj.unit_number) >= 1
+          ? Math.round(
+              Number(obj.unit ?? obj.unit_number ?? metaObj.unit ?? metaObj.unit_number)
+            )
+          : undefined,
+    };
+
+    if (Array.isArray(obj.practice)) pushRows(obj.practice, 'practice', topMeta);
+    if (Array.isArray(obj.exam)) pushRows(obj.exam, 'exam', topMeta);
+    if (Array.isArray(obj.entrance)) pushRows(obj.entrance, 'exam', topMeta);
+    if (Array.isArray(obj.quiz)) pushRows(obj.quiz, 'quiz', topMeta);
+    if (Array.isArray(obj.questions)) pushRows(obj.questions, 'practice', topMeta);
+    if (Array.isArray(obj.mcqs)) pushRows(obj.mcqs, 'practice', topMeta);
+    if (Array.isArray(obj.results)) pushRows(obj.results, 'practice', topMeta);
+    if (Array.isArray(obj.records)) pushRows(obj.records, 'practice', topMeta);
+    if (Array.isArray(obj.items)) pushRows(obj.items, 'practice', topMeta);
+    if (Array.isArray(obj.data)) {
+      pushRows(obj.data, 'practice', topMeta);
+    } else if (obj.data && typeof obj.data === 'object') {
+      const inner = obj.data as Record<string, unknown>;
+      if (Array.isArray(inner.questions)) pushRows(inner.questions, 'practice', topMeta);
+      if (Array.isArray(inner.practice)) pushRows(inner.practice, 'practice', topMeta);
+      if (Array.isArray(inner.exam)) pushRows(inner.exam, 'exam', topMeta);
+      if (Array.isArray(inner.items)) pushRows(inner.items, 'practice', topMeta);
+    }
+    if (Array.isArray(obj.units)) {
+      for (const uEntry of obj.units) {
+        if (!uEntry || typeof uEntry !== 'object') continue;
+        const uRec = uEntry as Record<string, unknown>;
+        const uNum = Number(uRec.unit ?? uRec.unit_number ?? topMeta.unit ?? 1);
+        const unitMeta = {
+          ...topMeta,
+          unit: Number.isFinite(uNum) && uNum >= 1 ? Math.round(uNum) : topMeta.unit,
+        };
+        if (Array.isArray(uRec.questions)) pushRows(uRec.questions, 'practice', unitMeta);
+        if (Array.isArray(uRec.practice)) pushRows(uRec.practice, 'practice', unitMeta);
+        if (Array.isArray(uRec.exam)) pushRows(uRec.exam, 'exam', unitMeta);
+      }
+    }
+    if (
+      valid.length === 0 &&
+      errors.length === 0 &&
+      ('question' in obj || 'question_text' in obj || 'stem' in obj || 'prompt' in obj)
+    ) {
+      pushRows([obj], 'practice', topMeta);
     }
   } else {
-    errors.push({row: 1, message: 'JSON must be an array or object with questions/practice/exam arrays.'});
+    errors.push({
+      row: 1,
+      message: 'JSON must be an object, array, or contain questions/practice/exam arrays.',
+      fileName: sourceName,
+    });
   }
 
   return {valid, errors, sourceType: 'json'};
@@ -368,7 +566,13 @@ export async function parseQuestionsFile(file: File): Promise<ParsedImportResult
     } catch {
       return {
         valid: [],
-        errors: [{row: 1, message: 'Invalid JSON syntax. Check commas, quotes, and brackets.'}],
+        errors: [
+          {
+            row: 1,
+            message: 'Invalid JSON syntax. Check commas, quotes, and brackets.',
+            fileName: file.name,
+          },
+        ],
         sourceType: 'json',
       };
     }
@@ -382,19 +586,19 @@ export async function parseQuestionsFile(file: File): Promise<ParsedImportResult
     if (!firstSheetName) {
       return {
         valid: [],
-        errors: [{row: 1, message: 'The spreadsheet has no worksheets.'}],
+        errors: [{row: 1, message: 'The spreadsheet has no worksheets.', fileName: file.name}],
         sourceType: lowerName.endsWith('.csv') ? 'csv' : 'excel',
       };
     }
     const sheet = workbook.Sheets[firstSheetName];
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {defval: ''});
     const valid: ParsedQuestionDraft[] = [];
-    const errors: Array<{row: number; message: string}> = [];
+    const errors: Array<{row: number; message: string; fileName?: string}> = [];
 
     rows.forEach((row, idx) => {
       const res = normalizeSingleRow(row, 'practice', file.name);
       if (res.item) valid.push(res.item);
-      else errors.push({row: idx + 2, message: res.error || 'Invalid row'});
+      else errors.push({row: idx + 2, message: res.error || 'Invalid row', fileName: file.name});
     });
 
     return {
@@ -406,9 +610,70 @@ export async function parseQuestionsFile(file: File): Promise<ParsedImportResult
 
   return {
     valid: [],
-    errors: [{row: 1, message: 'Unsupported file format. Upload .json, .csv, .xlsx, or .xls.'}],
+    errors: [
+      {
+        row: 1,
+        message: 'Unsupported file format. Upload .json, .csv, .xlsx, or .xls.',
+        fileName: file.name,
+      },
+    ],
     sourceType: 'json',
   };
+}
+
+export function rebuildMultiFileSummary(files: ParsedFileEntry[]): ParsedImportResult {
+  const valid: ParsedQuestionDraft[] = [];
+  const errors: Array<{row: number; message: string; fileName?: string}> = [];
+  for (const f of files) {
+    valid.push(...f.valid);
+    for (const err of f.errors) {
+      errors.push({
+        row: err.row,
+        message: err.message,
+        fileName: err.fileName || f.fileName,
+      });
+    }
+  }
+  return {
+    valid,
+    errors,
+    sourceType: files[0]?.sourceType || 'json',
+    files,
+  };
+}
+
+export async function parseMultipleQuestionFiles(
+  fileList: File[],
+  existingFiles: ParsedFileEntry[] = []
+): Promise<ParsedImportResult> {
+  const parsedEntries = await Promise.all(
+    fileList.map(async (file, idx): Promise<ParsedFileEntry> => {
+      const result = await parseQuestionsFile(file);
+      return {
+        id: `${file.name}-${file.size}-${Date.now()}-${idx}`,
+        fileName: file.name,
+        fileSize: file.size,
+        sourceType: result.sourceType,
+        valid: result.valid,
+        errors: result.errors,
+      };
+    })
+  );
+
+  // Merge with existing files, replacing same fileName+fileSize duplicates if re-selected
+  const merged = [...existingFiles];
+  for (const next of parsedEntries) {
+    const dupIdx = merged.findIndex(
+      (f) => f.fileName === next.fileName && f.fileSize === next.fileSize
+    );
+    if (dupIdx >= 0) {
+      merged[dupIdx] = next;
+    } else {
+      merged.push(next);
+    }
+  }
+
+  return rebuildMultiFileSummary(merged);
 }
 
 function toFlatRows(items: Array<ParsedQuestionDraft | QuestionItem>) {

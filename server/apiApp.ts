@@ -5733,8 +5733,8 @@ export function createApiApp() {
         res.status(400).json({error: 'Provide a non-empty items array.'});
         return;
       }
-      if (rawItems.length > 1000) {
-        res.status(400).json({error: 'Maximum 1,000 questions per bulk upload.'});
+      if (rawItems.length > 2500) {
+        res.status(400).json({error: 'Maximum 2,500 questions per bulk upload batch.'});
         return;
       }
 
@@ -5755,10 +5755,15 @@ export function createApiApp() {
           errors.push({row: idx + 1, message: 'Row must be an object.'});
           return;
         }
+        const rec = raw as Record<string, unknown>;
+        const itemSource =
+          typeof rec.source_file === 'string' && rec.source_file.trim()
+            ? rec.source_file.trim()
+            : sourceLabel;
         const checked = validateQuestionPayload(
-          raw as Record<string, unknown>,
+          rec,
           'practice',
-          sourceLabel
+          itemSource
         );
         if (checked.item) validItems.push(checked.item);
         else errors.push({row: idx + 1, message: checked.error || 'Invalid question.'});
