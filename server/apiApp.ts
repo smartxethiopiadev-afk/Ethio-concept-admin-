@@ -4488,13 +4488,14 @@ export function createApiApp() {
       C = String(raw.option_c ?? raw.optionC ?? raw.choice_c ?? raw.c ?? '').trim();
       D = String(raw.option_d ?? raw.optionD ?? raw.choice_d ?? raw.d ?? '').trim();
     }
-    const qType = String(raw.question_type ?? raw.type ?? '').trim().toLowerCase();
+    const qType = String(raw.question_type ?? raw.type ?? raw.format ?? '').trim().toLowerCase();
     const isTfType =
       qType === 'true_false' ||
       qType === 'true/false' ||
       qType === 'true-false' ||
       qType === 'boolean' ||
       qType === 'tf' ||
+      qType === 't_f' ||
       qType.includes('true');
     if (!A && !B && isTfType) {
       A = 'True';
@@ -4551,6 +4552,8 @@ export function createApiApp() {
     const rawAns =
       raw.correct_answer ??
       raw.answer ??
+      raw.blank_answer ??
+      raw.expected_answer ??
       raw.correct ??
       raw.correct_option ??
       raw.correctOption ??
@@ -4560,29 +4563,83 @@ export function createApiApp() {
       raw.right_answer ??
       raw.ans;
 
+    const rawQType = String(raw.question_type ?? raw.type ?? raw.format ?? '')
+      .trim()
+      .toLowerCase();
+    const isTfHint =
+      rawQType === 'true_false' ||
+      rawQType === 'true/false' ||
+      rawQType === 'true-false' ||
+      rawQType === 'boolean' ||
+      rawQType === 'tf' ||
+      rawQType === 't_f' ||
+      rawQType.includes('true');
+    const isBlankHint =
+      rawQType === 'fill_blank' ||
+      rawQType === 'fill_in_blank' ||
+      rawQType === 'fill_in_the_blank' ||
+      rawQType === 'fill-in-blank' ||
+      rawQType === 'fill-in-the-blank' ||
+      rawQType === 'blank' ||
+      rawQType === 'blank_space' ||
+      rawQType === 'short_answer' ||
+      rawQType === 'completion' ||
+      rawQType === 'fib' ||
+      rawQType.includes('blank') ||
+      rawQType.includes('fill');
+
     const options = normalizeQuestionOptions(raw);
-    if (!options.A && lenient && rawAns !== undefined && rawAns !== null && String(rawAns).trim()) {
-      options.A = String(rawAns).trim();
-      options.B = options.B || '—';
-    }
-    if (!options.A || (!lenient && !options.B)) {
-      return {error: 'At least Option A and Option B are required.'};
+    const ansTextTrimmed =
+      rawAns !== undefined && rawAns !== null ? String(rawAns).trim() : '';
+    const hasBlankPlaceholder =
+      /_{2,}|\[blank\]|\(blank\)|\{\{blank\}\}/i.test(questionText);
+    const inferredBlank =
+      isBlankHint ||
+      (!isTfHint &&
+        !options.B &&
+        !options.C &&
+        !options.D &&
+        (hasBlankPlaceholder || (!options.A && Boolean(ansTextTrimmed))));
+
+    if (inferredBlank) {
+      const blankAnswer = ansTextTrimmed || options.A;
+      if (!blankAnswer) {
+        return {error: 'Blank space answer (correct_answer / answer) is required.'};
+      }
+      options.A = blankAnswer;
+      options.B = '';
+      options.C = '';
+      options.D = '';
+    } else {
+      if (!options.A && lenient && ansTextTrimmed) {
+        options.A = ansTextTrimmed;
+        options.B = options.B || '—';
+      }
+      if (!options.A || (!lenient && !options.B)) {
+        return {error: 'At least Option A and Option B are required.'};
+      }
     }
 
-    let correctAnswer = normalizeAnswerCode(rawAns);
-    if (!correctAnswer && rawAns !== undefined && rawAns !== null) {
-      const t = String(rawAns).trim().toLowerCase();
-      if (t && t === options.A.toLowerCase()) correctAnswer = 'A';
-      else if (t && t === options.B.toLowerCase()) correctAnswer = 'B';
-      else if (t && t === options.C.toLowerCase()) correctAnswer = 'C';
-      else if (t && t === options.D.toLowerCase()) correctAnswer = 'D';
-    }
-    if (!correctAnswer) {
-      if (lenient) {
-        correctAnswer = 'A';
-      } else {
-        return {error: 'correct_answer must be A, B, C, or D.'};
+    let correctAnswer: string;
+    if (inferredBlank) {
+      correctAnswer = options.A;
+    } else {
+      let code = normalizeAnswerCode(rawAns);
+      if (!code && ansTextTrimmed) {
+        const t = ansTextTrimmed.toLowerCase();
+        if (t && t === options.A.toLowerCase()) code = 'A';
+        else if (t && t === options.B.toLowerCase()) code = 'B';
+        else if (t && t === options.C.toLowerCase()) code = 'C';
+        else if (t && t === options.D.toLowerCase()) code = 'D';
       }
+      if (!code) {
+        if (lenient) {
+          code = 'A';
+        } else {
+          return {error: 'correct_answer must be A, B, C, or D.'};
+        }
+      }
+      correctAnswer = code;
     }
 
     const gradeNum = Number(raw.grade ?? 12);
@@ -4636,20 +4693,18 @@ export function createApiApp() {
         ? raw.source_file.trim()
         : fallbackSource || null;
 
-    const rawQType = String(raw.question_type ?? raw.type ?? '').trim().toLowerCase();
     const isTrueFalse =
-      rawQType === 'true_false' ||
-      rawQType === 'true/false' ||
-      rawQType === 'true-false' ||
-      rawQType === 'boolean' ||
-      rawQType === 'tf' ||
-      (!options.C &&
-        !options.D &&
-        ((options.A.toLowerCase() === 'true' && options.B.toLowerCase() === 'false') ||
-          (options.A.toLowerCase() === 'false' && options.B.toLowerCase() === 'true')));
-    const questionType: 'multiple_choice' | 'true_false' = isTrueFalse
-      ? 'true_false'
-      : 'multiple_choice';
+      !inferredBlank &&
+      (isTfHint ||
+        (!options.C &&
+          !options.D &&
+          ((options.A.toLowerCase() === 'true' && options.B.toLowerCase() === 'false') ||
+            (options.A.toLowerCase() === 'false' && options.B.toLowerCase() === 'true'))));
+    const questionType: 'multiple_choice' | 'true_false' | 'fill_blank' = inferredBlank
+      ? 'fill_blank'
+      : isTrueFalse
+        ? 'true_false'
+        : 'multiple_choice';
 
     return {
       item: {

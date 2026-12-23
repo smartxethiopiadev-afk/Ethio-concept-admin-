@@ -55,10 +55,12 @@ import {
   downloadQuestionsAsCsv,
   downloadQuestionsAsExcel,
   downloadQuestionsAsJson,
+  isFillBlankQuestion,
   isTrueFalseQuestion,
   parseMultipleQuestionFiles,
   parseQuestionsFromJsonObject,
   rebuildMultiFileSummary,
+  resolveQuestionType,
   type ParsedFileEntry,
   type ParsedImportResult,
   type ParsedQuestionDraft,
@@ -162,7 +164,7 @@ const EMPTY_FORM = {
   unit: 1,
   stream: 'Natural',
   category: 'exam' as 'practice' | 'exam' | 'quiz',
-  question_type: 'multiple_choice' as 'multiple_choice' | 'true_false',
+  question_type: 'multiple_choice' as 'multiple_choice' | 'true_false' | 'fill_blank',
   exam_year: '2016',
   difficulty: 'medium' as 'easy' | 'medium' | 'hard',
   question_text: '',
@@ -170,7 +172,7 @@ const EMPTY_FORM = {
   optionB: '',
   optionC: '',
   optionD: '',
-  correct_answer: 'A' as 'A' | 'B' | 'C' | 'D',
+  correct_answer: 'A' as string,
   explanation: '',
 };
 
@@ -305,6 +307,14 @@ const QuestionRow = memo<QuestionRowProps>(
                     </span>
                   </>
                 )}
+                {isFillBlankQuestion(item) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                      Blank
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <span>{formatStreamLabel(item.stream)}</span>
                 <span aria-hidden="true">·</span>
@@ -382,29 +392,41 @@ const QuestionRow = memo<QuestionRowProps>(
 
         {isExpanded && (
           <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/40 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
-              {(['A', 'B', 'C', 'D'] as const).map((key) => {
-                const optText = item.options[key];
-                if (!optText) return null;
-                const isRight = item.correct_answer === key;
-                return (
-                  <div
-                    key={key}
-                    className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
-                      isRight
-                        ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
-                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    <span className="font-mono font-bold shrink-0">{key}.</span>
-                    <span className="flex-1">{optText}</span>
-                    {isRight && (
-                      <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            {isFillBlankQuestion(item) ? (
+              <div className="pt-2">
+                <div className="px-3.5 py-2.5 rounded-lg border border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 text-xs sm:text-sm flex items-center justify-between gap-2">
+                  <span>
+                    <strong className="font-semibold">Blank Answer: </strong>
+                    {item.correct_answer || item.options.A}
+                  </span>
+                  <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+                {(['A', 'B', 'C', 'D'] as const).map((key) => {
+                  const optText = item.options[key];
+                  if (!optText) return null;
+                  const isRight = item.correct_answer === key;
+                  return (
+                    <div
+                      key={key}
+                      className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
+                        isRight
+                          ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <span className="font-mono font-bold shrink-0">{key}.</span>
+                      <span className="flex-1">{optText}</span>
+                      {isRight && (
+                        <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             {item.explanation && (
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                 <strong className="font-semibold text-slate-800 dark:text-slate-200">
@@ -1258,7 +1280,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             : 'General',
       category:
         item.category === 'exam' || item.category === 'quiz' ? item.category : 'practice',
-      question_type: isTrueFalseQuestion(item) ? 'true_false' : 'multiple_choice',
+      question_type: resolveQuestionType(item),
       exam_year: item.exam_year ? String(item.exam_year) : '',
       difficulty:
         item.difficulty === 'easy' || item.difficulty === 'hard'
@@ -1269,9 +1291,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       optionB: item.options.B || '',
       optionC: item.options.C || '',
       optionD: item.options.D || '',
-      correct_answer: (['A', 'B', 'C', 'D'].includes(item.correct_answer)
-        ? item.correct_answer
-        : 'A') as 'A' | 'B' | 'C' | 'D',
+      correct_answer: isFillBlankQuestion(item)
+        ? String(item.correct_answer || item.options.A || '')
+        : (['A', 'B', 'C', 'D'].includes(item.correct_answer)
+            ? item.correct_answer
+            : 'A'),
       explanation: item.explanation || '',
     });
     setFormError(null);
@@ -1283,6 +1307,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     setSaving(true);
     setFormError(null);
     const isTf = form.question_type === 'true_false';
+    const isBlank = form.question_type === 'fill_blank';
+    const blankAns = (form.correct_answer || form.optionA).trim();
     const payload = {
       content_id: form.content_id || undefined,
       grade: Number(form.grade),
@@ -1297,15 +1323,21 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           : null,
       difficulty: form.difficulty,
       question_text: form.question_text.trim(),
-      options: isTf
-        ? {A: 'True', B: 'False', C: '', D: ''}
-        : {
-            A: form.optionA.trim(),
-            B: form.optionB.trim(),
-            C: form.optionC.trim(),
-            D: form.optionD.trim(),
-          },
-      correct_answer: isTf && form.correct_answer !== 'B' ? 'A' : form.correct_answer,
+      options: isBlank
+        ? {A: blankAns, B: '', C: '', D: ''}
+        : isTf
+          ? {A: 'True', B: 'False', C: '', D: ''}
+          : {
+              A: form.optionA.trim(),
+              B: form.optionB.trim(),
+              C: form.optionC.trim(),
+              D: form.optionD.trim(),
+            },
+      correct_answer: isBlank
+        ? blankAns
+        : isTf && form.correct_answer !== 'B'
+          ? 'A'
+          : form.correct_answer,
       explanation: form.explanation.trim() || null,
     };
 
@@ -2691,14 +2723,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                           subject: subjectFilter !== 'all' ? subjectFilter : undefined,
                           unit: unitFilter !== 'all' ? Number(unitFilter) : undefined,
                         }),
-                        'practice_sample_mcq_true_false.json'
+                        'practice_sample_all_types.json'
                       )
                     }
                     className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
-                    title="Download Practice sample JSON with Multiple Choice & True/False"
+                    title="Download Practice sample JSON with Multiple Choice, True/False & Blank Space"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Sample JSON (MCQ + T/F)</span>
+                    <span>Sample JSON (MCQ + T/F + Blank)</span>
                   </button>
                 )}
 
@@ -3614,6 +3646,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                         <span>·</span>
                         <span>{q.category}</span>
                         <span>·</span>
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          {resolveQuestionType(q) === 'fill_blank'
+                            ? 'Blank'
+                            : resolveQuestionType(q) === 'true_false'
+                              ? 'T/F'
+                              : 'MCQ'}
+                        </span>
+                        <span>·</span>
                         <span className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
                           Ans: {q.correct_answer}
                         </span>
@@ -3658,8 +3698,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    {id: 'practice' as const, label: 'Practice (MCQ + T/F)'},
+                    {id: 'practice' as const, label: 'Practice (All 3 Types)'},
                     {id: 'true_false' as const, label: 'True / False JSON'},
+                    {id: 'fill_blank' as const, label: 'Blank Space JSON'},
                     {id: 'exam' as const, label: 'Entrance JSON'},
                     {id: 'pack' as const, label: 'Full Pack JSON'},
                   ] as const
@@ -3826,7 +3867,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
                 <div className="pt-3 space-y-2">
                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    Practice &amp; Unit Quiz Samples ({PRACTICE_QUIZ_SAMPLES.length} items — 3 Multiple Choice, 3 True/False)
+                    Practice &amp; Unit Quiz Samples ({PRACTICE_QUIZ_SAMPLES.length} items — MCQ, True/False &amp; Blank Space)
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button
@@ -3838,13 +3879,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                             subject: subjectFilter !== 'all' ? subjectFilter : undefined,
                             unit: unitFilter !== 'all' ? Number(unitFilter) : undefined,
                           }),
-                          'practice_sample_mcq_true_false.json'
+                          'practice_sample_all_types.json'
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
                     >
                       <FileText className="w-3.5 h-3.5" />
-                      <span>JSON (MCQ + T/F)</span>
+                      <span>JSON (MCQ + T/F + Blank)</span>
                     </button>
                     <button
                       type="button"
@@ -3862,9 +3903,22 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                     <button
                       type="button"
                       onClick={() =>
+                        downloadQuestionsAsJson(
+                          PRACTICE_QUIZ_SAMPLES.filter((q) => isFillBlankQuestion(q)),
+                          'practice_blank_space_sample.json'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Blank Space JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
                         downloadQuestionsAsExcel(
                           PRACTICE_QUIZ_SAMPLES,
-                          'practice_sample_mcq_true_false.xlsx'
+                          'practice_sample_all_types.xlsx'
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
@@ -3877,7 +3931,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                       onClick={() =>
                         downloadQuestionsAsCsv(
                           PRACTICE_QUIZ_SAMPLES,
-                          'practice_sample_mcq_true_false.csv'
+                          'practice_sample_all_types.csv'
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
@@ -4191,6 +4245,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                     setForm({
                       ...form,
                       question_type: 'multiple_choice',
+                      correct_answer: ['A', 'B', 'C', 'D'].includes(form.correct_answer)
+                        ? form.correct_answer
+                        : 'A',
                     })
                   }
                   className={`px-3 min-h-[32px] transition-colors ${
@@ -4222,6 +4279,33 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 >
                   True / False
                 </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      question_type: 'fill_blank',
+                      optionA:
+                        ['A', 'B', 'C', 'D'].includes(form.correct_answer)
+                          ? ''
+                          : form.correct_answer,
+                      optionB: '',
+                      optionC: '',
+                      optionD: '',
+                      correct_answer:
+                        ['A', 'B', 'C', 'D'].includes(form.correct_answer)
+                          ? ''
+                          : form.correct_answer,
+                    })
+                  }
+                  className={`px-3 min-h-[32px] border-l border-slate-200 dark:border-slate-700 transition-colors ${
+                    form.question_type === 'fill_blank'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Blank Space
+                </button>
               </div>
             </div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -4233,15 +4317,40 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               value={form.question_text}
               onChange={(e) => setForm({...form, question_text: e.target.value})}
               placeholder={
-                form.question_type === 'true_false'
-                  ? 'True or False: Write your statement clearly...'
-                  : 'Write the question prompt clearly...'
+                form.question_type === 'fill_blank'
+                  ? 'Write sentence with _______ for the blank space...'
+                  : form.question_type === 'true_false'
+                    ? 'True or False: Write your statement clearly...'
+                    : 'Write the question prompt clearly...'
               }
               className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
             />
           </div>
 
-          {form.question_type === 'true_false' ? (
+          {form.question_type === 'fill_blank' ? (
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Correct Blank Space Answer
+              </label>
+              <input
+                type="text"
+                required
+                value={form.correct_answer}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    optionA: e.target.value,
+                    optionB: '',
+                    optionC: '',
+                    optionD: '',
+                    correct_answer: e.target.value,
+                  })
+                }
+                placeholder="Type the exact answer for the blank (e.g. Chlorophyll)"
+                className="w-full min-h-[42px] px-3.5 rounded-lg border border-emerald-500 ring-1 ring-emerald-500/30 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
+          ) : form.question_type === 'true_false' ? (
             <div className="grid grid-cols-2 gap-3">
               {(
                 [
@@ -4402,37 +4511,47 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               </p>
             </div>
 
-            <div className="space-y-2.5">
-              {(['A', 'B', 'C', 'D'] as const).map((letter) => {
-                const text = previewQuestion.options[letter];
-                if (!text) return null;
-                const isRight = previewQuestion.correct_answer === letter;
-                return (
-                  <div
-                    key={letter}
-                    className={`p-3.5 rounded-xl border flex items-start gap-3 text-sm ${
-                      isRight
-                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 font-medium'
-                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    <span
-                      className={`w-6 h-6 rounded-md flex items-center justify-center font-mono text-xs font-bold shrink-0 ${
+            {isFillBlankQuestion(previewQuestion) ? (
+              <div className="p-4 rounded-xl border border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 flex items-center justify-between gap-3 text-sm">
+                <span>
+                  <strong className="font-semibold">Blank Space Answer: </strong>
+                  {previewQuestion.correct_answer || previewQuestion.options.A}
+                </span>
+                <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                  const text = previewQuestion.options[letter];
+                  if (!text) return null;
+                  const isRight = previewQuestion.correct_answer === letter;
+                  return (
+                    <div
+                      key={letter}
+                      className={`p-3.5 rounded-xl border flex items-start gap-3 text-sm ${
                         isRight
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 font-medium'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
                       }`}
                     >
-                      {letter}
-                    </span>
-                    <span className="flex-1 leading-relaxed">{text}</span>
-                    {isRight && (
-                      <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-1" />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                      <span
+                        className={`w-6 h-6 rounded-md flex items-center justify-center font-mono text-xs font-bold shrink-0 ${
+                          isRight
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {letter}
+                      </span>
+                      <span className="flex-1 leading-relaxed">{text}</span>
+                      {isRight && (
+                        <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-1" />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {previewQuestion.explanation && (
               <div className="rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/60 p-4 space-y-1">

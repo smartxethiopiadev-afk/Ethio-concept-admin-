@@ -8,7 +8,7 @@ export interface ParsedQuestionDraft {
   unit: number;
   stream: string | null;
   category: 'practice' | 'exam' | 'quiz';
-  question_type?: 'multiple_choice' | 'true_false';
+  question_type?: 'multiple_choice' | 'true_false' | 'fill_blank';
   exam_year: number | null;
   question_text: string;
   options: {
@@ -17,23 +17,57 @@ export interface ParsedQuestionDraft {
     C: string;
     D: string;
   };
-  correct_answer: 'A' | 'B' | 'C' | 'D';
+  correct_answer: string;
   explanation: string | null;
   difficulty: 'easy' | 'medium' | 'hard';
   source_file?: string | null;
 }
 
-export function isTrueFalseQuestion(item: {
+export function isFillBlankQuestion(item: {
   question_type?: string | null;
+  question_text?: string | null;
   options?: {A?: string; B?: string; C?: string; D?: string};
 }): boolean {
+  const qt = String(item.question_type || '').trim().toLowerCase();
+  if (
+    qt === 'fill_blank' ||
+    qt === 'fill_in_blank' ||
+    qt === 'fill_in_the_blank' ||
+    qt === 'fill-in-blank' ||
+    qt === 'fill-in-the-blank' ||
+    qt === 'blank' ||
+    qt === 'blank_space' ||
+    qt === 'short_answer' ||
+    qt === 'completion' ||
+    qt === 'fib' ||
+    qt.includes('blank') ||
+    qt.includes('fill')
+  ) {
+    return true;
+  }
+  const hasBlank = /_{2,}|\[blank\]|\(blank\)|\{\{blank\}\}/i.test(
+    String(item.question_text || '')
+  );
+  const b = String(item.options?.B || '').trim();
+  const c = String(item.options?.C || '').trim();
+  const d = String(item.options?.D || '').trim();
+  return hasBlank && !b && !c && !d;
+}
+
+export function isTrueFalseQuestion(item: {
+  question_type?: string | null;
+  question_text?: string | null;
+  options?: {A?: string; B?: string; C?: string; D?: string};
+}): boolean {
+  if (isFillBlankQuestion(item)) return false;
   const qt = String(item.question_type || '').trim().toLowerCase();
   if (
     qt === 'true_false' ||
     qt === 'true/false' ||
     qt === 'true-false' ||
     qt === 'boolean' ||
-    qt === 'tf'
+    qt === 'tf' ||
+    qt === 't_f'
   ) {
     return true;
   }
@@ -42,6 +76,16 @@ export function isTrueFalseQuestion(item: {
   const c = String(item.options?.C || '').trim();
   const d = String(item.options?.D || '').trim();
   return !c && !d && ((a === 'true' && b === 'false') || (a === 'false' && b === 'true'));
+}
+
+export function resolveQuestionType(item: {
+  question_type?: string | null;
+  question_text?: string | null;
+  options?: {A?: string; B?: string; C?: string; D?: string};
+}): 'multiple_choice' | 'true_false' | 'fill_blank' {
+  if (isFillBlankQuestion(item)) return 'fill_blank';
+  if (isTrueFalseQuestion(item)) return 'true_false';
+  return 'multiple_choice';
 }
 
 export interface ParsedFileEntry {
@@ -243,28 +287,66 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
       'The atomic number (number of protons) uniquely identifies each chemical element.',
     difficulty: 'easy',
   },
+  {
+    grade: 10,
+    subject: 'Biology',
+    unit: 1,
+    stream: 'General',
+    category: 'practice',
+    question_type: 'fill_blank',
+    exam_year: null,
+    question_text:
+      'The green pigment in chloroplasts that absorbs sunlight for photosynthesis is called _______.',
+    options: {A: 'Chlorophyll', B: '', C: '', D: ''},
+    correct_answer: 'Chlorophyll',
+    explanation:
+      'Chlorophyll absorbs blue and red wavelengths of light to drive photosynthesis.',
+    difficulty: 'easy',
+  },
+  {
+    grade: 11,
+    subject: 'Physics',
+    unit: 2,
+    stream: 'Natural',
+    category: 'practice',
+    question_type: 'fill_blank',
+    exam_year: null,
+    question_text:
+      'The SI unit of electric current is the _______.',
+    options: {A: 'Ampere', B: '', C: '', D: ''},
+    correct_answer: 'Ampere',
+    explanation:
+      'Electric current is measured in amperes (A), equal to one coulomb per second.',
+    difficulty: 'easy',
+  },
 ];
 
-export type SampleJsonMode = 'practice' | 'true_false' | 'exam' | 'pack';
+export type SampleJsonMode = 'practice' | 'true_false' | 'fill_blank' | 'exam' | 'pack';
 
 function formatSampleEntry(
   q: ParsedQuestionDraft,
   overrides?: {grade?: number; subject?: string; unit?: number},
   applyOverride = false
 ) {
-  const isTf = isTrueFalseQuestion(q);
+  const qType = resolveQuestionType(q);
+  const blankAnswer = qType === 'fill_blank' ? q.correct_answer || q.options.A : '';
   return {
     grade: applyOverride && overrides?.grade ? overrides.grade : q.grade,
     subject: applyOverride && overrides?.subject ? overrides.subject : q.subject,
     unit_number: applyOverride && overrides?.unit ? overrides.unit : q.unit,
     stream: q.stream || 'General',
     category: q.category,
-    question_type: isTf ? 'true_false' : 'multiple_choice',
+    question_type: qType,
     exam_year: q.exam_year ?? null,
     difficulty: q.difficulty,
     question_text: q.question_text,
-    options: isTf ? {A: 'True', B: 'False', C: '', D: ''} : q.options,
-    correct_answer: q.correct_answer,
+    options:
+      qType === 'fill_blank'
+        ? {A: blankAnswer, B: '', C: '', D: ''}
+        : qType === 'true_false'
+          ? {A: 'True', B: 'False', C: '', D: ''}
+          : q.options,
+    correct_answer: qType === 'fill_blank' ? blankAnswer : q.correct_answer,
     explanation: q.explanation,
   };
 }
@@ -326,9 +408,10 @@ export function buildSampleJsonText(
     );
   }
 
-  if (mode === 'pack') {
-    const practiceMcq = PRACTICE_QUIZ_SAMPLES.find((q) => !isTrueFalseQuestion(q))!;
-    const practiceTf = PRACTICE_QUIZ_SAMPLES.find((q) => isTrueFalseQuestion(q))!;
+  if (mode === 'fill_blank') {
+    const blankItems = PRACTICE_QUIZ_SAMPLES.filter((q) => isFillBlankQuestion(q)).map(
+      (q, idx) => formatSampleEntry({...q, category: 'practice'}, cleanOverrides, idx === 0)
+    );
     return JSON.stringify(
       {
         metadata: {
@@ -336,14 +419,46 @@ export function buildSampleJsonText(
           subject,
           unit_number: unit,
           source: 'Ethio Concept Admin',
-          question_types: ['multiple_choice', 'true_false'],
+          question_types: ['fill_blank'],
+          total: blankItems.length,
+        },
+        practice: blankItems,
+      },
+      null,
+      2
+    );
+  }
+
+  if (mode === 'pack') {
+    const practiceMcq = PRACTICE_QUIZ_SAMPLES.find(
+      (q) => resolveQuestionType(q) === 'multiple_choice'
+    )!;
+    const practiceTf = PRACTICE_QUIZ_SAMPLES.find(
+      (q) => resolveQuestionType(q) === 'true_false'
+    )!;
+    const practiceBlank = PRACTICE_QUIZ_SAMPLES.find(
+      (q) => resolveQuestionType(q) === 'fill_blank'
+    )!;
+    return JSON.stringify(
+      {
+        metadata: {
+          grade,
+          subject,
+          unit_number: unit,
+          source: 'Ethio Concept Admin',
+          question_types: ['multiple_choice', 'true_false', 'fill_blank'],
         },
         practice: [
           formatSampleEntry(practiceMcq, cleanOverrides, true),
           formatSampleEntry(practiceTf, cleanOverrides, true),
+          formatSampleEntry(practiceBlank, cleanOverrides, true),
         ],
         exam: ENTRANCE_EXAM_SAMPLES.slice(0, 1).map((q) =>
-          formatSampleEntry({...q, category: 'exam', grade: 12, exam_year: 2016}, cleanOverrides, true)
+          formatSampleEntry(
+            {...q, category: 'exam', grade: 12, exam_year: 2016},
+            cleanOverrides,
+            true
+          )
         ),
       },
       null,
@@ -351,14 +466,23 @@ export function buildSampleJsonText(
     );
   }
 
-  // Default 'practice' mode: includes BOTH Multiple Choice and True/False items
-  const practiceMcq = PRACTICE_QUIZ_SAMPLES.filter((q) => !isTrueFalseQuestion(q)).slice(0, 2);
-  const practiceTf = PRACTICE_QUIZ_SAMPLES.filter((q) => isTrueFalseQuestion(q)).slice(0, 2);
+  // Default 'practice' mode: includes Multiple Choice, True/False, AND Fill-in-the-Blank items
+  const practiceMcq = PRACTICE_QUIZ_SAMPLES.filter(
+    (q) => resolveQuestionType(q) === 'multiple_choice'
+  ).slice(0, 2);
+  const practiceTf = PRACTICE_QUIZ_SAMPLES.filter(
+    (q) => resolveQuestionType(q) === 'true_false'
+  ).slice(0, 2);
+  const practiceBlank = PRACTICE_QUIZ_SAMPLES.filter(
+    (q) => resolveQuestionType(q) === 'fill_blank'
+  ).slice(0, 2);
   const mixed = [
     formatSampleEntry(practiceMcq[0], cleanOverrides, true),
     formatSampleEntry(practiceTf[0], cleanOverrides, true),
+    formatSampleEntry(practiceBlank[0], cleanOverrides, true),
     ...(practiceMcq[1] ? [formatSampleEntry(practiceMcq[1], cleanOverrides, false)] : []),
     ...(practiceTf[1] ? [formatSampleEntry(practiceTf[1], cleanOverrides, false)] : []),
+    ...(practiceBlank[1] ? [formatSampleEntry(practiceBlank[1], cleanOverrides, false)] : []),
   ];
   return JSON.stringify(
     {
@@ -367,10 +491,11 @@ export function buildSampleJsonText(
         subject,
         unit_number: unit,
         source: 'Ethio Concept Admin',
-        question_types: ['multiple_choice', 'true_false'],
+        question_types: ['multiple_choice', 'true_false', 'fill_blank'],
         total: mixed.length,
         multiple_choice_count: mixed.filter((q) => q.question_type === 'multiple_choice').length,
         true_false_count: mixed.filter((q) => q.question_type === 'true_false').length,
+        fill_blank_count: mixed.filter((q) => q.question_type === 'fill_blank').length,
       },
       practice: mixed,
     },
@@ -491,6 +616,8 @@ function normalizeSingleRow(
   const ansRaw = getField(raw, [
     'correct_answer',
     'answer',
+    'blank_answer',
+    'expected_answer',
     'correct',
     'correct_option',
     'correctoption',
@@ -513,27 +640,68 @@ function normalizeSingleRow(
     rawTypeHint === 'true-false' ||
     rawTypeHint === 'boolean' ||
     rawTypeHint === 'tf' ||
+    rawTypeHint === 't_f' ||
     rawTypeHint.includes('true');
+  const isBlankHint =
+    rawTypeHint === 'fill_blank' ||
+    rawTypeHint === 'fill_in_blank' ||
+    rawTypeHint === 'fill_in_the_blank' ||
+    rawTypeHint === 'fill-in-blank' ||
+    rawTypeHint === 'fill-in-the-blank' ||
+    rawTypeHint === 'blank' ||
+    rawTypeHint === 'blank_space' ||
+    rawTypeHint === 'short_answer' ||
+    rawTypeHint === 'completion' ||
+    rawTypeHint === 'fib' ||
+    rawTypeHint.includes('blank') ||
+    rawTypeHint.includes('fill');
+
+  const ansTextTrimmed =
+    ansRaw !== undefined && ansRaw !== null ? String(ansRaw).trim() : '';
+  const hasBlankPlaceholder =
+    /_{2,}|\[blank\]|\(blank\)|\{\{blank\}\}/i.test(qText);
+  const inferredBlank =
+    isBlankHint ||
+    (!isTfHint &&
+      !optB &&
+      !optC &&
+      !optD &&
+      (hasBlankPlaceholder || (!optA && Boolean(ansTextTrimmed))));
 
   if (!optA && !optB && isTfHint) {
     optA = 'True';
     optB = 'False';
   }
 
-  if (!optA || !optB) {
-    return {error: 'At least Option A and Option B are required'};
-  }
+  let ans: string | null = null;
+  if (inferredBlank) {
+    const blankAns = ansTextTrimmed || optA;
+    if (!blankAns) {
+      return {error: 'Blank space answer (correct_answer / answer) is required'};
+    }
+    optA = blankAns;
+    optB = '';
+    optC = '';
+    optD = '';
+    ans = blankAns;
+  } else {
+    if (!optA || !optB) {
+      return {error: 'At least Option A and Option B are required'};
+    }
 
-  let ans = normalizeAnswerLetter(ansRaw);
-  if (!ans && ansRaw !== undefined) {
-    const ansText = String(ansRaw).trim().toLowerCase();
-    if (ansText && ansText === optA.toLowerCase()) ans = 'A';
-    else if (ansText && ansText === optB.toLowerCase()) ans = 'B';
-    else if (ansText && ansText === optC.toLowerCase()) ans = 'C';
-    else if (ansText && ansText === optD.toLowerCase()) ans = 'D';
-  }
-  if (!ans) {
-    return {error: `Invalid correct_answer (${String(ansRaw ?? 'empty')}); expected A, B, C, or D`};
+    ans = normalizeAnswerLetter(ansRaw);
+    if (!ans && ansTextTrimmed) {
+      const ansLower = ansTextTrimmed.toLowerCase();
+      if (ansLower && ansLower === optA.toLowerCase()) ans = 'A';
+      else if (ansLower && ansLower === optB.toLowerCase()) ans = 'B';
+      else if (ansLower && ansLower === optC.toLowerCase()) ans = 'C';
+      else if (ansLower && ansLower === optD.toLowerCase()) ans = 'D';
+    }
+    if (!ans) {
+      return {
+        error: `Invalid correct_answer (${String(ansRaw ?? 'empty')}); expected A, B, C, or D`,
+      };
+    }
   }
 
   const gradeRaw = Number(getField(raw, ['grade', 'level', 'class']) ?? fallbackMeta?.grade ?? 12);
@@ -588,8 +756,9 @@ function normalizeSingleRow(
   const explanationRaw = getField(raw, ['explanation', 'solution', 'rationale', 'note']);
   const explanation = explanationRaw ? String(explanationRaw).trim() : null;
 
-  const questionType: 'multiple_choice' | 'true_false' =
-    isTfHint || isTrueFalseQuestion({options: {A: optA, B: optB, C: optC, D: optD}})
+  const questionType: 'multiple_choice' | 'true_false' | 'fill_blank' = inferredBlank
+    ? 'fill_blank'
+    : isTfHint || isTrueFalseQuestion({options: {A: optA, B: optB, C: optC, D: optD}})
       ? 'true_false'
       : 'multiple_choice';
 
@@ -844,7 +1013,7 @@ function toFlatRows(items: Array<ParsedQuestionDraft | QuestionItem>) {
     unit: q.unit,
     stream: q.stream || 'General',
     category: q.category,
-    question_type: isTrueFalseQuestion(q) ? 'true_false' : 'multiple_choice',
+    question_type: resolveQuestionType(q),
     exam_year: q.exam_year ?? '',
     difficulty: q.difficulty || 'medium',
     question_text: q.question_text,
@@ -876,17 +1045,18 @@ export function downloadQuestionsAsJson(
     .filter((q) => q.category !== 'exam')
     .map((q) => ({
       ...q,
-      question_type: isTrueFalseQuestion(q) ? 'true_false' : 'multiple_choice',
+      question_type: resolveQuestionType(q),
     }));
   const exam = items
     .filter((q) => q.category === 'exam')
     .map((q) => ({
       ...q,
-      question_type: isTrueFalseQuestion(q) ? 'true_false' : 'multiple_choice',
+      question_type: resolveQuestionType(q),
     }));
   const all = [...practice, ...exam];
   const tfCount = all.filter((q) => q.question_type === 'true_false').length;
-  const mcqCount = all.length - tfCount;
+  const blankCount = all.filter((q) => q.question_type === 'fill_blank').length;
+  const mcqCount = all.length - tfCount - blankCount;
 
   // Avoid duplicating items across both practice/exam and questions keys so re-uploading never double-imports
   const payload: Record<string, unknown> = {
@@ -898,6 +1068,7 @@ export function downloadQuestionsAsJson(
       exam_count: exam.length,
       multiple_choice_count: mcqCount,
       true_false_count: tfCount,
+      fill_blank_count: blankCount,
     },
   };
   if (practice.length > 0) payload.practice = practice;
