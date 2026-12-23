@@ -96,6 +96,10 @@ interface QuestionsResponse {
   hasWriteToken?: boolean;
   repo?: string;
   packs?: QuestionPackSummary[];
+  totalPacks?: number;
+  packOffset?: number;
+  processedPacks?: number;
+  hasMorePacks?: boolean;
   gradeBreakdown?: GradeQuestionSummary[];
   unitBreakdown?: QuestionUnitStat[];
   overallCounts?: OverallQuestionCounts;
@@ -137,7 +141,7 @@ interface HfPushResponse {
 
 type WorkspaceTab = 'bank' | 'huggingface' | 'io';
 
-const CHUNK_FETCH_SIZE = 2000;
+const PACK_FETCH_BATCH_SIZE = 20;
 
 const EMPTY_FORM = {
   content_id: '',
@@ -177,9 +181,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [hasWriteToken, setHasWriteToken] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [loadingProgress, setLoadingProgress] = useState<{loaded: number; total: number} | null>(
-    null
-  );
+  const [loadingProgress, setLoadingProgress] = useState<{
+    loaded: number;
+    total: number;
+    processedPacks: number;
+    totalPacks: number;
+    percent: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -194,6 +202,25 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [streamFilter, setStreamFilter] = useState('all');
   const [pageSize, setPageSize] = useState<number | 'all'>(100);
   const [page, setPage] = useState(1);
+
+  // Selection & Filter-level Bulk Edit / Delete state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState<'none' | 'selected' | 'filtered'>(
+    'none'
+  );
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkEditTarget, setBulkEditTarget] = useState<'selected' | 'filtered'>('filtered');
+  const [bulkEditForm, setBulkEditForm] = useState({
+    grade: '',
+    subject: '',
+    unit: '',
+    category: '',
+    stream: '',
+    difficulty: '',
+  });
+  const [bulkEditing, setBulkEditing] = useState(false);
+  const [bulkEditError, setBulkEditError] = useState<string | null>(null);
 
   // Subject-by-Unit Matrix UI state
   const [unitMatrixOpen, setUnitMatrixOpen] = useState(true);
@@ -261,56 +288,114 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     return () => clearTimeout(t);
   }, [searchQuery]);
 
-  // Fetches ALL real questions in one seamless multi-chunk pass (using server HF cache)
+  // Streams ALL real questions from Hugging Face pack-by-pack (0% -> 100%)
   const loadQuestions = useCallback(async (refresh = false) => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
-    setLoadingProgress(null);
+    setLoadingProgress({
+      loaded: 0,
+      total: 0,
+      processedPacks: 0,
+      totalPacks: 0,
+      percent: 0,
+    });
+    if (refresh) {
+      setAllQuestions([]);
+      setPacks([]);
+      setDiagnostics(null);
+    }
 
     try {
-      const qs = new URLSearchParams();
-      qs.set('limit', String(CHUNK_FETCH_SIZE));
-      qs.set('offset', '0');
-      if (refresh) qs.set('refresh', 'true');
+      const packMap = new Map<string, QuestionPackSummary>();
+      const collected: QuestionItem[] = [];
+      const seenItemKeys = new Set<string>();
+      const failedPacksList: QuestionDiagnostics['failedPacks'] = [];
+      let dbTableCount = 0;
+      let expectedTotal = 0;
+      let totalPacks = 0;
+      let packOffset = 0;
+      let hasMore = true;
 
-      const firstRes = await apiRequest<QuestionsResponse>(
-        `/api/questions?${qs.toString()}`
-      );
-      if (loadSeqRef.current !== seq) return;
+      while (hasMore && packOffset < 2000 && loadSeqRef.current === seq) {
+        const qs = new URLSearchParams();
+        qs.set('packOffset', String(packOffset));
+        qs.set('packLimit', String(PACK_FETCH_BATCH_SIZE));
+        if (refresh) qs.set('refresh', 'true');
 
-      const totalAvail = firstRes.filteredTotal ?? (firstRes.items || []).length;
-      const collected: QuestionItem[] = [...(firstRes.items || [])];
-
-      setPacks(firstRes.packs || []);
-      setGradeBreakdown(firstRes.gradeBreakdown || []);
-      setUnitBreakdown(firstRes.unitBreakdown || []);
-      setOverallCounts(firstRes.overallCounts || null);
-      setDiagnostics(firstRes.diagnostics || null);
-      setHasWriteToken(firstRes.hasWriteToken !== false);
-      setDemoMode(Boolean(firstRes.demoMode));
-      setAllQuestions(collected);
-
-      let offset = collected.length;
-      while (
-        collected.length < totalAvail &&
-        offset < 30000 &&
-        loadSeqRef.current === seq
-      ) {
-        setLoadingProgress({loaded: collected.length, total: totalAvail});
-        const nextQs = new URLSearchParams();
-        nextQs.set('limit', String(CHUNK_FETCH_SIZE));
-        nextQs.set('offset', String(offset));
-        const nextRes = await apiRequest<QuestionsResponse>(
-          `/api/questions?${nextQs.toString()}`
-        );
+        const res = await apiRequest<QuestionsResponse>(`/api/questions?${qs.toString()}`);
         if (loadSeqRef.current !== seq) return;
-        const batch = nextRes.items || [];
-        if (batch.length === 0) break;
-        collected.push(...batch);
-        offset += batch.length;
+
+        if (packOffset === 0) {
+          setHasWriteToken(res.hasWriteToken !== false);
+          setDemoMode(Boolean(res.demoMode));
+          if (res.overallCounts?.expectedTotal) {
+            expectedTotal = res.overallCounts.expectedTotal;
+          }
+          dbTableCount = res.diagnostics?.dbTableCount || 0;
+        }
+
+        for (const p of res.packs || []) {
+          packMap.set(p.id, p);
+        }
+
+        for (const item of res.items || []) {
+          const sub = (normalizeSubjectName(item.subject) || item.subject).toLowerCase();
+          const textKey = item.question_text.trim().toLowerCase().replace(/\s+/g, ' ');
+          const dedupKey = `${item.grade}|${sub}|${item.unit}|${item.category}|${textKey}`;
+          if (seenItemKeys.has(dedupKey)) continue;
+          seenItemKeys.add(dedupKey);
+          collected.push(item);
+        }
+
+        if (res.diagnostics?.failedPacks?.length) {
+          for (const fp of res.diagnostics.failedPacks) {
+            if (!failedPacksList.some((x) => x.id === fp.id)) {
+              failedPacksList.push(fp);
+            }
+          }
+        }
+
+        totalPacks = res.totalPacks ?? packMap.size;
+        const processedPacks = res.processedPacks ?? packMap.size;
+        hasMore = Boolean(res.hasMorePacks);
+
+        const nextPacks = Array.from(packMap.values());
+        setPacks(nextPacks);
         setAllQuestions([...collected]);
-        if (batch.length < CHUNK_FETCH_SIZE) break;
+        if (res.gradeBreakdown?.length) setGradeBreakdown(res.gradeBreakdown);
+        if (res.unitBreakdown?.length) setUnitBreakdown(res.unitBreakdown);
+        setOverallCounts({
+          total: collected.length,
+          practice: collected.filter((q) => q.category !== 'exam').length,
+          exam: collected.filter((q) => q.category === 'exam').length,
+          packsCount: totalPacks || nextPacks.length,
+          subjectsCount: new Set(
+            collected.map((q) => normalizeSubjectName(q.subject) || q.subject).filter(Boolean)
+          ).size,
+          failedPacksCount: failedPacksList.length,
+          expectedTotal: Math.max(expectedTotal, collected.length),
+        });
+        setDiagnostics({
+          failedPacksCount: failedPacksList.length,
+          failedPacks: failedPacksList.slice(0, 20),
+          dbTableCount,
+        });
+
+        const pct =
+          totalPacks > 0
+            ? Math.min(100, Math.round((processedPacks / totalPacks) * 100))
+            : 100;
+        setLoadingProgress({
+          loaded: collected.length,
+          total: Math.max(expectedTotal, collected.length),
+          processedPacks,
+          totalPacks,
+          percent: hasMore ? Math.min(99, pct) : 100,
+        });
+
+        if (!hasMore || (res.packs || []).length === 0) break;
+        packOffset = processedPacks;
       }
       setLoadingProgress(null);
     } catch (err) {
@@ -858,6 +943,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       });
       setConfirmDeleteId(null);
       if (expandedId === id) setExpandedId(null);
+      if (previewId === id) setPreviewId(null);
+      setSelectedIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       showNotice('Question deleted from learning_contents pack.');
       await loadQuestions(true);
       loadHfOverview();
@@ -865,6 +957,121 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       setError(err instanceof Error ? err.message : 'Failed to delete question.');
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    setConfirmBulkDelete('none');
+  };
+
+  const handleBulkDeleteIds = async (target: 'selected' | 'filtered') => {
+    const idsToDelete =
+      target === 'selected'
+        ? Array.from(selectedIds)
+        : filteredQuestions.map((q) => q.id);
+    if (idsToDelete.length === 0) return;
+
+    setBulkDeleting(true);
+    setError(null);
+    try {
+      const CHUNK = 1500;
+      let deletedTotal = 0;
+      let packsTotal = 0;
+      for (let i = 0; i < idsToDelete.length; i += CHUNK) {
+        const res = await apiRequest<{ok: boolean; deleted: number; packsUpdated: number}>(
+          '/api/questions/bulk-delete',
+          {
+            method: 'POST',
+            body: JSON.stringify({ids: idsToDelete.slice(i, i + CHUNK)}),
+          }
+        );
+        deletedTotal += res.deleted || 0;
+        packsTotal += res.packsUpdated || 0;
+      }
+      setConfirmBulkDelete('none');
+      setSelectedIds(new Set());
+      showNotice(
+        `Deleted ${deletedTotal.toLocaleString()} question(s) across ${Math.max(1, packsTotal)} pack(s).`
+      );
+      await loadQuestions(true);
+      loadHfOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk delete failed.');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const openBulkEditModal = (target: 'selected' | 'filtered') => {
+    setBulkEditTarget(target);
+    setBulkEditForm({
+      grade: '',
+      subject: '',
+      unit: '',
+      category: '',
+      stream: '',
+      difficulty: '',
+    });
+    setBulkEditError(null);
+    setBulkEditOpen(true);
+  };
+
+  const handleSubmitBulkEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const idsToEdit =
+      bulkEditTarget === 'selected'
+        ? Array.from(selectedIds)
+        : filteredQuestions.map((q) => q.id);
+    if (idsToEdit.length === 0) {
+      setBulkEditError('No questions selected to edit.');
+      return;
+    }
+    const updates: Record<string, unknown> = {};
+    if (bulkEditForm.grade) updates.grade = Number(bulkEditForm.grade);
+    if (bulkEditForm.subject.trim()) updates.subject = bulkEditForm.subject.trim();
+    if (bulkEditForm.unit.trim()) updates.unit = Number(bulkEditForm.unit);
+    if (bulkEditForm.category) updates.category = bulkEditForm.category;
+    if (bulkEditForm.stream) updates.stream = bulkEditForm.stream;
+    if (bulkEditForm.difficulty) updates.difficulty = bulkEditForm.difficulty;
+
+    if (Object.keys(updates).length === 0) {
+      setBulkEditError('Select at least one field (Grade, Subject, Unit, Category, Stream, or Difficulty) to update.');
+      return;
+    }
+
+    setBulkEditing(true);
+    setBulkEditError(null);
+    try {
+      const CHUNK = 1500;
+      let updatedTotal = 0;
+      for (let i = 0; i < idsToEdit.length; i += CHUNK) {
+        const res = await apiRequest<{ok: boolean; updated: number}>(
+          '/api/questions/bulk-edit',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ids: idsToEdit.slice(i, i + CHUNK),
+              updates,
+            }),
+          }
+        );
+        updatedTotal += res.updated || 0;
+      }
+      setBulkEditOpen(false);
+      setSelectedIds(new Set());
+      showNotice(`Updated ${updatedTotal.toLocaleString()} question(s).`);
+      await loadQuestions(true);
+      loadHfOverview();
+    } catch (err) {
+      setBulkEditError(err instanceof Error ? err.message : 'Bulk edit failed.');
+    } finally {
+      setBulkEditing(false);
     }
   };
 
@@ -1341,12 +1548,31 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       {loadingProgress && (
         <div
           role="status"
-          className="rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 flex items-center justify-between gap-3"
+          className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-4 py-3 space-y-2"
         >
-          <span>Loading all real questions in batches...</span>
-          <span className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-            {loadingProgress.loaded.toLocaleString()} / {loadingProgress.total.toLocaleString()}
-          </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-400" />
+              <span>
+                Loading questions from Hugging Face... ({loadingProgress.percent}%)
+              </span>
+            </span>
+            <span className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+              {loadingProgress.totalPacks > 0
+                ? `${loadingProgress.processedPacks} / ${loadingProgress.totalPacks} packs · `
+                : ''}
+              {loadingProgress.loaded.toLocaleString()}
+              {loadingProgress.total > loadingProgress.loaded
+                ? ` / ~${loadingProgress.total.toLocaleString()} Q`
+                : ' Q'}
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-emerald-600 dark:bg-emerald-500 transition-all duration-300"
+              style={{width: `${Math.max(4, loadingProgress.percent)}%`}}
+            />
+          </div>
         </div>
       )}
 
@@ -1957,20 +2183,169 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               </select>
             </div>
 
-            {hasActiveFilters && (
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span className="tabular-nums">
-                  Matched {filteredTotal.toLocaleString()} of {summaryCounts.total.toLocaleString()} questions
+            {/* Filter Action Strip: Direct Add, Select, Edit & Delete right at the Filter */}
+            <div className="rounded-xl bg-slate-50/80 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {filteredTotal > 0 && (
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={
+                        questions.length > 0 && questions.every((q) => selectedIds.has(q.id))
+                      }
+                      onChange={(e) => {
+                        setConfirmBulkDelete('none');
+                        if (e.target.checked) {
+                          setSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            for (const q of questions) next.add(q.id);
+                            return next;
+                          });
+                        } else {
+                          setSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            for (const q of questions) next.delete(q.id);
+                            return next;
+                          });
+                        }
+                      }}
+                      className="w-4 h-4 accent-emerald-600 rounded"
+                    />
+                    <span>Select Page</span>
+                  </label>
+                )}
+
+                {filteredTotal > questions.length && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmBulkDelete('none');
+                      setSelectedIds(new Set(filteredQuestions.map((q) => q.id)));
+                    }}
+                    className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline tabular-nums"
+                  >
+                    Select All Matched ({filteredTotal.toLocaleString()})
+                  </button>
+                )}
+
+                <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                  {selectedIds.size > 0 ? (
+                    <strong className="text-emerald-700 dark:text-emerald-400">
+                      {selectedIds.size.toLocaleString()} selected
+                    </strong>
+                  ) : hasActiveFilters ? (
+                    `Matched ${filteredTotal.toLocaleString()} of ${summaryCounts.total.toLocaleString()}`
+                  ) : (
+                    `Showing all ${filteredTotal.toLocaleString()} questions`
+                  )}
                 </span>
+
+                {selectedIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedIds(new Set());
+                      setConfirmBulkDelete('none');
+                    }}
+                    className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
+                  >
+                    Unselect
+                  </button>
+                )}
+
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearAllFilters();
+                      setSelectedIds(new Set());
+                      setConfirmBulkDelete('none');
+                    }}
+                    className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={clearAllFilters}
-                  className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+                  onClick={() => openCreateModal()}
+                  className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
-                  Clear filters
+                  <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Add Here</span>
                 </button>
+
+                {(selectedIds.size > 0 || (hasActiveFilters && filteredTotal > 0)) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openBulkEditModal(selectedIds.size > 0 ? 'selected' : 'filtered')
+                      }
+                      className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 tabular-nums"
+                    >
+                      <Edit3 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                      <span>
+                        {selectedIds.size > 0
+                          ? `Edit Selected (${selectedIds.size.toLocaleString()})`
+                          : `Edit Filtered (${filteredTotal.toLocaleString()})`}
+                      </span>
+                    </button>
+
+                    {confirmBulkDelete !== 'none' ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={bulkDeleting}
+                          onClick={() =>
+                            handleBulkDeleteIds(
+                              confirmBulkDelete === 'selected' ? 'selected' : 'filtered'
+                            )
+                          }
+                          className="min-h-[32px] px-3 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50 tabular-nums"
+                        >
+                          {bulkDeleting
+                            ? 'Deleting...'
+                            : `Confirm Delete ${
+                                confirmBulkDelete === 'selected'
+                                  ? selectedIds.size.toLocaleString()
+                                  : filteredTotal.toLocaleString()
+                              }`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bulkDeleting}
+                          onClick={() => setConfirmBulkDelete('none')}
+                          className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmBulkDelete(
+                            selectedIds.size > 0 ? 'selected' : 'filtered'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-100/70 dark:hover:bg-red-950/60 tabular-nums"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>
+                          {selectedIds.size > 0
+                            ? `Delete Selected (${selectedIds.size.toLocaleString()})`
+                            : `Delete Filtered (${filteredTotal.toLocaleString()})`}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
-            )}
+            </div>
           </div>
 
           <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -2057,20 +2432,33 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   {questions.map((item) => {
                     const isExpanded = expandedId === item.id;
                     const isConfirming = confirmDeleteId === item.id;
+                    const isChecked = selectedIds.has(item.id);
                     const cleanSub = normalizeSubjectName(item.subject) || 'No subject';
                     const unitTitle = getCurriculumUnitTitle(cleanSub, item.grade, item.unit);
                     const shortUnitTitle = unitTitle.replace(/^Unit\s+\d+:\s*/i, '');
                     return (
                       <div
                         key={item.id}
-                        className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                        className={`transition-colors ${
+                          isChecked
+                            ? 'bg-emerald-50/50 dark:bg-emerald-950/20'
+                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                        }`}
                       >
                         <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewId(item.id)}
-                            className="text-left flex-1 min-w-0 space-y-1.5"
-                          >
+                          <div className="flex items-start gap-3 flex-1 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleSelectId(item.id)}
+                              aria-label="Select question"
+                              className="mt-1 w-4 h-4 accent-emerald-600 rounded shrink-0 cursor-pointer"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setPreviewId(item.id)}
+                              className="text-left flex-1 min-w-0 space-y-1.5"
+                            >
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                               <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
                                 G{item.grade}
@@ -2111,6 +2499,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                               {item.question_text}
                             </p>
                           </button>
+                          </div>
 
                           <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
                             <button
@@ -3710,21 +4099,194 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = previewQuestion;
-                  setPreviewId(null);
-                  openEditModal(target);
-                }}
-                className="inline-flex items-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>Edit Question</span>
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                {confirmDeleteId === previewQuestion.id ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={deletingId === previewQuestion.id}
+                      onClick={() => handleDeleteQuestion(previewQuestion.id)}
+                      className="min-h-[38px] px-3 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      {deletingId === previewQuestion.id ? 'Deleting...' : 'Confirm Delete'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(previewQuestion.id)}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-lg border border-red-200 dark:border-red-900/70 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = previewQuestion;
+                    setPreviewId(null);
+                    openEditModal(target);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Edit Question</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
+      </BottomSheetModal>
+
+      {/* ==================== BULK EDIT FILTERED / SELECTED MODAL ==================== */}
+      <BottomSheetModal
+        open={bulkEditOpen}
+        onClose={() => setBulkEditOpen(false)}
+        title={
+          bulkEditTarget === 'selected'
+            ? `Bulk Edit ${selectedIds.size.toLocaleString()} Selected Questions`
+            : `Bulk Edit ${filteredTotal.toLocaleString()} Filtered Questions`
+        }
+        subtitle="Leave any field unchanged to keep existing values"
+      >
+        <form onSubmit={handleSubmitBulkEdit} className="space-y-4">
+          {bulkEditError && (
+            <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+              {bulkEditError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Grade
+              </label>
+              <select
+                value={bulkEditForm.grade}
+                onChange={(e) => setBulkEditForm({...bulkEditForm, grade: e.target.value})}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="">Keep existing</option>
+                <option value="9">Grade 9</option>
+                <option value="10">Grade 10</option>
+                <option value="11">Grade 11</option>
+                <option value="12">Grade 12</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Subject
+              </label>
+              <input
+                type="text"
+                list="bulk-subject-suggestions"
+                value={bulkEditForm.subject}
+                onChange={(e) => setBulkEditForm({...bulkEditForm, subject: e.target.value})}
+                placeholder="Keep existing"
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              />
+              <datalist id="bulk-subject-suggestions">
+                {CURRICULUM_SUBJECTS.map((s) => (
+                  <option key={s} value={s} />
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Unit Number
+              </label>
+              <input
+                type="number"
+                min={1}
+                value={bulkEditForm.unit}
+                onChange={(e) => setBulkEditForm({...bulkEditForm, unit: e.target.value})}
+                placeholder="Keep existing"
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Category
+              </label>
+              <select
+                value={bulkEditForm.category}
+                onChange={(e) =>
+                  setBulkEditForm({...bulkEditForm, category: e.target.value})
+                }
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="">Keep existing</option>
+                <option value="practice">Practice</option>
+                <option value="exam">Entrance Exam</option>
+                <option value="quiz">Quiz</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Stream
+              </label>
+              <select
+                value={bulkEditForm.stream}
+                onChange={(e) => setBulkEditForm({...bulkEditForm, stream: e.target.value})}
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="">Keep existing</option>
+                {STREAM_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Difficulty
+              </label>
+              <select
+                value={bulkEditForm.difficulty}
+                onChange={(e) =>
+                  setBulkEditForm({...bulkEditForm, difficulty: e.target.value})
+                }
+                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="">Keep existing</option>
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setBulkEditOpen(false)}
+              className="min-h-[42px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={bulkEditing}
+              className="min-h-[42px] px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+            >
+              {bulkEditing ? 'Updating...' : 'Apply Changes'}
+            </button>
+          </div>
+        </form>
       </BottomSheetModal>
     </div>
   );

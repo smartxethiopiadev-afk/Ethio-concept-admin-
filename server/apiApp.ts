@@ -5394,6 +5394,15 @@ export function createApiApp() {
       const limit = hasPagination ? Math.min(2500, Math.max(1, Math.round(rawLimit))) : 0;
       const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.round(rawOffset) : 0;
 
+      const rawPackLimit =
+        typeof req.query.packLimit === 'string' ? Number(req.query.packLimit) : NaN;
+      const rawPackOffset =
+        typeof req.query.packOffset === 'string' ? Number(req.query.packOffset) : 0;
+      const hasPackSlice = Number.isFinite(rawPackLimit) && rawPackLimit > 0;
+      const packLimit = hasPackSlice ? Math.min(100, Math.max(1, Math.round(rawPackLimit))) : 0;
+      const packOffset =
+        Number.isFinite(rawPackOffset) && rawPackOffset >= 0 ? Math.round(rawPackOffset) : 0;
+
       const hfToken = (process.env.HF_TOKEN || '').trim();
       const supabase = getSupabase();
       const repo = await resolveHfRepoName(supabase);
@@ -5450,7 +5459,11 @@ export function createApiApp() {
 
           const gradeBreakdown = buildGradeBreakdown(dedupedAllDemo, packs);
           const unitBreakdown = buildUnitBreakdownFromQuestions(dedupedAllDemo, packs);
-          const subjectSet = new Set(dedupedAllDemo.map((q) => normalizeBackendSubject(q.subject) || q.subject).filter(Boolean));
+          const subjectSet = new Set(
+            dedupedAllDemo
+              .map((q) => normalizeBackendSubject(q.subject) || q.subject)
+              .filter(Boolean)
+          );
           const overallCounts = {
             total: dedupedAllDemo.length,
             practice: dedupedAllDemo.filter((q) => q.category !== 'exam').length,
@@ -5466,6 +5479,10 @@ export function createApiApp() {
             hasWriteToken: Boolean(hfToken),
             repo,
             packs,
+            totalPacks: packs.length,
+            packOffset: 0,
+            processedPacks: packs.length,
+            hasMorePacks: false,
             gradeBreakdown,
             unitBreakdown,
             overallCounts,
@@ -5475,10 +5492,14 @@ export function createApiApp() {
           return;
         }
 
-        // Production mode: fetch ALL question packs reliably with retry + in-flight deduplication,
-        // plus fallback check on Supabase `questions` table (matching mobile quiz_service.dart).
+        const targetPackRows = hasPackSlice
+          ? packRows.slice(packOffset, packOffset + packLimit)
+          : packRows;
+
+        // Production mode: fetch requested slice of packs reliably with retry + in-flight deduplication,
+        // plus fallback check on Supabase `questions` table on initial batch.
         const [packResults, dbTableQuestions] = await Promise.all([
-          mapInBatches(packRows, 10, async (p) => {
+          mapInBatches(targetPackRows, 10, async (p) => {
             const url = (p.questions_url || p.file_url || '').trim();
             const hfPath = extractHfPathFromUrl(url, repo);
             const normSub = normalizeBackendSubject(p.subject) || p.subject;
@@ -5526,7 +5547,7 @@ export function createApiApp() {
               items: mappedItems,
             };
           }),
-          loadSupabaseQuestionsTable(supabase),
+          packOffset === 0 ? loadSupabaseQuestionsTable(supabase) : Promise.resolve([]),
         ]);
 
         const packs = packResults.map((r) => r.pack);
@@ -5548,10 +5569,13 @@ export function createApiApp() {
           total: dedupedAllItems.length,
           practice: dedupedAllItems.filter((q) => q.category !== 'exam').length,
           exam: dedupedAllItems.filter((q) => q.category === 'exam').length,
-          packsCount: packs.length,
+          packsCount: packRows.length,
           subjectsCount: subjectSet.size,
           failedPacksCount: failedPacks.length,
-          expectedTotal: packs.reduce((acc, p) => acc + (p.expectedTotal || p.total), 0),
+          expectedTotal: packRows.reduce(
+            (acc, p) => acc + (p.parsed_questions?.total || 0),
+            0
+          ),
         };
 
         const scopedItems =
@@ -5561,7 +5585,9 @@ export function createApiApp() {
         const filtered = filterQuestions(scopedItems, filters);
         const pageItems = hasPagination
           ? filtered.slice(offset, offset + limit)
-          : filtered.slice(0, 2500);
+          : hasPackSlice
+            ? filtered
+            : filtered.slice(0, 2500);
 
         res.json({
           configured: true,
@@ -5569,12 +5595,20 @@ export function createApiApp() {
           hasWriteToken: Boolean(hfToken),
           repo,
           packs,
+          totalPacks: packRows.length,
+          packOffset,
+          processedPacks: hasPackSlice
+            ? Math.min(packRows.length, packOffset + targetPackRows.length)
+            : packRows.length,
+          hasMorePacks: hasPackSlice
+            ? packOffset + targetPackRows.length < packRows.length
+            : false,
           gradeBreakdown,
           unitBreakdown,
           overallCounts,
           diagnostics: {
             failedPacksCount: failedPacks.length,
-            failedPacks: failedPacks.slice(0, 12).map((p) => ({
+            failedPacks: failedPacks.slice(0, 20).map((p) => ({
               id: p.id,
               title: p.title,
               grade: p.grade,
@@ -5973,6 +6007,53 @@ export function createApiApp() {
         return;
       }
 
+      if (id.startsWith('dbq::')) {
+        const rowId = id.slice(5);
+        try {
+          const {data, error} = await supabase
+            .from('questions')
+            .update({
+              grade: checked.item.grade,
+              subject: checked.item.subject,
+              unit_number: checked.item.unit,
+              stream: checked.item.stream,
+              question_category: checked.item.category,
+              exam_year: checked.item.exam_year,
+              difficulty: checked.item.difficulty,
+              question_text: checked.item.question_text,
+              options: checked.item.options,
+              correct_answer: checked.item.correct_answer,
+              explanation: checked.item.explanation,
+              updated_at: nowIso,
+            })
+            .eq('id', rowId)
+            .select()
+            .maybeSingle();
+          if (error) throw new Error(error.message);
+          res.json({
+            ok: true,
+            item: {
+              id,
+              ...checked.item,
+              source_file: 'supabase:questions',
+              content_id: null,
+              content_title: 'Supabase questions table',
+              item_index: null,
+              created_at:
+                typeof (data as Record<string, unknown> | null)?.created_at === 'string'
+                  ? String((data as Record<string, unknown>).created_at)
+                  : nowIso,
+              updated_at: nowIso,
+            },
+          });
+        } catch (err) {
+          res.status(502).json({
+            error: formatServerError(err, 'Failed to update Supabase question row.'),
+          });
+        }
+        return;
+      }
+
       const decoded = decodePackQuestionId(id);
       if (!decoded) {
         res.status(400).json({
@@ -6076,6 +6157,20 @@ export function createApiApp() {
         return;
       }
 
+      if (id.startsWith('dbq::')) {
+        const rowId = id.slice(5);
+        try {
+          const {error} = await supabase.from('questions').delete().eq('id', rowId);
+          if (error) throw new Error(error.message);
+          res.json({ok: true});
+        } catch (err) {
+          res.status(502).json({
+            error: formatServerError(err, 'Failed to delete Supabase question row.'),
+          });
+        }
+        return;
+      }
+
       const decoded = decodePackQuestionId(id);
       if (!decoded) {
         res.status(400).json({
@@ -6140,6 +6235,295 @@ export function createApiApp() {
       } catch (err) {
         res.status(502).json({
           error: formatServerError(err, 'Failed to delete question from learning_contents pack.'),
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/questions/bulk-delete',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawIds = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      if (rawIds.length === 0) {
+        res.status(400).json({error: 'Select at least one question ID to delete.'});
+        return;
+      }
+      if (rawIds.length > 5000) {
+        res.status(400).json({error: 'Maximum 5,000 questions per bulk delete request.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      const hfToken = (process.env.HF_TOKEN || '').trim();
+      const repo = await resolveHfRepoName(supabase);
+
+      if (!supabase) {
+        const idSet = new Set(rawIds);
+        const before = sampleStore.questions.length;
+        sampleStore.questions = sampleStore.questions.filter((q) => !idSet.has(q.id));
+        res.json({
+          ok: true,
+          demoMode: true,
+          deleted: before - sampleStore.questions.length,
+          packsUpdated: 1,
+        });
+        return;
+      }
+
+      const dbIds: string[] = [];
+      const packIndicesMap = new Map<string, Set<number>>();
+      for (const id of rawIds) {
+        if (id.startsWith('dbq::')) {
+          dbIds.push(id.slice(5));
+          continue;
+        }
+        const decoded = decodePackQuestionId(id);
+        if (decoded) {
+          const set = packIndicesMap.get(decoded.contentId) || new Set<number>();
+          set.add(decoded.itemIndex);
+          packIndicesMap.set(decoded.contentId, set);
+        }
+      }
+
+      if (packIndicesMap.size > 0 && !hfToken) {
+        res.status(400).json({
+          error:
+            'Write-enabled HF_TOKEN is required to delete questions inside Hugging Face JSON packs.',
+        });
+        return;
+      }
+
+      try {
+        let deleted = 0;
+        let packsUpdated = 0;
+
+        if (dbIds.length > 0) {
+          const {error} = await supabase.from('questions').delete().in('id', dbIds);
+          if (!error) deleted += dbIds.length;
+        }
+
+        if (packIndicesMap.size > 0) {
+          const packs = await loadQuestionPackRows(supabase);
+          for (const [contentId, idxSet] of packIndicesMap.entries()) {
+            const pack = packs.find((p) => p.id === contentId);
+            if (!pack) continue;
+            const hfPath = extractHfPathFromUrl(pack.questions_url || pack.file_url, repo);
+            if (!hfPath) continue;
+
+            const fetched = await fetchPackQuestionsFromHf(pack, repo, hfToken, true);
+            const updatedList = fetched.items.filter((_, idx) => !idxSet.has(idx));
+            const removedCount = fetched.items.length - updatedList.length;
+            if (removedCount === 0) continue;
+
+            const commitRes = await commitQuestionPackToHf(
+              repo,
+              hfPath,
+              updatedList,
+              hfToken,
+              `Bulk delete ${removedCount} questions from ${hfPath}`
+            );
+            if (!commitRes.ok || !commitRes.fileUrl) {
+              throw new Error(commitRes.error || `Failed to update ${hfPath}`);
+            }
+
+            await upsertQuestionPackRecord(supabase, {
+              contentId: pack.id,
+              title: pack.title,
+              grade: pack.grade,
+              subject: pack.subject,
+              unit_number: pack.unit_number,
+              stream: pack.stream || 'General',
+              content_type: pack.content_type as 'question_json' | 'entrance_json',
+              fileUrl: commitRes.fileUrl,
+              total: commitRes.total,
+              practice: commitRes.practice,
+              exam: commitRes.exam,
+            });
+            deleted += removedCount;
+            packsUpdated += 1;
+          }
+        }
+
+        res.json({ok: true, deleted, packsUpdated});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to bulk delete questions.'),
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/questions/bulk-edit',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawIds = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const rawUpdates = (req.body?.updates || {}) as Record<string, unknown>;
+      if (rawIds.length === 0) {
+        res.status(400).json({error: 'Select at least one question ID to update.'});
+        return;
+      }
+      if (rawIds.length > 5000) {
+        res.status(400).json({error: 'Maximum 5,000 questions per bulk edit request.'});
+        return;
+      }
+
+      const patchFields: Partial<QuestionPayload> = {};
+      if (rawUpdates.grade !== undefined && [9, 10, 11, 12].includes(Number(rawUpdates.grade))) {
+        patchFields.grade = Number(rawUpdates.grade);
+      }
+      if (typeof rawUpdates.subject === 'string' && rawUpdates.subject.trim()) {
+        patchFields.subject = normalizeBackendSubject(rawUpdates.subject);
+      }
+      if (
+        rawUpdates.unit !== undefined &&
+        Number.isFinite(Number(rawUpdates.unit)) &&
+        Number(rawUpdates.unit) >= 1
+      ) {
+        patchFields.unit = Math.round(Number(rawUpdates.unit));
+      }
+      if (
+        rawUpdates.category === 'practice' ||
+        rawUpdates.category === 'exam' ||
+        rawUpdates.category === 'quiz'
+      ) {
+        patchFields.category = rawUpdates.category;
+      }
+      if (typeof rawUpdates.stream === 'string' && rawUpdates.stream.trim()) {
+        const s = rawUpdates.stream.trim().toLowerCase();
+        patchFields.stream = s.startsWith('nat')
+          ? 'Natural'
+          : s.startsWith('soc')
+            ? 'Social'
+            : 'General';
+      }
+      if (
+        rawUpdates.difficulty === 'easy' ||
+        rawUpdates.difficulty === 'medium' ||
+        rawUpdates.difficulty === 'hard'
+      ) {
+        patchFields.difficulty = rawUpdates.difficulty;
+      }
+
+      if (Object.keys(patchFields).length === 0) {
+        res.status(400).json({error: 'Choose at least one field to update.'});
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const supabase = getSupabase();
+      const hfToken = (process.env.HF_TOKEN || '').trim();
+      const repo = await resolveHfRepoName(supabase);
+
+      if (!supabase) {
+        const idSet = new Set(rawIds);
+        let updated = 0;
+        sampleStore.questions = sampleStore.questions.map((q) => {
+          if (!idSet.has(q.id)) return q;
+          updated += 1;
+          return {...q, ...patchFields, updated_at: nowIso};
+        });
+        res.json({ok: true, demoMode: true, updated, packsUpdated: 1});
+        return;
+      }
+
+      const dbIds: string[] = [];
+      const packIndicesMap = new Map<string, Set<number>>();
+      for (const id of rawIds) {
+        if (id.startsWith('dbq::')) {
+          dbIds.push(id.slice(5));
+          continue;
+        }
+        const decoded = decodePackQuestionId(id);
+        if (decoded) {
+          const set = packIndicesMap.get(decoded.contentId) || new Set<number>();
+          set.add(decoded.itemIndex);
+          packIndicesMap.set(decoded.contentId, set);
+        }
+      }
+
+      if (packIndicesMap.size > 0 && !hfToken) {
+        res.status(400).json({
+          error:
+            'Write-enabled HF_TOKEN is required to edit questions inside Hugging Face JSON packs.',
+        });
+        return;
+      }
+
+      try {
+        let updated = 0;
+        let packsUpdated = 0;
+
+        if (dbIds.length > 0) {
+          const dbPatch: Record<string, unknown> = {updated_at: nowIso};
+          if (patchFields.grade !== undefined) dbPatch.grade = patchFields.grade;
+          if (patchFields.subject !== undefined) dbPatch.subject = patchFields.subject;
+          if (patchFields.unit !== undefined) dbPatch.unit_number = patchFields.unit;
+          if (patchFields.category !== undefined)
+            dbPatch.question_category = patchFields.category;
+          if (patchFields.stream !== undefined) dbPatch.stream = patchFields.stream;
+          if (patchFields.difficulty !== undefined) dbPatch.difficulty = patchFields.difficulty;
+          const {error} = await supabase.from('questions').update(dbPatch).in('id', dbIds);
+          if (!error) updated += dbIds.length;
+        }
+
+        if (packIndicesMap.size > 0) {
+          const packs = await loadQuestionPackRows(supabase);
+          for (const [contentId, idxSet] of packIndicesMap.entries()) {
+            const pack = packs.find((p) => p.id === contentId);
+            if (!pack) continue;
+            const hfPath = extractHfPathFromUrl(pack.questions_url || pack.file_url, repo);
+            if (!hfPath) continue;
+
+            const fetched = await fetchPackQuestionsFromHf(pack, repo, hfToken, true);
+            let packChanged = 0;
+            const updatedList = fetched.items.map((item, idx) => {
+              if (!idxSet.has(idx)) return item;
+              packChanged += 1;
+              return {...item, ...patchFields, source_file: hfPath};
+            });
+            if (packChanged === 0) continue;
+
+            const commitRes = await commitQuestionPackToHf(
+              repo,
+              hfPath,
+              updatedList,
+              hfToken,
+              `Bulk edit ${packChanged} questions in ${hfPath}`
+            );
+            if (!commitRes.ok || !commitRes.fileUrl) {
+              throw new Error(commitRes.error || `Failed to update ${hfPath}`);
+            }
+
+            await upsertQuestionPackRecord(supabase, {
+              contentId: pack.id,
+              title: pack.title,
+              grade: pack.grade,
+              subject: pack.subject,
+              unit_number: pack.unit_number,
+              stream: pack.stream || 'General',
+              content_type: pack.content_type as 'question_json' | 'entrance_json',
+              fileUrl: commitRes.fileUrl,
+              total: commitRes.total,
+              practice: commitRes.practice,
+              exam: commitRes.exam,
+            });
+            updated += packChanged;
+            packsUpdated += 1;
+          }
+        }
+
+        res.json({ok: true, updated, packsUpdated});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to bulk edit questions.'),
         });
       }
     }
