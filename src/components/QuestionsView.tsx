@@ -26,10 +26,12 @@ import {
 import {apiRequest} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
-  STANDARD_UNIT_NUMBERS,
   STREAM_OPTIONS,
   formatStreamLabel,
-  matchesStreamFilter,
+  getCurriculumUnits,
+  getCurriculumUnitTitle,
+  getSubjectsForGrade,
+  getUnitNumbersFor,
   normalizeSubjectName,
 } from '../lib/curriculum';
 import {
@@ -44,6 +46,7 @@ import {
 } from '../lib/questionIO';
 import type {
   AdminTab,
+  GradeQuestionSummary,
   HuggingFaceFileStat,
   HuggingFaceOverview,
   QuestionItem,
@@ -55,12 +58,23 @@ interface QuestionsViewProps {
   onNavigate?: (tab: AdminTab) => void;
 }
 
+interface OverallQuestionCounts {
+  total: number;
+  practice: number;
+  exam: number;
+  packsCount: number;
+  subjectsCount: number;
+}
+
 interface QuestionsResponse {
   configured: boolean;
   demoMode?: boolean;
   hasWriteToken?: boolean;
   repo?: string;
   packs?: QuestionPackSummary[];
+  gradeBreakdown?: GradeQuestionSummary[];
+  overallCounts?: OverallQuestionCounts;
+  filteredTotal?: number;
   items: QuestionItem[];
 }
 
@@ -97,7 +111,7 @@ interface HfPushResponse {
 
 type WorkspaceTab = 'bank' | 'huggingface' | 'io';
 
-const SUBJECT_SUGGESTIONS = CURRICULUM_SUBJECTS;
+const PAGE_SIZE = 50;
 
 const EMPTY_FORM = {
   content_id: '',
@@ -130,20 +144,25 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   // Question bank state (backed by learning_contents + Hugging Face JSON packs)
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
   const [packs, setPacks] = useState<QuestionPackSummary[]>([]);
+  const [gradeBreakdown, setGradeBreakdown] = useState<GradeQuestionSummary[]>([]);
+  const [overallCounts, setOverallCounts] = useState<OverallQuestionCounts | null>(null);
+  const [filteredTotal, setFilteredTotal] = useState(0);
   const [hasWriteToken, setHasWriteToken] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Filters
+  // Filters & Pagination
   const [packFilter, setPackFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [gradeFilter, setGradeFilter] = useState('all');
   const [subjectFilter, setSubjectFilter] = useState('all');
   const [unitFilter, setUnitFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [streamFilter, setStreamFilter] = useState('all');
+  const [page, setPage] = useState(1);
 
   // Expanded preview + reader modal + inline delete confirm
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -183,19 +202,52 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
   const [parsingFile, setParsingFile] = useState(false);
   const [importTargetPackId, setImportTargetPackId] = useState('');
   const [committingImport, setCommittingImport] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 220);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
+  const buildFilterParams = useCallback(() => {
+    const qs = new URLSearchParams();
+    if (packFilter !== 'all') qs.set('content_id', packFilter);
+    if (gradeFilter !== 'all') qs.set('grade', gradeFilter);
+    if (subjectFilter !== 'all') qs.set('subject', subjectFilter);
+    if (unitFilter !== 'all') qs.set('unit', unitFilter);
+    if (categoryFilter !== 'all') qs.set('category', categoryFilter);
+    if (streamFilter !== 'all') qs.set('stream', streamFilter);
+    if (debouncedSearch) qs.set('q', debouncedSearch);
+    return qs;
+  }, [
+    packFilter,
+    gradeFilter,
+    subjectFilter,
+    unitFilter,
+    categoryFilter,
+    streamFilter,
+    debouncedSearch,
+  ]);
 
   const loadQuestions = useCallback(
     async (refresh = false) => {
       setLoading(true);
       setError(null);
       try {
-        const qs = new URLSearchParams();
-        if (packFilter !== 'all') qs.set('content_id', packFilter);
+        const qs = buildFilterParams();
+        qs.set('limit', String(PAGE_SIZE));
+        qs.set('offset', String((page - 1) * PAGE_SIZE));
         if (refresh) qs.set('refresh', 'true');
-        const suffix = qs.toString() ? `?${qs.toString()}` : '';
-        const res = await apiRequest<QuestionsResponse>(`/api/questions${suffix}`);
+        const res = await apiRequest<QuestionsResponse>(
+          `/api/questions?${qs.toString()}`
+        );
         setQuestions(res.items || []);
         setPacks(res.packs || []);
+        setGradeBreakdown(res.gradeBreakdown || []);
+        setOverallCounts(res.overallCounts || null);
+        setFilteredTotal(res.filteredTotal ?? (res.items || []).length);
         setHasWriteToken(res.hasWriteToken !== false);
         setDemoMode(Boolean(res.demoMode));
       } catch (err) {
@@ -208,8 +260,28 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         setLoading(false);
       }
     },
-    [packFilter]
+    [buildFilterParams, page]
   );
+
+  const fetchAllFilteredQuestions = useCallback(async (): Promise<QuestionItem[]> => {
+    const all: QuestionItem[] = [];
+    let offset = 0;
+    const chunkSize = 2000;
+    while (true) {
+      const qs = buildFilterParams();
+      qs.set('limit', String(chunkSize));
+      qs.set('offset', String(offset));
+      const res = await apiRequest<QuestionsResponse>(`/api/questions?${qs.toString()}`);
+      const batch = res.items || [];
+      all.push(...batch);
+      const totalAvail = res.filteredTotal ?? all.length;
+      if (batch.length < chunkSize || all.length >= totalAvail || all.length >= 25000) {
+        break;
+      }
+      offset += chunkSize;
+    }
+    return all;
+  }, [buildFilterParams]);
 
   const loadHfOverview = useCallback(async () => {
     setHfLoading(true);
@@ -228,8 +300,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
   useEffect(() => {
     loadQuestions();
+  }, [loadQuestions]);
+
+  useEffect(() => {
     loadHfOverview();
-  }, [loadQuestions, loadHfOverview]);
+  }, [loadHfOverview]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -238,105 +313,157 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }, 5500);
   }, []);
 
-  const subjects = useMemo(() => {
-    const set = new Set<string>(CURRICULUM_SUBJECTS);
-    for (const q of questions) {
-      const normalized = normalizeSubjectName(q.subject);
-      if (normalized) set.add(normalized);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [questions]);
-
-  const availableUnits = useMemo(() => {
-    const set = new Set<number>(STANDARD_UNIT_NUMBERS);
-    for (const q of questions) {
-      if (gradeFilter !== 'all' && String(q.grade) !== gradeFilter) continue;
+  const visiblePacks = useMemo(() => {
+    return packs.filter((p) => {
+      if (gradeFilter !== 'all' && String(p.grade) !== gradeFilter) return false;
       if (
         subjectFilter !== 'all' &&
-        normalizeSubjectName(q.subject).toLowerCase() !== subjectFilter.toLowerCase()
-      ) {
-        continue;
-      }
-      if (Number.isFinite(q.unit) && q.unit >= 1) set.add(q.unit);
-    }
-    return Array.from(set).sort((a, b) => a - b);
-  }, [questions, gradeFilter, subjectFilter]);
-
-  const filteredQuestions = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    return questions.filter((item) => {
-      if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) return false;
-      if (
-        subjectFilter !== 'all' &&
-        normalizeSubjectName(item.subject).toLowerCase() !== subjectFilter.toLowerCase()
+        (normalizeSubjectName(p.subject) || p.subject).toLowerCase() !==
+          subjectFilter.toLowerCase()
       ) {
         return false;
       }
-      if (unitFilter !== 'all' && String(item.unit) !== unitFilter) return false;
-      if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
-      if (!matchesStreamFilter(item.stream, streamFilter)) return false;
-      if (!needle) return true;
-      return `${item.question_text} ${item.subject} ${item.explanation || ''} ${item.options.A} ${item.options.B} ${item.options.C} ${item.options.D}`
-        .toLowerCase()
-        .includes(needle);
+      if (categoryFilter === 'exam' && p.exam === 0 && p.content_type !== 'entrance_json') {
+        return false;
+      }
+      return true;
     });
-  }, [
-    questions,
-    searchQuery,
-    gradeFilter,
-    subjectFilter,
-    unitFilter,
-    categoryFilter,
-    streamFilter,
-  ]);
+  }, [packs, gradeFilter, subjectFilter, categoryFilter]);
+
+  const subjects = useMemo(() => {
+    const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
+    const set = new Set<string>(getSubjectsForGrade(gNum));
+    for (const p of packs) {
+      if (gradeFilter !== 'all' && String(p.grade) !== gradeFilter) continue;
+      const normalized = normalizeSubjectName(p.subject);
+      if (normalized) set.add(normalized);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [packs, gradeFilter]);
+
+  const availableUnits = useMemo(() => {
+    const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
+    const set = new Set<number>(getUnitNumbersFor(subjectFilter, gNum));
+    for (const p of packs) {
+      if (gradeFilter !== 'all' && String(p.grade) !== gradeFilter) continue;
+      if (
+        subjectFilter !== 'all' &&
+        (normalizeSubjectName(p.subject) || p.subject).toLowerCase() !==
+          subjectFilter.toLowerCase()
+      ) {
+        continue;
+      }
+      if (Number.isFinite(p.unit_number) && p.unit_number >= 1) set.add(p.unit_number);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [packs, gradeFilter, subjectFilter]);
+
+  const selectedUnitCatalog = useMemo(() => {
+    if (gradeFilter === 'all' || subjectFilter === 'all') return [];
+    return getCurriculumUnits(subjectFilter, Number(gradeFilter));
+  }, [gradeFilter, subjectFilter]);
+
+  const modalSubjects = useMemo(() => {
+    return getSubjectsForGrade(Number(form.grade) || 12);
+  }, [form.grade]);
+
+  const modalUnits = useMemo(() => {
+    return getCurriculumUnits(form.subject, Number(form.grade) || 12);
+  }, [form.subject, form.grade]);
 
   const previewIndex = useMemo(() => {
     if (!previewId) return -1;
-    return filteredQuestions.findIndex((q) => q.id === previewId);
-  }, [filteredQuestions, previewId]);
+    return questions.findIndex((q) => q.id === previewId);
+  }, [questions, previewId]);
 
-  const previewQuestion =
-    previewIndex >= 0 ? filteredQuestions[previewIndex] : null;
+  const previewQuestion = previewIndex >= 0 ? questions[previewIndex] : null;
 
   useEffect(() => {
     if (!previewQuestion) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowRight' && previewIndex < filteredQuestions.length - 1) {
-        setPreviewId(filteredQuestions[previewIndex + 1].id);
+      if (e.key === 'ArrowRight' && previewIndex < questions.length - 1) {
+        setPreviewId(questions[previewIndex + 1].id);
       } else if (e.key === 'ArrowLeft' && previewIndex > 0) {
-        setPreviewId(filteredQuestions[previewIndex - 1].id);
+        setPreviewId(questions[previewIndex - 1].id);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [previewQuestion, previewIndex, filteredQuestions]);
+  }, [previewQuestion, previewIndex, questions]);
 
-  const counts = useMemo(() => {
+  const summaryCounts = useMemo<OverallQuestionCounts>(() => {
+    if (overallCounts) return overallCounts;
     let exam = 0;
     let practice = 0;
-    for (const q of questions) {
-      if (q.category === 'exam') exam += 1;
-      else practice += 1;
+    const subSet = new Set<string>();
+    for (const p of packs) {
+      exam += p.exam;
+      practice += p.practice;
+      if (p.subject) subSet.add(normalizeSubjectName(p.subject) || p.subject);
     }
-    return {total: questions.length, exam, practice};
-  }, [questions]);
+    return {
+      total: exam + practice || questions.length,
+      exam,
+      practice,
+      packsCount: packs.length,
+      subjectsCount: subSet.size || subjects.length,
+    };
+  }, [overallCounts, packs, questions.length, subjects.length]);
+
+  const resolvedGradeBreakdown = useMemo<GradeQuestionSummary[]>(() => {
+    if (gradeBreakdown.length > 0) return gradeBreakdown;
+    return [9, 10, 11, 12].map((g) => {
+      const gp = packs.filter((p) => p.grade === g);
+      return {
+        grade: g,
+        total: gp.reduce((acc, p) => acc + p.total, 0),
+        practice: gp.reduce((acc, p) => acc + p.practice, 0),
+        exam: gp.reduce((acc, p) => acc + p.exam, 0),
+        packsCount: gp.length,
+        subjectsCount: new Set(gp.map((p) => p.subject).filter(Boolean)).size,
+      };
+    });
+  }, [gradeBreakdown, packs]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE));
+  const pageStart = filteredTotal === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const pageEnd = Math.min(filteredTotal, page * PAGE_SIZE);
+
+  const selectGradeTab = (nextGrade: string) => {
+    setGradeFilter(nextGrade);
+    setPackFilter('all');
+    setUnitFilter('all');
+    setPage(1);
+    if (nextGrade !== 'all' && subjectFilter !== 'all') {
+      const valid = getSubjectsForGrade(Number(nextGrade));
+      if (!valid.some((s) => s.toLowerCase() === subjectFilter.toLowerCase())) {
+        setSubjectFilter('all');
+      }
+    }
+  };
 
   const openCreateModal = () => {
     setEditingId(null);
     const activePack =
       packFilter !== 'all' ? packs.find((p) => p.id === packFilter) : undefined;
+    const defaultGrade = activePack?.grade ?? (gradeFilter !== 'all' ? Number(gradeFilter) : 12);
+    const defaultSub =
+      activePack?.subject ??
+      (subjectFilter !== 'all' ? subjectFilter : getSubjectsForGrade(defaultGrade)[0] || 'Physics');
     setForm({
       ...EMPTY_FORM,
       content_id: activePack?.id || '',
-      grade: activePack?.grade ?? 12,
-      subject: activePack?.subject ?? 'Physics',
-      unit: activePack?.unit_number ?? 1,
+      grade: defaultGrade,
+      subject: defaultSub,
+      unit: activePack?.unit_number ?? (unitFilter !== 'all' ? Number(unitFilter) : 1),
       category:
         activePack?.content_type === 'entrance_json'
           ? 'exam'
           : activePack?.content_type === 'question_json'
             ? 'practice'
-            : 'exam',
+            : categoryFilter === 'practice' || categoryFilter === 'quiz'
+              ? categoryFilter
+              : 'exam',
     });
     setFormError(null);
     setEditorOpen(true);
@@ -495,6 +622,30 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }
   };
 
+  const handleExportFiltered = async (format: 'json' | 'xlsx' | 'csv') => {
+    if (filteredTotal === 0) return;
+    setExportingFormat(format);
+    setError(null);
+    try {
+      const list =
+        filteredTotal <= questions.length
+          ? questions
+          : await fetchAllFilteredQuestions();
+      if (format === 'json') {
+        downloadQuestionsAsJson(list, 'ethio_concept_questions_hf.json');
+      } else if (format === 'xlsx') {
+        downloadQuestionsAsExcel(list, 'ethio_concept_questions.xlsx');
+      } else {
+        downloadQuestionsAsCsv(list, 'ethio_concept_questions.csv');
+      }
+      showNotice(`Exported ${list.length.toLocaleString()} questions (${format.toUpperCase()}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export questions.');
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
   // Hugging Face Handlers
   const handleHfAction = async (url: string, mode: 'preview' | 'import') => {
     const clean = url.trim();
@@ -528,7 +679,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
   const handlePushToHf = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (filteredQuestions.length === 0) {
+    if (filteredTotal === 0) {
       setHfError('No questions match your current filter to push.');
       return;
     }
@@ -536,12 +687,16 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     setHfError(null);
     setHfPushResult(null);
     try {
+      const itemsToPush =
+        filteredTotal <= questions.length
+          ? questions
+          : await fetchAllFilteredQuestions();
       const res = await apiRequest<HfPushResponse>('/api/huggingface/push', {
         method: 'POST',
         body: JSON.stringify({
           path: hfPushPath.trim(),
           commitMessage: hfCommitMsg.trim() || undefined,
-          items: filteredQuestions,
+          items: itemsToPush.slice(0, 1000),
         }),
       });
       setHfPushResult(res);
@@ -581,6 +736,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           : `Deleted ${targetPath} from Hugging Face.`
       );
       await loadHfOverview();
+      loadQuestions(true);
     } catch (err) {
       setHfError(
         err instanceof Error
@@ -605,6 +761,27 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     });
   }, [hfOverview, hfLinkFilter, hfSearch]);
 
+  const hasActiveFilters =
+    packFilter !== 'all' ||
+    gradeFilter !== 'all' ||
+    subjectFilter !== 'all' ||
+    unitFilter !== 'all' ||
+    categoryFilter !== 'all' ||
+    streamFilter !== 'all' ||
+    searchQuery.trim() !== '';
+
+  const clearAllFilters = () => {
+    setPackFilter('all');
+    setSearchQuery('');
+    setDebouncedSearch('');
+    setGradeFilter('all');
+    setSubjectFilter('all');
+    setUnitFilter('all');
+    setCategoryFilter('all');
+    setStreamFilter('all');
+    setPage(1);
+  };
+
   return (
     <div className="space-y-5">
       {/* Page Header */}
@@ -614,7 +791,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             Question Bank
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            All question packs live inside <span className="font-mono">learning_contents</span> &amp; Hugging Face JSON files
+            Synced with mobile quiz curriculum · Grades 9–12 &amp; Entrance Exam JSON packs
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -685,39 +862,66 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
       {/* 4-Column Flat KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
-        <div className="p-4 border-r lg:border-r-0 border-slate-200 dark:border-slate-800">
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab('bank');
+            setCategoryFilter('all');
+            setPage(1);
+          }}
+          className="p-4 text-left border-r lg:border-r-0 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+        >
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Question Bank
           </div>
           <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {counts.total.toLocaleString()}
+            {summaryCounts.total.toLocaleString()}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {subjects.length} {subjects.length === 1 ? 'subject' : 'subjects'}
+            {summaryCounts.packsCount} packs · {summaryCounts.subjectsCount} subjects
           </div>
-        </div>
-        <div className="p-4">
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab('bank');
+            setCategoryFilter('exam');
+            setPage(1);
+          }}
+          className="p-4 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+        >
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Entrance Exam
           </div>
-          <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {counts.exam.toLocaleString()}
+          <div className="mt-1.5 font-display text-2xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+            {summaryCounts.exam.toLocaleString()}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Grade 12 national prep
           </div>
-        </div>
-        <div className="p-4 border-r lg:border-r-0 border-slate-200 dark:border-slate-800">
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab('bank');
+            setCategoryFilter('practice');
+            setPage(1);
+          }}
+          className="p-4 text-left border-r lg:border-r-0 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+        >
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Practice &amp; Quiz
           </div>
           <div className="mt-1.5 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {counts.practice.toLocaleString()}
+            {summaryCounts.practice.toLocaleString()}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Unit-level exercises
           </div>
-        </div>
+        </button>
+
         <button
           type="button"
           onClick={() => setSubTab('huggingface')}
@@ -739,10 +943,65 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         </button>
       </div>
 
+      {/* Grade Breakdown Selector Bar (Grades 9–12 Separated) */}
+      {subTab === 'bank' && (
+        <div className="grid grid-cols-2 sm:grid-cols-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => selectGradeTab('all')}
+            className={`col-span-2 sm:col-span-1 px-3.5 py-3 text-left transition-colors ${
+              gradeFilter === 'all'
+                ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-b-2 sm:border-b-0 sm:border-t-2 border-t-emerald-600 dark:border-t-emerald-400'
+                : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                All Grades
+              </span>
+              <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                {summaryCounts.total.toLocaleString()}
+              </span>
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              {summaryCounts.packsCount} packs · 9–12
+            </div>
+          </button>
+
+          {resolvedGradeBreakdown.map((g) => {
+            const active = gradeFilter === String(g.grade);
+            return (
+              <button
+                key={g.grade}
+                type="button"
+                onClick={() => selectGradeTab(String(g.grade))}
+                className={`px-3.5 py-3 text-left transition-colors ${
+                  active
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-t-2 border-t-emerald-600 dark:border-t-emerald-400'
+                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Grade {g.grade}
+                  </span>
+                  <span className="font-mono text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {g.total.toLocaleString()}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                  {g.practice.toLocaleString()}P · {g.exam.toLocaleString()}E · {g.packsCount}p
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Underline Workspace Tabs */}
       <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-5 overflow-x-auto no-scrollbar">
         {[
-          {id: 'bank' as const, label: `All Questions (${filteredQuestions.length})`},
+          {id: 'bank' as const, label: `Questions (${filteredTotal.toLocaleString()})`},
           {
             id: 'huggingface' as const,
             label: `Hugging Face Sync${hfOverview ? ` (${hfOverview.totalJsonFiles})` : ''}`,
@@ -785,82 +1044,96 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               <select
                 aria-label="Filter by learning_contents question pack"
                 value={packFilter}
-                onChange={(e) => setPackFilter(e.target.value)}
-                className="min-h-[40px] flex-1 max-w-xl px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+                onChange={(e) => {
+                  setPackFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="min-h-[40px] flex-1 max-w-2xl px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
               >
                 <option value="all">
-                  All learning_contents packs ({packs.length} packs)
+                  {gradeFilter === 'all'
+                    ? `All learning_contents packs (${visiblePacks.length} packs)`
+                    : `All Grade ${gradeFilter} packs (${visiblePacks.length} packs)`}
                 </option>
-                {packs.map((p) => (
+                {visiblePacks.map((p) => (
                   <option key={p.id} value={p.id}>
-                    G{p.grade} · {p.subject} · U{p.unit_number} — {p.title} ({p.total} Q)
+                    G{p.grade} · {p.subject} · U{p.unit_number} — {p.title} ({p.total} Q
+                    {p.exam > 0 ? ` · ${p.exam}E` : ''})
                   </option>
                 ))}
               </select>
             </div>
           )}
 
-          {/* Filters: Search + Grade + Subject + Unit + Category + Stream */}
+          {/* Filters: Search + Subject + Unit + Category + Stream */}
           <div className="space-y-2.5">
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPage(1);
+                }}
                 placeholder="Search question, option, or explanation..."
                 className="w-full min-h-[42px] pl-9 pr-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
               />
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-              <select
-                aria-label="Filter by grade"
-                value={gradeFilter}
-                onChange={(e) => {
-                  setGradeFilter(e.target.value);
-                  setUnitFilter('all');
-                }}
-                className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
-              >
-                <option value="all">All Grades</option>
-                <option value="9">Grade 9</option>
-                <option value="10">Grade 10</option>
-                <option value="11">Grade 11</option>
-                <option value="12">Grade 12</option>
-              </select>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <select
                 aria-label="Filter by subject"
                 value={subjectFilter}
                 onChange={(e) => {
                   setSubjectFilter(e.target.value);
                   setUnitFilter('all');
+                  setPackFilter('all');
+                  setPage(1);
                 }}
                 className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
               >
-                <option value="all">All Subjects</option>
+                <option value="all">
+                  {gradeFilter === 'all' ? 'All Subjects' : `All Grade ${gradeFilter} Subjects`}
+                </option>
                 {subjects.map((sub) => (
                   <option key={sub} value={sub}>
                     {sub}
                   </option>
                 ))}
               </select>
+
               <select
                 aria-label="Filter by unit"
                 value={unitFilter}
-                onChange={(e) => setUnitFilter(e.target.value)}
+                onChange={(e) => {
+                  setUnitFilter(e.target.value);
+                  setPage(1);
+                }}
                 className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
               >
                 <option value="all">All Units</option>
-                {availableUnits.map((u) => (
-                  <option key={u} value={String(u)}>
-                    Unit {u}
-                  </option>
-                ))}
+                {availableUnits.map((u) => {
+                  const cat = selectedUnitCatalog.find((x) => x.unitNumber === u);
+                  const shortName = cat
+                    ? ` — ${cat.enUnit.replace(/^Unit\s+\d+:\s*/i, '')}`
+                    : '';
+                  return (
+                    <option key={u} value={String(u)}>
+                      Unit {u}
+                      {shortName}
+                    </option>
+                  );
+                })}
               </select>
+
               <select
                 aria-label="Filter by category"
                 value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
+                onChange={(e) => {
+                  setCategoryFilter(e.target.value);
+                  setPage(1);
+                }}
                 className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
               >
                 <option value="all">All Categories</option>
@@ -868,11 +1141,15 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 <option value="practice">Practice</option>
                 <option value="quiz">Quiz</option>
               </select>
+
               <select
                 aria-label="Filter by stream"
                 value={streamFilter}
-                onChange={(e) => setStreamFilter(e.target.value)}
-                className="col-span-2 sm:col-span-1 min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
+                onChange={(e) => {
+                  setStreamFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm"
               >
                 <option value="all">All Streams</option>
                 <option value="Natural">Natural (+ General)</option>
@@ -880,26 +1157,15 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 <option value="General">General (Natural &amp; Social)</option>
               </select>
             </div>
-            {(gradeFilter !== 'all' ||
-              subjectFilter !== 'all' ||
-              unitFilter !== 'all' ||
-              categoryFilter !== 'all' ||
-              streamFilter !== 'all' ||
-              searchQuery.trim() !== '') && (
+
+            {hasActiveFilters && (
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span className="tabular-nums">
-                  Showing {filteredQuestions.length} of {questions.length} questions
+                  Matched {filteredTotal.toLocaleString()} of {summaryCounts.total.toLocaleString()} questions
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setGradeFilter('all');
-                    setSubjectFilter('all');
-                    setUnitFilter('all');
-                    setCategoryFilter('all');
-                    setStreamFilter('all');
-                  }}
+                  onClick={clearAllFilters}
                   className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
                 >
                   Clear filters
@@ -911,9 +1177,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
             {loading && questions.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                Loading questions...
+                Loading questions across all curriculum packs...
               </div>
-            ) : filteredQuestions.length === 0 ? (
+            ) : questions.length === 0 ? (
               <div className="p-10 text-center space-y-3">
                 <p className="text-sm text-slate-500 dark:text-slate-400">
                   No questions match your current filters.
@@ -938,164 +1204,237 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 </div>
               </div>
             ) : (
-              <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                {filteredQuestions.map((item) => {
-                  const isExpanded = expandedId === item.id;
-                  const isConfirming = confirmDeleteId === item.id;
-                  return (
-                    <div key={item.id} className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
-                      <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewId(item.id)}
-                          className="text-left flex-1 min-w-0 space-y-1.5"
-                        >
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
-                              G{item.grade}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-medium text-slate-700 dark:text-slate-300">
-                              {normalizeSubjectName(item.subject) || 'No subject'}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">Unit {item.unit}</span>
-                            <span aria-hidden="true">·</span>
-                            <span
-                              className={
-                                item.category === 'exam'
-                                  ? 'font-semibold text-emerald-700 dark:text-emerald-400'
-                                  : 'font-medium text-slate-600 dark:text-slate-400'
-                              }
-                            >
-                              {item.category === 'exam'
-                                ? `Entrance${item.exam_year ? ` ${item.exam_year}` : ''}`
-                                : item.category === 'quiz'
-                                  ? 'Quiz'
-                                  : 'Practice'}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span>{formatStreamLabel(item.stream)}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                              Ans: {item.correct_answer}
-                            </span>
-                          </div>
-                          <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
-                            {item.question_text}
-                          </p>
-                        </button>
+              <>
+                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                  <span className="font-mono tabular-nums">
+                    Showing {pageStart.toLocaleString()}–{pageEnd.toLocaleString()} of{' '}
+                    {filteredTotal.toLocaleString()}
+                  </span>
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={page <= 1 || loading}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Prev</span>
+                      </button>
+                      <span className="font-mono px-1.5 tabular-nums">
+                        {page} / {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={page >= totalPages || loading}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                        className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {questions.map((item) => {
+                    const isExpanded = expandedId === item.id;
+                    const isConfirming = confirmDeleteId === item.id;
+                    const cleanSub = normalizeSubjectName(item.subject) || 'No subject';
+                    const unitTitle = getCurriculumUnitTitle(cleanSub, item.grade, item.unit);
+                    const shortUnitTitle = unitTitle.replace(/^Unit\s+\d+:\s*/i, '');
+                    return (
+                      <div
+                        key={item.id}
+                        className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <div className="p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                           <button
                             type="button"
                             onClick={() => setPreviewId(item.id)}
-                            aria-label="Open question preview"
-                            title="Open & read question"
-                            className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
+                            className="text-left flex-1 min-w-0 space-y-1.5"
                           >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">View</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedId((prev) => (prev === item.id ? null : item.id))
-                            }
-                            aria-label={isExpanded ? 'Collapse preview' : 'Expand options'}
-                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            {isExpanded ? (
-                              <ChevronUp className="w-4 h-4" />
-                            ) : (
-                              <ChevronDown className="w-4 h-4" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(item)}
-                            aria-label="Edit question"
-                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          {isConfirming ? (
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={deletingId === item.id}
-                                onClick={() => handleDeleteQuestion(item.id)}
-                                className="min-h-[36px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                                G{item.grade}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                                {cleanSub}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                Unit {item.unit}
+                                {shortUnitTitle && shortUnitTitle !== `Unit ${item.unit}`
+                                  ? ` (${shortUnitTitle})`
+                                  : ''}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span
+                                className={
+                                  item.category === 'exam'
+                                    ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                                    : 'font-medium text-slate-600 dark:text-slate-400'
+                                }
                               >
-                                {deletingId === item.id ? '...' : 'Confirm'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
-                              >
-                                Cancel
-                              </button>
+                                {item.category === 'exam'
+                                  ? `Entrance${item.exam_year ? ` ${item.exam_year}` : ''}`
+                                  : item.category === 'quiz'
+                                    ? 'Quiz'
+                                    : 'Practice'}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{formatStreamLabel(item.stream)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                                Ans: {item.correct_answer}
+                              </span>
                             </div>
-                          ) : (
+                            <p className="text-sm font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+                              {item.question_text}
+                            </p>
+                          </button>
+
+                          <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-start">
                             <button
                               type="button"
-                              onClick={() => setConfirmDeleteId(item.id)}
-                              aria-label="Delete question"
-                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900"
+                              onClick={() => setPreviewId(item.id)}
+                              aria-label="Open question preview"
+                              title="Open & read question"
+                              className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Eye className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">View</span>
                             </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {isExpanded && (
-                        <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/40 space-y-3">
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
-                            {(['A', 'B', 'C', 'D'] as const).map((key) => {
-                              const optText = item.options[key];
-                              if (!optText) return null;
-                              const isRight = item.correct_answer === key;
-                              return (
-                                <div
-                                  key={key}
-                                  className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
-                                    isRight
-                                      ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
-                                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                                  }`}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedId((prev) => (prev === item.id ? null : item.id))
+                              }
+                              aria-label={isExpanded ? 'Collapse preview' : 'Expand options'}
+                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              {isExpanded ? (
+                                <ChevronUp className="w-4 h-4" />
+                              ) : (
+                                <ChevronDown className="w-4 h-4" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(item)}
+                              aria-label="Edit question"
+                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            {isConfirming ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={deletingId === item.id}
+                                  onClick={() => handleDeleteQuestion(item.id)}
+                                  className="min-h-[36px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
                                 >
-                                  <span className="font-mono font-bold shrink-0">
-                                    {key}.
-                                  </span>
-                                  <span className="flex-1">{optText}</span>
-                                  {isRight && (
-                                    <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                                  )}
-                                </div>
-                              );
-                            })}
+                                  {deletingId === item.id ? '...' : 'Confirm'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(item.id)}
+                                aria-label="Delete question"
+                                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-900"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
-                          {item.explanation && (
-                            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                              <strong className="font-semibold text-slate-800 dark:text-slate-200">
-                                Explanation:{' '}
-                              </strong>
-                              {item.explanation}
-                            </p>
-                          )}
-                          {item.source_file && (
-                            <p className="text-[11px] font-mono text-slate-400">
-                              Source: {item.source_file}
-                            </p>
-                          )}
                         </div>
-                      )}
+
+                        {isExpanded && (
+                          <div className="px-4 pb-4 pt-1 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/40 space-y-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+                              {(['A', 'B', 'C', 'D'] as const).map((key) => {
+                                const optText = item.options[key];
+                                if (!optText) return null;
+                                const isRight = item.correct_answer === key;
+                                return (
+                                  <div
+                                    key={key}
+                                    className={`px-3 py-2 rounded-lg border text-xs sm:text-sm flex items-start gap-2 ${
+                                      isRight
+                                        ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-medium'
+                                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    <span className="font-mono font-bold shrink-0">
+                                      {key}.
+                                    </span>
+                                    <span className="flex-1">{optText}</span>
+                                    {isRight && (
+                                      <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {item.explanation && (
+                              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                <strong className="font-semibold text-slate-800 dark:text-slate-200">
+                                  Explanation:{' '}
+                                </strong>
+                                {item.explanation}
+                              </p>
+                            )}
+                            {item.source_file && (
+                              <p className="text-[11px] font-mono text-slate-400">
+                                Source: {item.source_file}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {totalPages > 1 && (
+                  <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                    <span className="font-mono tabular-nums">
+                      Page {page} of {totalPages}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={page <= 1 || loading}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                        <span>Previous</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={page >= totalPages || loading}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                        className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold disabled:opacity-40"
+                      >
+                        <span>Next</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -1221,7 +1560,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   Push Filtered Bank to Hugging Face
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                  Uploads {filteredQuestions.length} filtered questions as structured JSON via HF Hub API
+                  Uploads up to 1,000 filtered questions ({filteredTotal.toLocaleString()} matched) as structured JSON
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1243,14 +1582,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               </div>
               <button
                 type="submit"
-                disabled={hfPushing || filteredQuestions.length === 0}
+                disabled={hfPushing || filteredTotal === 0}
                 className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-50"
               >
                 <CloudUpload className="w-4 h-4" />
                 <span>
                   {hfPushing
                     ? 'Pushing to Hugging Face...'
-                    : `Push ${filteredQuestions.length} Questions`}
+                    : `Push ${Math.min(1000, filteredTotal).toLocaleString()} Questions`}
                 </span>
               </button>
               {hfPushResult && (
@@ -1340,7 +1679,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                           <span className="font-mono text-xs text-slate-500 dark:text-slate-400 mr-1.5">
                             G{u.grade}
                           </span>
-                          {u.subject}
+                          {normalizeSubjectName(u.subject) || u.subject}
                           <span className="font-mono text-xs text-slate-500 dark:text-slate-400 ml-1.5">
                             · U{u.unit_number}
                           </span>
@@ -1856,58 +2195,47 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   Export Current Question Bank
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                  Downloads the {filteredQuestions.length} currently filtered questions
+                  Downloads all {filteredTotal.toLocaleString()} currently filtered questions
                 </p>
               </div>
               <div className="space-y-2.5">
                 <button
                   type="button"
-                  disabled={filteredQuestions.length === 0}
-                  onClick={() =>
-                    downloadQuestionsAsJson(
-                      filteredQuestions,
-                      'ethio_concept_questions_hf.json'
-                    )
-                  }
+                  disabled={filteredTotal === 0 || exportingFormat !== null}
+                  onClick={() => handleExportFiltered('json')}
                   className="w-full flex items-center justify-between min-h-[44px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-50"
                 >
                   <span className="inline-flex items-center gap-2">
                     <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                    Export Hugging Face JSON
+                    {exportingFormat === 'json'
+                      ? 'Preparing JSON...'
+                      : 'Export Hugging Face JSON'}
                   </span>
                   <Download className="w-3.5 h-3.5 text-slate-400" />
                 </button>
                 <button
                   type="button"
-                  disabled={filteredQuestions.length === 0}
-                  onClick={() =>
-                    downloadQuestionsAsExcel(
-                      filteredQuestions,
-                      'ethio_concept_questions.xlsx'
-                    )
-                  }
+                  disabled={filteredTotal === 0 || exportingFormat !== null}
+                  onClick={() => handleExportFiltered('xlsx')}
                   className="w-full flex items-center justify-between min-h-[44px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-50"
                 >
                   <span className="inline-flex items-center gap-2">
                     <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                    Export Excel Spreadsheet (.xlsx)
+                    {exportingFormat === 'xlsx'
+                      ? 'Preparing Excel...'
+                      : 'Export Excel Spreadsheet (.xlsx)'}
                   </span>
                   <Download className="w-3.5 h-3.5 text-slate-400" />
                 </button>
                 <button
                   type="button"
-                  disabled={filteredQuestions.length === 0}
-                  onClick={() =>
-                    downloadQuestionsAsCsv(
-                      filteredQuestions,
-                      'ethio_concept_questions.csv'
-                    )
-                  }
+                  disabled={filteredTotal === 0 || exportingFormat !== null}
+                  onClick={() => handleExportFiltered('csv')}
                   className="w-full flex items-center justify-between min-h-[44px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 disabled:opacity-50"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                    Export CSV
+                    {exportingFormat === 'csv' ? 'Preparing CSV...' : 'Export CSV'}
                   </span>
                   <Download className="w-3.5 h-3.5 text-slate-400" />
                 </button>
@@ -1974,7 +2302,20 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               </label>
               <select
                 value={form.grade}
-                onChange={(e) => setForm({...form, grade: Number(e.target.value)})}
+                onChange={(e) => {
+                  const nextGrade = Number(e.target.value);
+                  const validSubs = getSubjectsForGrade(nextGrade);
+                  const nextSub = validSubs.includes(normalizeSubjectName(form.subject))
+                    ? form.subject
+                    : validSubs[0] || form.subject;
+                  const maxUnits = getCurriculumUnits(nextSub, nextGrade).length || 17;
+                  setForm({
+                    ...form,
+                    grade: nextGrade,
+                    subject: nextSub,
+                    unit: Math.min(form.unit, maxUnits),
+                  });
+                }}
                 className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
               >
                 <option value={9}>Grade 9</option>
@@ -1992,27 +2333,49 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 required
                 list="subject-suggestions"
                 value={form.subject}
-                onChange={(e) => setForm({...form, subject: e.target.value})}
+                onChange={(e) => {
+                  const nextSub = e.target.value;
+                  const maxUnits = getCurriculumUnits(nextSub, form.grade).length || 17;
+                  setForm({
+                    ...form,
+                    subject: nextSub,
+                    unit: Math.min(form.unit, maxUnits),
+                  });
+                }}
                 className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
               />
               <datalist id="subject-suggestions">
-                {SUBJECT_SUGGESTIONS.map((s) => (
+                {Array.from(new Set([...modalSubjects, ...CURRICULUM_SUBJECTS])).map((s) => (
                   <option key={s} value={s} />
                 ))}
               </datalist>
             </div>
-            <div>
+            <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Unit
               </label>
-              <input
-                type="number"
-                min={1}
-                required
-                value={form.unit}
-                onChange={(e) => setForm({...form, unit: Number(e.target.value)})}
-                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono"
-              />
+              {modalUnits.length > 0 ? (
+                <select
+                  value={form.unit}
+                  onChange={(e) => setForm({...form, unit: Number(e.target.value)})}
+                  className="w-full min-h-[42px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs sm:text-sm"
+                >
+                  {modalUnits.map((u) => (
+                    <option key={u.unitNumber} value={u.unitNumber}>
+                      U{u.unitNumber}: {u.enUnit.replace(/^Unit\s+\d+:\s*/i, '')}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={form.unit}
+                  onChange={(e) => setForm({...form, unit: Number(e.target.value)})}
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono"
+                />
+              )}
             </div>
           </div>
 
@@ -2180,12 +2543,18 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
         onClose={() => setPreviewId(null)}
         title={
           previewQuestion
-            ? `Question ${previewIndex + 1} of ${filteredQuestions.length}`
+            ? `Question ${pageStart + previewIndex} of ${filteredTotal}`
             : 'Question Preview'
         }
         subtitle={
           previewQuestion
-            ? `Grade ${previewQuestion.grade} · ${normalizeSubjectName(previewQuestion.subject) || 'No subject'} · Unit ${previewQuestion.unit} · ${formatStreamLabel(previewQuestion.stream)}`
+            ? `Grade ${previewQuestion.grade} · ${
+                normalizeSubjectName(previewQuestion.subject) || 'No subject'
+              } · ${getCurriculumUnitTitle(
+                previewQuestion.subject,
+                previewQuestion.grade,
+                previewQuestion.unit
+              )} · ${formatStreamLabel(previewQuestion.stream)}`
             : undefined
         }
       >
@@ -2269,7 +2638,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                   disabled={previewIndex <= 0}
                   onClick={() => {
                     if (previewIndex > 0) {
-                      setPreviewId(filteredQuestions[previewIndex - 1].id);
+                      setPreviewId(questions[previewIndex - 1].id);
                     }
                   }}
                   className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
@@ -2279,10 +2648,10 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                 </button>
                 <button
                   type="button"
-                  disabled={previewIndex >= filteredQuestions.length - 1}
+                  disabled={previewIndex >= questions.length - 1}
                   onClick={() => {
-                    if (previewIndex < filteredQuestions.length - 1) {
-                      setPreviewId(filteredQuestions[previewIndex + 1].id);
+                    if (previewIndex < questions.length - 1) {
+                      setPreviewId(questions[previewIndex + 1].id);
                     }
                   }}
                   className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"

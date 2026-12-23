@@ -21,7 +21,11 @@ import {
 } from 'lucide-react';
 import {apiRequest} from '../lib/api';
 import {formatEtb, formatRelativeTime, isOverdue12h} from '../lib/format';
-import {TOTAL_UNITS_PER_SUBJECT, normalizeSubjectName} from '../lib/curriculum';
+import {
+  getOfficialGradeUnitCount,
+  getSubjectsForGrade,
+  normalizeSubjectName,
+} from '../lib/curriculum';
 import {
   ENTRANCE_EXAM_SAMPLES,
   PRACTICE_QUIZ_SAMPLES,
@@ -111,25 +115,26 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
         qUnits: Set<string>;
         nUnits: Set<string>;
         allUnits: Set<string>;
+        totalQuestions: number;
       }
     >();
+    for (const g of [9, 10, 11, 12]) {
+      map.set(g, {
+        grade: g,
+        subjects: new Set(getSubjectsForGrade(g)),
+        qUnits: new Set(),
+        nUnits: new Set(),
+        allUnits: new Set(),
+        totalQuestions: 0,
+      });
+    }
     for (const item of contentItems) {
-      if (!item.grade) continue;
+      if (![9, 10, 11, 12].includes(item.grade)) continue;
       const subject = normalizeSubjectName(item.subject) || item.subject?.trim();
       if (!subject) continue;
       const unitNum = Math.max(1, Number(item.unit_number ?? item.unit ?? 1) || 1);
       const uKey = `${subject.toLowerCase()}|${unitNum}`;
-      let row = map.get(item.grade);
-      if (!row) {
-        row = {
-          grade: item.grade,
-          subjects: new Set(),
-          qUnits: new Set(),
-          nUnits: new Set(),
-          allUnits: new Set(),
-        };
-        map.set(item.grade, row);
-      }
+      const row = map.get(item.grade)!;
       row.subjects.add(subject);
       row.allUnits.add(uKey);
       if (item.content_type === 'question_json' || item.content_type === 'entrance_json') {
@@ -138,16 +143,28 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
         row.nUnits.add(uKey);
       }
     }
+    if (hfStats?.unitBreakdown) {
+      for (const u of hfStats.unitBreakdown) {
+        const row = map.get(u.grade);
+        if (!row) continue;
+        row.totalQuestions += u.totalQuestions || 0;
+        const sub = normalizeSubjectName(u.subject) || u.subject;
+        if (sub && u.totalQuestions > 0) {
+          row.qUnits.add(`${sub.toLowerCase()}|${u.unit_number}`);
+        }
+      }
+    }
     return Array.from(map.values())
       .sort((a, b) => a.grade - b.grade)
       .map((r) => ({
         grade: r.grade,
         subjectCount: r.subjects.size,
-        unitCount: Math.max(r.allUnits.size, r.subjects.size * TOTAL_UNITS_PER_SUBJECT),
+        unitCount: getOfficialGradeUnitCount(r.grade) || r.allUnits.size,
         qUnitCount: r.qUnits.size,
         nUnitCount: r.nUnits.size,
+        totalQuestions: r.totalQuestions,
       }));
-  }, [contentItems]);
+  }, [contentItems, hfStats]);
 
   if (loading && !data) {
     return (
@@ -606,7 +623,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({onNavigate}) => {
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] tabular-nums">
                         <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                          Questions
+                          Questions{row.totalQuestions > 0 ? ` (${row.totalQuestions.toLocaleString()})` : ''}
                         </span>
                         <span className="font-mono text-slate-600 dark:text-slate-300">
                           {row.qUnitCount}/{row.unitCount} units

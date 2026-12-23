@@ -324,6 +324,15 @@ export interface QuestionPackSummary {
   loadError?: string | null;
 }
 
+export interface GradeQuestionSummary {
+  grade: number;
+  total: number;
+  practice: number;
+  exam: number;
+  packsCount: number;
+  subjectsCount: number;
+}
+
 export interface HuggingFaceFileStat {
   path: string;
   hfPath?: string | null;

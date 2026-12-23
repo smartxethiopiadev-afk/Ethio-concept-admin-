@@ -24,10 +24,12 @@ import {
 import {apiRequest} from '../lib/api';
 import {
   CURRICULUM_SUBJECTS,
-  STANDARD_UNIT_NUMBERS,
   STREAM_OPTIONS,
   formatStreamLabel,
+  getCurriculumUnits,
   getPdfEmbedUrl,
+  getSubjectsForGrade,
+  getUnitNumbersFor,
   isSafeHttpUrl,
   normalizeSubjectName,
 } from '../lib/curriculum';
@@ -333,22 +335,40 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
   }, [hfOverview]);
 
   const availableSubjects = useMemo(() => {
-    const set = new Set<string>(CURRICULUM_SUBJECTS);
+    const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
+    const set = new Set<string>(getSubjectsForGrade(gNum));
     for (const item of items) {
+      if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) continue;
       const normalized = normalizeSubjectName(item.subject);
       if (normalized) set.add(normalized);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [items]);
+  }, [items, gradeFilter]);
 
   const availableUnits = useMemo(() => {
-    const set = new Set<number>(STANDARD_UNIT_NUMBERS);
+    const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
+    const set = new Set<number>(getUnitNumbersFor(subjectFilter, gNum));
     for (const item of items) {
+      if (gradeFilter !== 'all' && String(item.grade) !== gradeFilter) continue;
+      if (
+        subjectFilter !== 'all' &&
+        normalizeSubjectName(item.subject).toLowerCase() !== subjectFilter.toLowerCase()
+      ) {
+        continue;
+      }
       const u = item.unit_number ?? item.unit ?? 1;
       if (Number.isFinite(u) && u >= 1) set.add(u);
     }
     return Array.from(set).sort((a, b) => a - b);
-  }, [items]);
+  }, [items, gradeFilter, subjectFilter]);
+
+  const modalSubjects = useMemo(() => {
+    return getSubjectsForGrade(Number(form.grade) || 12);
+  }, [form.grade]);
+
+  const modalUnits = useMemo(() => {
+    return getCurriculumUnits(form.subject, Number(form.grade) || 12);
+  }, [form.subject, form.grade]);
 
   const openShortNotePreview = (item: LearningContent) => {
     const url = (item.pdf_url || item.file_url || item.download_url || '').trim();
@@ -1909,7 +1929,20 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
               </label>
               <select
                 value={form.grade}
-                onChange={(e) => setForm({...form, grade: Number(e.target.value)})}
+                onChange={(e) => {
+                  const nextGrade = Number(e.target.value);
+                  const validSubs = getSubjectsForGrade(nextGrade);
+                  const nextSub = validSubs.includes(normalizeSubjectName(form.subject))
+                    ? form.subject
+                    : validSubs[0] || form.subject;
+                  const maxUnits = getCurriculumUnits(nextSub, nextGrade).length || 17;
+                  setForm({
+                    ...form,
+                    grade: nextGrade,
+                    subject: nextSub,
+                    unit_number: Math.min(form.unit_number, maxUnits),
+                  });
+                }}
                 className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
               >
                 <option value={9}>Grade 9</option>
@@ -1922,16 +1955,32 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Unit #
               </label>
-              <input
-                type="number"
-                min={1}
-                required
-                value={form.unit_number}
-                onChange={(e) =>
-                  setForm({...form, unit_number: Number(e.target.value)})
-                }
-                className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono"
-              />
+              {modalUnits.length > 0 ? (
+                <select
+                  value={form.unit_number}
+                  onChange={(e) =>
+                    setForm({...form, unit_number: Number(e.target.value)})
+                  }
+                  className="w-full min-h-[42px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs sm:text-sm"
+                >
+                  {modalUnits.map((u) => (
+                    <option key={u.unitNumber} value={u.unitNumber}>
+                      U{u.unitNumber}: {u.enUnit.replace(/^Unit\s+\d+:\s*/i, '')}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={form.unit_number}
+                  onChange={(e) =>
+                    setForm({...form, unit_number: Number(e.target.value)})
+                  }
+                  className="w-full min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm font-mono"
+                />
+              )}
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -1980,7 +2029,7 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
                 className="w-full min-h-[42px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
               />
               <datalist id="contents-subject-list">
-                {SUBJECT_SUGGESTIONS.map((s) => (
+                {Array.from(new Set([...modalSubjects, ...SUBJECT_SUGGESTIONS])).map((s) => (
                   <option key={s} value={s} />
                 ))}
               </datalist>

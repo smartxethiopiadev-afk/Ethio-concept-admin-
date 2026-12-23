@@ -67,6 +67,9 @@ export interface TelegramBotContext {
 
 export const PUBLIC_SUPPORT_TEAM_LABEL = 'Support Team';
 
+const OVERDUE_THRESHOLD_MS = 12 * 60 * 60 * 1000;
+const PAGE_SIZE = 8;
+
 const REJECT_PRESETS: Record<string, string> = {
   blur: 'Blurry or unreadable receipt screenshot',
   dup: 'Duplicate receipt or transaction reference',
@@ -86,12 +89,15 @@ const DURATION_BUTTONS: Array<{label: string; minutes: number}> = [
 const memoryBotAdmins = new Map<string, TelegramAdminRecord>();
 const memoryBotInvites = new Map<string, TelegramInviteRecord>();
 
-// Short-lived conversational state for custom reject/override/find prompts
+// Short-lived conversational state (also backed by stateless #REQ:... tags in ForceReply text)
 type PendingPrompt =
   | {type: 'reject_custom'; paymentId: string; expiresAt: number}
   | {type: 'override_reason'; paymentId: string; durationMinutes: number; expiresAt: number}
+  | {type: 'custom_duration'; paymentId: string; expiresAt: number}
+  | {type: 'student_grant_custom'; studentId: string; expiresAt: number}
   | {type: 'find_student'; expiresAt: number}
-  | {type: 'student_pwd'; studentId: string; expiresAt: number};
+  | {type: 'search_tx'; expiresAt: number}
+  | {type: 'register_student'; expiresAt: number};
 
 const pendingPrompts = new Map<string, PendingPrompt>();
 let cachedBotUsername: string | null = null;
@@ -178,7 +184,29 @@ export async function setupTelegramWebhook(publicBaseUrl: string): Promise<{
   };
   if (secret) payload.secret_token = secret;
   const res = await tgCall('setWebhook', payload);
+  await registerTelegramCommands().catch(() => {});
   return {ok: res.ok, webhookUrl, description: res.description};
+}
+
+export async function registerTelegramCommands(): Promise<{ok: boolean; description?: string}> {
+  return tgCall('setMyCommands', {
+    commands: [
+      {command: 'menu', description: 'Open main admin command center'},
+      {command: 'pending', description: 'Review pending payment receipts'},
+      {command: 'overdue', description: 'Pending receipts older than 12h'},
+      {command: 'duplicates', description: 'Inspect flagged duplicate receipts'},
+      {command: 'recent', description: 'Recently approved or rejected receipts'},
+      {command: 'tx', description: 'Search payments by TX ref, phone, or name'},
+      {command: 'report', description: 'Revenue, approval rate & bank breakdown'},
+      {command: 'find', description: 'Lookup student by phone or name'},
+      {command: 'register', description: 'Register a new student account'},
+      {command: 'invite', description: 'Create one-time admin invite link'},
+      {command: 'team', description: 'Manage Telegram bot admins'},
+      {command: 'audit', description: 'View recent internal admin audit logs'},
+      {command: 'status', description: 'Check bot, webhook & DB health'},
+      {command: 'cancel', description: 'Cancel active reply prompt'},
+    ],
+  });
 }
 
 function isMissingTableError(err: unknown): boolean {
@@ -416,6 +444,62 @@ function canMutateStudents(role: TelegramBotRole): boolean {
   return role === 'super_admin' || role === 'support_admin';
 }
 
+function isOverdue(iso: string | null | undefined): boolean {
+  if (!iso) return false;
+  const ts = new Date(iso).getTime();
+  return Number.isFinite(ts) && Date.now() - ts > OVERDUE_THRESHOLD_MS;
+}
+
+function formatAgeCompact(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const diffMin = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60000));
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const hrs = Math.floor(diffMin / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function parseCustomDurationInput(raw: string): number | null {
+  const s = raw.trim().toLowerCase();
+  const match = s.match(/^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|mo|month|months|y|yr|yrs|year|years)?$/);
+  if (!match) return null;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = match[2] || 'm';
+  let minutes = val;
+  if (unit.startsWith('h')) minutes = val * 60;
+  else if (unit.startsWith('d')) minutes = val * 1440;
+  else if (unit === 'mo' || unit.startsWith('month')) minutes = val * 43200;
+  else if (unit.startsWith('y')) minutes = val * 525600;
+  const rounded = Math.round(minutes);
+  if (rounded < 1 || rounded > 5256000) return null;
+  return rounded;
+}
+
+function parseStatelessReplyPrompt(replyText: string | undefined): PendingPrompt | null {
+  if (!replyText) return null;
+  const m = replyText.match(/#REQ:([A-Z_]+)(?::([^\s\]]+))?/);
+  if (!m) return null;
+  const kind = m[1];
+  const arg = m[2] || '';
+  const expiresAt = Date.now() + 5 * 60 * 1000;
+  if (kind === 'FIND') return {type: 'find_student', expiresAt};
+  if (kind === 'TX') return {type: 'search_tx', expiresAt};
+  if (kind === 'REG') return {type: 'register_student', expiresAt};
+  if (kind === 'RX' && arg) return {type: 'reject_custom', paymentId: arg, expiresAt};
+  if (kind === 'DM' && arg) return {type: 'custom_duration', paymentId: arg, expiresAt};
+  if (kind === 'SGM' && arg) return {type: 'student_grant_custom', studentId: arg, expiresAt};
+  if (kind === 'OV' && arg) {
+    const idx = arg.lastIndexOf('_');
+    if (idx > 0) {
+      const paymentId = arg.slice(0, idx);
+      const durationMinutes = Number(arg.slice(idx + 1)) || 525600;
+      return {type: 'override_reason', paymentId, durationMinutes, expiresAt};
+    }
+  }
+  return null;
+}
+
 async function logInternalAudit(
   supabase: SupabaseClient | null,
   entry: {
@@ -439,6 +523,64 @@ async function logInternalAudit(
     });
   } catch {
     // Graceful no-op if audit table not yet created
+  }
+}
+
+async function syncOriginalTelegramCard(params: {
+  rawRow: Record<string, unknown>;
+  action: 'approved' | 'rejected';
+  durationLabel?: string;
+  reason?: string;
+  actorLabel: string;
+  escapeHtml: (s: unknown) => string;
+}): Promise<void> {
+  const rawMsgId = params.rawRow.telegram_message_id;
+  if (!rawMsgId) return;
+  const messageId = Number(rawMsgId);
+  if (!Number.isFinite(messageId)) return;
+
+  const chatIds = getBootstrapAdminIds();
+  const targetChat =
+    (params.rawRow.telegram_chat_id ? String(params.rawRow.telegram_chat_id) : '') ||
+    chatIds[0] ||
+    '';
+  if (!targetChat) return;
+
+  const studentName = String(params.rawRow.student_name || 'Student');
+  const phone = String(params.rawRow.user_phone || params.rawRow.student_phone || '');
+  const amount = Number(params.rawRow.amount_paid ?? params.rawRow.amount ?? 0);
+  const ref = String(params.rawRow.transaction_ref || '—');
+
+  const statusBlock =
+    params.action === 'approved'
+      ? `✅ <b>APPROVED (${params.escapeHtml(params.durationLabel || 'Active')})</b>`
+      : `❌ <b>REJECTED</b>`;
+  const caption = [
+    statusBlock,
+    `👤 ${params.escapeHtml(studentName)} · <code>${params.escapeHtml(phone)}</code>`,
+    `💰 ${params.escapeHtml(amount)} ETB · Ref: <code>${params.escapeHtml(ref)}</code>`,
+    params.action === 'rejected' && params.reason
+      ? `📝 ${params.escapeHtml(params.reason)}`
+      : null,
+    `🛡 Internal: ${params.escapeHtml(params.actorLabel)} · ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`,
+    `📱 Student App: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const edited = await tgCall('editMessageCaption', {
+    chat_id: targetChat,
+    message_id: messageId,
+    caption,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: []},
+  });
+  if (!edited.ok) {
+    await tgCall('editMessageReplyMarkup', {
+      chat_id: targetChat,
+      message_id: messageId,
+      reply_markup: {inline_keyboard: []},
+    }).catch(() => {});
   }
 }
 
@@ -525,43 +667,83 @@ async function redeemInviteToken(params: {
   return {ok: false, error: 'Invalid or unknown invite link.'};
 }
 
-function buildMainMenuKeyboard(role: TelegramBotRole) {
-  const rows: Array<Array<{text: string; callback_data: string}>> = [];
-  if (canPayments(role)) {
-    rows.push([{text: '📋 Pending Payments', callback_data: 'm:pending'}]);
-  }
-  if (canStudents(role)) {
-    rows.push([{text: '🔍 Find Student (Phone)', callback_data: 'm:find'}]);
-  }
-  rows.push([{text: '📊 Quick Stats', callback_data: 'm:stats'}]);
-  if (role === 'super_admin') {
-    rows.push([
-      {text: '➕ Invite Admin', callback_data: 'm:invite'},
-      {text: '👥 Manage Team', callback_data: 'm:team'},
-    ]);
-  }
-  return {inline_keyboard: rows};
-}
-
-function formatRoleAmLabel(role: TelegramBotRole): string {
+function formatRoleLabel(role: TelegramBotRole): string {
   if (role === 'super_admin') return 'Super Admin';
   if (role === 'finance_admin') return 'Finance Admin';
   return 'Support Admin';
 }
 
-async function sendMainMenu(chatId: string, role: TelegramBotRole, greeting?: string) {
+function buildMainMenuKeyboard(role: TelegramBotRole) {
+  const rows: Array<Array<{text: string; callback_data: string}>> = [];
+  if (canPayments(role)) {
+    rows.push([
+      {text: '📋 Pending Queue', callback_data: 'm:pending:0'},
+      {text: '⏰ Overdue (>12h)', callback_data: 'm:overdue'},
+    ]);
+    rows.push([
+      {text: '🚨 Duplicate Alerts', callback_data: 'm:dups'},
+      {text: '✅ Recent Decisions', callback_data: 'm:recent'},
+    ]);
+    rows.push([
+      {text: '💳 Search TX / Payment', callback_data: 'm:tx'},
+      {text: '📊 Financial Report', callback_data: 'm:report'},
+    ]);
+  } else {
+    rows.push([{text: '📊 Quick Stats', callback_data: 'm:report'}]);
+  }
+  if (canStudents(role)) {
+    const stuRow: Array<{text: string; callback_data: string}> = [
+      {text: '🔍 Find Student', callback_data: 'm:find'},
+    ];
+    if (canMutateStudents(role)) {
+      stuRow.push({text: '➕ Register Student', callback_data: 'm:reg'});
+    }
+    rows.push(stuRow);
+  }
+  if (role === 'super_admin') {
+    rows.push([
+      {text: '🔗 Invite Admin', callback_data: 'm:invite'},
+      {text: '👥 Manage Team', callback_data: 'm:team'},
+    ]);
+    rows.push([
+      {text: '📜 Audit Logs', callback_data: 'm:audit'},
+      {text: '🩺 Bot Health', callback_data: 'm:status'},
+    ]);
+  } else {
+    rows.push([{text: '🩺 Bot Health', callback_data: 'm:status'}]);
+  }
+  return {inline_keyboard: rows};
+}
+
+async function sendMainMenu(
+  chatId: string,
+  role: TelegramBotRole,
+  ctx: TelegramBotContext,
+  greeting?: string
+) {
+  let summaryLine = '';
+  try {
+    const all = await loadAllPayments(ctx);
+    const pending = all.filter((p) => p.status.toLowerCase() === 'pending');
+    const overdue = pending.filter((p) => isOverdue(p.created_at)).length;
+    const dupCount = pending.filter((p) => ctx.findDuplicatePayment(p, all)).length;
+    summaryLine = `\n⏳ Pending: <b>${pending.length}</b> · ⏰ Overdue: <b>${overdue}</b> · 🚨 Dup Flags: <b>${dupCount}</b>`;
+  } catch {
+    // non-fatal
+  }
+
   const text = [
-    greeting || '🤖 <b>Ethio Concept Admin Bot</b>',
-    `🛡 Role: <b>${formatRoleAmLabel(role)}</b>`,
+    greeting || '🤖 <b>Ethio Concept Command Center</b>',
+    `🛡 Role: <b>${formatRoleLabel(role)}</b>${summaryLine}`,
     '',
-    'Commands:',
-    '• /pending — Review payment receipts',
-    '• /find <code>0911...</code> — Student lookup, password & device reset',
-    '• /stats — Today overview',
-    role === 'super_admin' ? '• /invite — Create one-time admin invite link' : null,
-    role === 'super_admin' ? '• /team — List or revoke bot admins' : null,
+    '<b>Quick Commands:</b>',
+    canPayments(role) ? '• /pending · /overdue · /duplicates · /recent' : null,
+    canPayments(role) ? '• /tx <code>FT25...</code> · /report' : '• /report',
+    canStudents(role) ? '• /find <code>0911...</code> · /register' : null,
+    role === 'super_admin' ? '• /invite · /team · /audit · /setcommands' : null,
+    '• /status · /cancel',
     '',
-    '<i>Note: Student mobile apps always see "Support Team" — your personal Telegram ID or name is never shown to students.</i>',
+    '<i>Privacy Shield: Student mobile apps only ever see "Support Team". Personal Telegram IDs & names are logged strictly internally.</i>',
   ]
     .filter(Boolean)
     .join('\n');
@@ -580,12 +762,12 @@ async function loadAllPayments(ctx: TelegramBotContext): Promise<PaymentSubmissi
   const {data, error} = await supabase
     .from('payment_submissions')
     .select('*')
-    .limit(600);
+    .limit(1000);
   if (error) throw error;
   return (data || []).map((r) => ctx.normalizePaymentRow(r as Record<string, unknown>));
 }
 
-async function sendPendingQueue(chatId: string, ctx: TelegramBotContext) {
+async function sendPendingQueue(chatId: string, ctx: TelegramBotContext, page = 0) {
   const all = await loadAllPayments(ctx);
   const pending = all
     .filter((p) => String(p.status || '').toLowerCase() === 'pending')
@@ -600,24 +782,263 @@ async function sendPendingQueue(chatId: string, ctx: TelegramBotContext) {
     return;
   }
 
-  const top = pending.slice(0, 10);
-  const rows = top.map((p) => {
+  const totalPages = Math.max(1, Math.ceil(pending.length / PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = pending.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const rows: Array<Array<{text: string; callback_data: string}>> = slice.map((p) => {
     const dup = ctx.findDuplicatePayment(p, all);
-    const flag = dup ? (dup.isApprovedMatch ? '🚨DUP ' : '⚠️CHK ') : '';
+    const over = isOverdue(p.created_at);
+    const flag = dup ? (dup.isApprovedMatch ? '🚨DUP ' : '⚠️CHK ') : over ? '⏰ ' : '';
     return [
       {
-        text: `${flag}${p.student_name.slice(0, 16)} · ${p.amount} ETB · ${p.payment_method || 'Pay'}`.slice(0, 60),
+        text: `${flag}${p.student_name.slice(0, 15)} · ${p.amount} ETB · ${formatAgeCompact(p.created_at)}`.slice(0, 60),
         callback_data: `p:v:${p.id}`,
       },
     ];
   });
+
+  if (totalPages > 1) {
+    const nav: Array<{text: string; callback_data: string}> = [];
+    if (safePage > 0) nav.push({text: '◀️ Prev', callback_data: `m:pending:${safePage - 1}`});
+    nav.push({text: `Page ${safePage + 1}/${totalPages}`, callback_data: `m:pending:${safePage}`});
+    if (safePage < totalPages - 1) nav.push({text: 'Next ▶️', callback_data: `m:pending:${safePage + 1}`});
+    rows.push(nav);
+  }
+  rows.push([
+    {text: '⏰ Overdue', callback_data: 'm:overdue'},
+    {text: '🚨 Duplicates', callback_data: 'm:dups'},
+    {text: '« Menu', callback_data: 'm:home'},
+  ]);
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: `📋 <b>Pending Payments (${pending.length})</b> — Page ${safePage + 1}/${totalPages}\nTap any submission to inspect receipt photo, check duplicates & verify Birr amount:`,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: rows},
+  });
+}
+
+async function sendOverdueQueue(chatId: string, ctx: TelegramBotContext) {
+  const all = await loadAllPayments(ctx);
+  const overdue = all
+    .filter((p) => String(p.status || '').toLowerCase() === 'pending' && isOverdue(p.created_at))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at)); // oldest first
+
+  if (overdue.length === 0) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: '🎉 Zero overdue receipts (>12 hours). All receipts are under SLA!',
+      reply_markup: {inline_keyboard: [[{text: '📋 All Pending', callback_data: 'm:pending:0'}, {text: '« Menu', callback_data: 'm:home'}]]},
+    });
+    return;
+  }
+
+  const rows = overdue.slice(0, 10).map((p) => [
+    {
+      text: `⏰ ${p.student_name.slice(0, 15)} · ${p.amount} ETB · ${formatAgeCompact(p.created_at)}`.slice(0, 60),
+      callback_data: `p:v:${p.id}`,
+    },
+  ]);
+  rows.push([{text: '📋 All Pending', callback_data: 'm:pending:0'}, {text: '« Menu', callback_data: 'm:home'}]);
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: `⏰ <b>Overdue Receipts (&gt;12h): ${overdue.length}</b>\nOldest waiting students listed first:`,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: rows},
+  });
+}
+
+async function sendDuplicatesQueue(chatId: string, ctx: TelegramBotContext) {
+  const all = await loadAllPayments(ctx);
+  const flagged = all
+    .filter((p) => String(p.status || '').toLowerCase() === 'pending')
+    .map((p) => ({p, dup: ctx.findDuplicatePayment(p, all)}))
+    .filter((x): x is {p: PaymentSubmission; dup: PaymentDuplicateInfo} => Boolean(x.dup))
+    .sort((a, b) => Number(b.dup.isApprovedMatch) - Number(a.dup.isApprovedMatch));
+
+  if (flagged.length === 0) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: '🛡 No duplicate TX references or receipt images flagged in the pending queue.',
+      reply_markup: {inline_keyboard: [[{text: '📋 Pending', callback_data: 'm:pending:0'}, {text: '« Menu', callback_data: 'm:home'}]]},
+    });
+    return;
+  }
+
+  const rows = flagged.slice(0, 10).map(({p, dup}) => [
+    {
+      text: `${dup.isApprovedMatch ? '🚨APPROVED DUP' : '⚠️PENDING CHK'} ${p.student_name.slice(0, 14)} · ${p.amount} ETB`.slice(0, 60),
+      callback_data: `p:v:${p.id}`,
+    },
+  ]);
   rows.push([{text: '« Menu', callback_data: 'm:home'}]);
 
   await tgCall('sendMessage', {
     chat_id: chatId,
-    text: `📋 <b>Pending Payments (${pending.length})</b>\nTap a submission to inspect receipt image & verify amount:`,
+    text: `🚨 <b>Flagged Duplicate Receipts (${flagged.length})</b>\n🚨 = Matches already-approved receipt (blocked for non-Super Admin)\n⚠️ = Matches another pending receipt`,
     parse_mode: 'HTML',
     reply_markup: {inline_keyboard: rows},
+  });
+}
+
+async function sendRecentDecisions(chatId: string, ctx: TelegramBotContext) {
+  const all = await loadAllPayments(ctx);
+  const decided = all
+    .filter((p) => {
+      const st = String(p.status || '').toLowerCase();
+      return st === 'approved' || st === 'rejected';
+    })
+    .sort((a, b) => (b.reviewed_at || b.created_at).localeCompare(a.reviewed_at || a.created_at))
+    .slice(0, 10);
+
+  if (decided.length === 0) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: 'No reviewed payments yet.',
+      reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
+    });
+    return;
+  }
+
+  const rows = decided.map((p) => [
+    {
+      text: `${p.status === 'approved' ? '✅' : '❌'} ${p.student_name.slice(0, 15)} · ${p.amount} ETB · ${(p.reviewed_at || p.created_at).slice(0, 10)}`.slice(0, 60),
+      callback_data: `p:v:${p.id}`,
+    },
+  ]);
+  rows.push([{text: '« Menu', callback_data: 'm:home'}]);
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: '✅ <b>Last 10 Reviewed Receipts</b>\nTap any item to inspect its receipt image & details:',
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: rows},
+  });
+}
+
+async function sendTxSearch(
+  chatId: string,
+  query: string,
+  role: TelegramBotRole,
+  ctx: TelegramBotContext
+) {
+  const all = await loadAllPayments(ctx);
+  const q = query.trim().toLowerCase();
+  const qNorm = q.replace(/[^a-z0-9]/g, '');
+  const hits = all
+    .filter((p) => {
+      const refNorm = String(p.transaction_ref || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return (
+        p.id.toLowerCase() === q ||
+        p.student_name.toLowerCase().includes(q) ||
+        String(p.transaction_ref || '').toLowerCase().includes(q) ||
+        (qNorm.length >= 4 && refNorm.includes(qNorm)) ||
+        phoneMatchesQuery(p.student_phone, query)
+      );
+    })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+  if (hits.length === 0) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: `No payments found matching <code>${ctx.escapeHtml(query)}</code>.`,
+      parse_mode: 'HTML',
+      reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
+    });
+    return;
+  }
+
+  if (hits.length === 1) {
+    await sendPaymentDetail(chatId, hits[0].id, role, ctx);
+    return;
+  }
+
+  const rows = hits.slice(0, 10).map((p) => [
+    {
+      text: `${p.status === 'approved' ? '✅' : p.status === 'rejected' ? '❌' : '⏳'} ${p.student_name.slice(0, 14)} · ${p.amount} ETB · ${(p.transaction_ref || 'NoRef').slice(0, 12)}`.slice(0, 60),
+      callback_data: `p:v:${p.id}`,
+    },
+  ]);
+  rows.push([{text: '« Menu', callback_data: 'm:home'}]);
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: `💳 Found <b>${hits.length}</b> payment(s) for <code>${ctx.escapeHtml(query)}</code>:`,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: rows},
+  });
+}
+
+async function sendFinancialReport(chatId: string, ctx: TelegramBotContext) {
+  const all = await loadAllPayments(ctx);
+  const now = Date.now();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const pending = all.filter((p) => p.status.toLowerCase() === 'pending');
+  const overdue = pending.filter((p) => isOverdue(p.created_at));
+  const approved = all.filter((p) => p.status.toLowerCase() === 'approved');
+  const rejected = all.filter((p) => p.status.toLowerCase() === 'rejected');
+
+  const sumRev = (arr: PaymentSubmission[]) =>
+    arr.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  const within = (p: PaymentSubmission, ms: number) => {
+    const ts = new Date(p.reviewed_at || p.created_at).getTime();
+    return Number.isFinite(ts) && now - ts <= ms;
+  };
+
+  const todayRev = sumRev(approved.filter((p) => within(p, dayMs)));
+  const weekRev = sumRev(approved.filter((p) => within(p, 7 * dayMs)));
+  const monthRev = sumRev(approved.filter((p) => within(p, 30 * dayMs)));
+  const totalRev = sumRev(approved);
+  const decided = approved.length + rejected.length;
+  const approvalRate = decided > 0 ? Math.round((approved.length / decided) * 100) : 0;
+  const avgTicket = approved.length > 0 ? Math.round(totalRev / approved.length) : 0;
+  const dupCount = pending.filter((p) => ctx.findDuplicatePayment(p, all)).length;
+
+  const byMethod = new Map<string, {count: number; total: number}>();
+  for (const p of approved) {
+    const m = p.payment_method || 'Other';
+    const cur = byMethod.get(m) || {count: 0, total: 0};
+    cur.count += 1;
+    cur.total += Number(p.amount) || 0;
+    byMethod.set(m, cur);
+  }
+  const methodLines = Array.from(byMethod.entries())
+    .sort((a, b) => b[1].total - a[1].total)
+    .slice(0, 6)
+    .map(([m, v]) => `• ${ctx.escapeHtml(m)}: <b>${v.total.toLocaleString()} ETB</b> (${v.count})`);
+
+  const text = [
+    '📊 <b>Revenue & Payment Operations Report</b>',
+    '',
+    '<b>Revenue (Approved):</b>',
+    `• Last 24h: <b>${todayRev.toLocaleString()} ETB</b>`,
+    `• Last 7 Days: <b>${weekRev.toLocaleString()} ETB</b>`,
+    `• Last 30 Days: <b>${monthRev.toLocaleString()} ETB</b>`,
+    `• All-Time: <b>${totalRev.toLocaleString()} ETB</b> (Avg ${avgTicket.toLocaleString()} ETB)`,
+    '',
+    '<b>Queue Health:</b>',
+    `• ⏳ Pending: <b>${pending.length}</b> (⏰ Overdue &gt;12h: <b>${overdue.length}</b>)`,
+    `• 🚨 Duplicate Flags in Pending: <b>${dupCount}</b>`,
+    `• ✅ Approved: <b>${approved.length}</b> · ❌ Rejected: <b>${rejected.length}</b> (${approvalRate}% rate)`,
+    methodLines.length > 0 ? '' : null,
+    methodLines.length > 0 ? '<b>By Payment Method:</b>' : null,
+    ...methodLines,
+  ]
+    .filter((x) => x !== null)
+    .join('\n');
+
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [{text: '📋 Pending Queue', callback_data: 'm:pending:0'}, {text: '⏰ Overdue', callback_data: 'm:overdue'}],
+        [{text: '« Menu', callback_data: 'm:home'}],
+      ],
+    },
   });
 }
 
@@ -638,6 +1059,7 @@ async function sendPaymentDetail(
     String(p.status).toLowerCase() === 'rejected'
       ? null
       : ctx.findDuplicatePayment(p, all);
+  const over = String(p.status).toLowerCase() === 'pending' && isOverdue(p.created_at);
 
   const lines = [
     '🧾 <b>PAYMENT RECEIPT</b>',
@@ -647,8 +1069,16 @@ async function sendPaymentDetail(
     `💰 <b>Amount:</b> <b>${ctx.escapeHtml(p.amount)} ETB</b>`,
     `📦 <b>Package:</b> ${ctx.escapeHtml(p.package_name || 'Standard')}`,
     `🆔 <b>Ref:</b> <code>${ctx.escapeHtml(p.transaction_ref || '—')}</code>`,
-    `📌 <b>Status:</b> ${ctx.escapeHtml(p.status.toUpperCase())}`,
+    `📌 <b>Status:</b> ${ctx.escapeHtml(p.status.toUpperCase())}${over ? ' (⏰ OVERDUE &gt;12h)' : ''}`,
+    `🕒 <b>Submitted:</b> ${ctx.escapeHtml(p.created_at?.slice(0, 16).replace('T', ' '))}`,
   ];
+
+  if (p.status === 'rejected' && p.rejection_reason) {
+    lines.push(`📝 <b>Reason:</b> ${ctx.escapeHtml(p.rejection_reason)}`);
+  }
+  if (p.duplicate_override_reason) {
+    lines.push(`🛡 <b>Override Audit:</b> ${ctx.escapeHtml(p.duplicate_override_reason)}`);
+  }
 
   if (dup) {
     const typeLabel =
@@ -672,7 +1102,7 @@ async function sendPaymentDetail(
   if (String(p.status).toLowerCase() === 'pending' && canPayments(role)) {
     if (dup?.isApprovedMatch && role !== 'super_admin') {
       keyboard.push([
-        {text: '❌ Reject Duplicate', callback_data: `p:r:${p.id}`},
+        {text: '❌ Reject Duplicate (Blocked)', callback_data: `p:r:${p.id}`},
       ]);
     } else {
       keyboard.push([
@@ -681,12 +1111,17 @@ async function sendPaymentDetail(
       ]);
     }
   }
+  if (dup?.matchedPayment?.id) {
+    keyboard.push([
+      {text: '🔍 Inspect Matched Receipt', callback_data: `p:v:${dup.matchedPayment.id}`},
+    ]);
+  }
   if (p.student_id) {
     keyboard.push([
       {text: '👤 View Student Profile', callback_data: `s:v:${p.student_id}`},
     ]);
   }
-  keyboard.push([{text: '« Pending Queue', callback_data: 'm:pending'}]);
+  keyboard.push([{text: '« Pending Queue', callback_data: 'm:pending:0'}]);
 
   const caption = lines.join('\n').slice(0, 1020);
   if (p.telegram_file_id && !p.telegram_file_id.startsWith('demo_')) {
@@ -748,7 +1183,7 @@ async function performTelegramApprove(params: {
         });
         await tgCall('sendMessage', {
           chat_id: params.chatId,
-          text: '⚠️ Duplicate detected. Reply with an audit reason (min 5 characters) to override & approve:',
+          text: `⚠️ Duplicate detected. Reply with an audit reason (min 5 characters) to override & approve:\n\n[#REQ:OV:${paymentId}_${durationMinutes}]`,
           reply_markup: {force_reply: true},
         });
         return;
@@ -765,7 +1200,7 @@ async function performTelegramApprove(params: {
       chat_id: params.chatId,
       text: `✅ <b>Approved (${ctx.escapeHtml(ctx.formatDurationHuman(durationMinutes))})</b>\n💰 Amount confirmed: <b>${payment.amount} ETB</b>\n📱 Mobile app label: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
       parse_mode: 'HTML',
-      reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending'}]]},
+      reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
     });
     return;
   }
@@ -782,9 +1217,15 @@ async function performTelegramApprove(params: {
   const rawRow = existingRes.data as Record<string, unknown>;
   const target = ctx.normalizePaymentRow(rawRow);
   if (String(target.status).toLowerCase() !== 'pending') {
+    await syncOriginalTelegramCard({
+      rawRow,
+      action: target.status === 'approved' ? 'approved' : 'rejected',
+      actorLabel: 'Dashboard/Other Admin',
+      escapeHtml: ctx.escapeHtml,
+    }).catch(() => {});
     await tgCall('sendMessage', {
       chat_id: params.chatId,
-      text: `⚠️ Already ${target.status}.`,
+      text: `⚠️ Already ${target.status} (no duplicate approval allowed).`,
     });
     return;
   }
@@ -823,7 +1264,7 @@ async function performTelegramApprove(params: {
       });
       await tgCall('sendMessage', {
         chat_id: params.chatId,
-        text: '⚠️ Duplicate receipt detected. Reply with an audit reason (min 5 chars) to override & approve:',
+        text: `⚠️ Duplicate receipt detected. Reply with an audit reason (min 5 chars) to override & approve:\n\n[#REQ:OV:${paymentId}_${durationMinutes}]`,
         reply_markup: {force_reply: true},
       });
       return;
@@ -831,7 +1272,8 @@ async function performTelegramApprove(params: {
   }
 
   // Student-facing label stays strictly generic ("Support Team") — NO Telegram ID or personal name!
-  const publicNotes = `Approved (${ctx.formatDurationHuman(durationMinutes)}) by ${PUBLIC_SUPPORT_TEAM_LABEL}`;
+  const durationHuman = ctx.formatDurationHuman(durationMinutes);
+  const publicNotes = `Approved (${durationHuman}) by ${PUBLIC_SUPPORT_TEAM_LABEL}`;
   let rpc = await supabase.rpc('approve_payment_submission', {
     p_submission_id: paymentId,
     p_duration_minutes: durationMinutes,
@@ -841,6 +1283,12 @@ async function performTelegramApprove(params: {
     rpc = await supabase.rpc('approve_payment_submission', {
       p_submission_id: paymentId,
       p_duration_minutes: durationMinutes,
+    });
+  }
+  if (rpc.error && (rpc.error.code === 'PGRST202' || rpc.error.message?.includes('Could not find the function'))) {
+    rpc = await supabase.rpc('approve_payment_submission', {
+      submission_id: paymentId,
+      duration_minutes: durationMinutes,
     });
   }
   if (rpc.error) {
@@ -871,19 +1319,28 @@ async function performTelegramApprove(params: {
     action: dup?.isApprovedMatch ? 'payment.approve_override' : 'payment.approve',
     targetType: 'payment_submission',
     targetId: paymentId,
-    details: `${target.amount} ETB · ${ctx.formatDurationHuman(durationMinutes)}${params.overrideReason ? ` · Override: ${params.overrideReason}` : ''}`,
+    details: `${target.amount} ETB · ${durationHuman}${params.overrideReason ? ` · Override: ${params.overrideReason}` : ''}`,
   });
+
+  // Sync original receipt message caption & clear buttons so no second admin double-clicks
+  await syncOriginalTelegramCard({
+    rawRow,
+    action: 'approved',
+    durationLabel: durationHuman,
+    actorLabel: params.actorLabel,
+    escapeHtml: ctx.escapeHtml,
+  }).catch(() => {});
 
   await tgCall('sendMessage', {
     chat_id: params.chatId,
     text: [
-      `✅ <b>Approved (${ctx.escapeHtml(ctx.formatDurationHuman(durationMinutes))})</b>`,
+      `✅ <b>Approved (${ctx.escapeHtml(durationHuman)})</b>`,
       `👤 ${ctx.escapeHtml(target.student_name)} · <code>${ctx.escapeHtml(target.student_phone)}</code>`,
       `💰 Confirmed: <b>${target.amount} ETB</b>`,
       `📱 Shown on student app: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
     ].join('\n'),
     parse_mode: 'HTML',
-    reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending'}]]},
+    reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
   });
 }
 
@@ -911,7 +1368,7 @@ async function performTelegramReject(params: {
       chat_id: params.chatId,
       text: `❌ <b>Rejected</b>\nReason shown to student: ${ctx.escapeHtml(reason)}\n(No admin ID or name exposed)`,
       parse_mode: 'HTML',
-      reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending'}]]},
+      reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
     });
     return;
   }
@@ -927,6 +1384,12 @@ async function performTelegramReject(params: {
   }
   const rawRow = existingRes.data as Record<string, unknown>;
   if (String(rawRow.status || '').toLowerCase() !== 'pending') {
+    await syncOriginalTelegramCard({
+      rawRow,
+      action: String(rawRow.status).toLowerCase() === 'approved' ? 'approved' : 'rejected',
+      actorLabel: 'Dashboard/Other Admin',
+      escapeHtml: ctx.escapeHtml,
+    }).catch(() => {});
     await tgCall('sendMessage', {chat_id: params.chatId, text: `⚠️ Already ${rawRow.status}.`});
     return;
   }
@@ -965,11 +1428,19 @@ async function performTelegramReject(params: {
     details: reason,
   });
 
+  await syncOriginalTelegramCard({
+    rawRow,
+    action: 'rejected',
+    reason,
+    actorLabel: params.actorLabel,
+    escapeHtml: ctx.escapeHtml,
+  }).catch(() => {});
+
   await tgCall('sendMessage', {
     chat_id: params.chatId,
     text: `❌ <b>Rejected</b>\nReason sent to student app: ${ctx.escapeHtml(reason)}\n<i>Signed as ${PUBLIC_SUPPORT_TEAM_LABEL} (no Telegram ID exposed).</i>`,
     parse_mode: 'HTML',
-    reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending'}]]},
+    reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
   });
 }
 
@@ -986,7 +1457,7 @@ async function sendStudentSearch(
       ctx.normalizeStudentRow(s as unknown as Record<string, unknown>)
     );
   } else {
-    const {data, error} = await supabase.from('students').select('*').limit(500);
+    const {data, error} = await supabase.from('students').select('*').limit(600);
     if (error) {
       await tgCall('sendMessage', {chat_id: chatId, text: `Error: ${error.message}`});
       return;
@@ -1005,6 +1476,7 @@ async function sendStudentSearch(
       chat_id: chatId,
       text: `No student found for <code>${ctx.escapeHtml(query)}</code>.`,
       parse_mode: 'HTML',
+      reply_markup: {inline_keyboard: [[{text: '🔍 Try Again', callback_data: 'm:find'}, {text: '« Menu', callback_data: 'm:home'}]]},
     });
     return;
   }
@@ -1020,6 +1492,7 @@ async function sendStudentSearch(
       callback_data: `s:v:${s.id}`,
     },
   ]);
+  buttons.push([{text: '« Menu', callback_data: 'm:home'}]);
   await tgCall('sendMessage', {
     chat_id: chatId,
     text: `Found <b>${matches.length}</b> matching student(s):`,
@@ -1085,6 +1558,259 @@ async function sendStudentCard(
   });
 }
 
+async function handleStudentGrantDuration(params: {
+  chatId: string;
+  studentId: string;
+  minutes: number;
+  actorId: string;
+  actorLabel: string;
+  ctx: TelegramBotContext;
+}) {
+  const {ctx, studentId, minutes} = params;
+  const supabase = ctx.getSupabase();
+  const expiresAt = new Date(Date.now() + minutes * 60 * 1000).toISOString();
+  if (!supabase) {
+    const s = ctx.sampleStore.students.find((x) => x.id === studentId);
+    if (s) s.package_expires_at = expiresAt;
+  } else {
+    const {data: stRow} = await supabase.from('students').select('*').eq('id', studentId).maybeSingle();
+    if (!stRow) {
+      await tgCall('sendMessage', {chat_id: params.chatId, text: 'Student not found.'});
+      return;
+    }
+    const patch = ctx.pickExistingColumns(
+      stRow as Record<string, unknown>,
+      [
+        ['package_expires_at', expiresAt],
+        ['subscription_expires_at', expiresAt],
+        ['expires_at', expiresAt],
+        ['paid_until', expiresAt],
+      ],
+      {}
+    );
+    if (Object.keys(patch).length > 0) {
+      await supabase.from('students').update(patch).eq('id', studentId);
+    }
+  }
+  await logInternalAudit(supabase, {
+    actorTelegramId: params.actorId,
+    actorLabel: params.actorLabel,
+    action: 'student.grant_package',
+    targetType: 'student',
+    targetId: studentId,
+    details: ctx.formatDurationHuman(minutes),
+  });
+  await tgCall('sendMessage', {
+    chat_id: params.chatId,
+    text: `🎁 Granted <b>${ctx.escapeHtml(ctx.formatDurationHuman(minutes))}</b> access (expires ${expiresAt.slice(0, 10)}).`,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: [[{text: '👤 Back to Student', callback_data: `s:v:${studentId}`}]]},
+  });
+}
+
+async function handleRegisterStudentInput(params: {
+  chatId: string;
+  rawInput: string;
+  actorId: string;
+  actorLabel: string;
+  ctx: TelegramBotContext;
+}) {
+  const {ctx, rawInput} = params;
+  const parts = rawInput.split('|').map((s) => s.trim());
+  const fullName = parts[0] || '';
+  const rawPhone = parts[1] || '';
+  const gradeNum = Number(parts[2] || 12);
+  const grade = [9, 10, 11, 12].includes(gradeNum) ? gradeNum : 12;
+  const stream = /^nat/i.test(parts[3] || '')
+    ? 'Natural'
+    : /^soc/i.test(parts[3] || '')
+      ? 'Social'
+      : 'General';
+
+  const phoneKey = normalizeEthPhoneKey(rawPhone);
+  if (fullName.length < 2 || !phoneKey || phoneKey.length < 9) {
+    await tgCall('sendMessage', {
+      chat_id: params.chatId,
+      text: '❌ Format invalid. Send:\n<code>Abebe Kebede | 0911245890 | 12</code>\n(Optional 4th field: Natural or Social)',
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  const canonicalPhone = rawPhone.startsWith('+') ? rawPhone.replace(/\s+/g, '') : `0${phoneKey}`;
+  const tempPassword = `EC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const {salt, hash} = hashPassword(tempPassword);
+  const formattedScrypt = `scrypt$${salt}$${hash}`;
+  const nowIso = new Date().toISOString();
+  const supabase = ctx.getSupabase();
+
+  if (!supabase) {
+    const dup = ctx.sampleStore.students.find((s) => normalizeEthPhoneKey(s.phone_number) === phoneKey);
+    if (dup) {
+      await tgCall('sendMessage', {
+        chat_id: params.chatId,
+        text: `⚠️ Student already exists: <b>${ctx.escapeHtml(dup.full_name)}</b> (<code>${ctx.escapeHtml(dup.phone_number)}</code>)`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    const created = {
+      id: `stu-${crypto.randomBytes(6).toString('hex')}`,
+      full_name: fullName,
+      phone_number: canonicalPhone,
+      grade,
+      stream,
+      is_active: true,
+      active_device_id: null,
+      active_session_token: null,
+      package_expires_at: null,
+      pending_packages: [],
+      created_at: nowIso,
+    };
+    ctx.sampleStore.students.unshift(created);
+    await tgCall('sendMessage', {
+      chat_id: params.chatId,
+      text: `✅ <b>Student Registered</b>\n\n👤 ${ctx.escapeHtml(fullName)}\n📱 <code>${ctx.escapeHtml(canonicalPhone)}</code>\n🎓 Grade ${grade} (${stream})\n🔑 Temp Password: <code>${tempPassword}</code>`,
+      parse_mode: 'HTML',
+      reply_markup: {inline_keyboard: [[{text: '👤 Open Profile', callback_data: `s:v:${created.id}`}]]},
+    });
+    return;
+  }
+
+  const {data: existingRows, error: listErr} = await supabase.from('students').select('*').limit(600);
+  if (listErr) {
+    await tgCall('sendMessage', {chat_id: params.chatId, text: `❌ DB Error: ${listErr.message}`});
+    return;
+  }
+  const rows = (existingRows || []) as Record<string, unknown>[];
+  const dupRow = rows.find((r) => {
+    const p = String(r.phone_number ?? r.phone ?? '');
+    return p && normalizeEthPhoneKey(p) === phoneKey;
+  });
+  if (dupRow) {
+    await tgCall('sendMessage', {
+      chat_id: params.chatId,
+      text: `⚠️ Phone already registered to <b>${ctx.escapeHtml(String(dupRow.full_name || 'Student'))}</b>.`,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  const sampleRow = rows[0] || null;
+  const payload = ctx.pickExistingColumns(
+    sampleRow,
+    [
+      ['full_name', fullName],
+      ['name', fullName],
+      ['phone_number', canonicalPhone],
+      ['phone', canonicalPhone],
+      ['grade', grade],
+      ['stream', stream],
+      ['is_active', true],
+      ['password_salt', sampleRow && 'password_salt' in sampleRow ? salt : undefined],
+      ['password_hash', sampleRow && 'password_salt' in sampleRow ? hash : formattedScrypt],
+      ['hashed_password', formattedScrypt],
+      ['password', formattedScrypt],
+      ['created_at', nowIso],
+    ].filter(([, v]) => v !== undefined) as Array<[string, unknown]>,
+    {
+      full_name: fullName,
+      phone_number: canonicalPhone,
+      grade,
+      stream,
+      is_active: true,
+      created_at: nowIso,
+    }
+  );
+
+  const inserted = await supabase.from('students').insert(payload).select('*').single();
+  if (inserted.error) {
+    await tgCall('sendMessage', {chat_id: params.chatId, text: `❌ Insert failed: ${inserted.error.message}`});
+    return;
+  }
+  const norm = ctx.normalizeStudentRow(inserted.data as Record<string, unknown>);
+  await logInternalAudit(supabase, {
+    actorTelegramId: params.actorId,
+    actorLabel: params.actorLabel,
+    action: 'student.register',
+    targetType: 'student',
+    targetId: norm.id,
+    details: `${fullName} · ${canonicalPhone} · Grade ${grade}`,
+  });
+
+  await tgCall('sendMessage', {
+    chat_id: params.chatId,
+    text: `✅ <b>Student Registered</b>\n\n👤 ${ctx.escapeHtml(norm.full_name)}\n📱 <code>${ctx.escapeHtml(norm.phone_number)}</code>\n🎓 Grade ${grade} (${stream})\n🔑 Temp Password: <code>${tempPassword}</code>`,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: [[{text: '👤 Open Profile', callback_data: `s:v:${norm.id}`}]]},
+  });
+}
+
+async function sendAuditLogs(chatId: string, ctx: TelegramBotContext) {
+  const supabase = ctx.getSupabase();
+  if (!supabase) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: '📜 Audit logs require live Supabase (`admin_audit_logs` table).',
+    });
+    return;
+  }
+  const {data, error} = await supabase
+    .from('admin_audit_logs')
+    .select('*')
+    .order('created_at', {ascending: false})
+    .limit(15);
+
+  if (error) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: isMissingTableError(error)
+        ? '⚠️ Run `supabase_telegram_bot.sql` to enable `admin_audit_logs`.'
+        : `❌ Error: ${error.message}`,
+    });
+    return;
+  }
+  const rows = (data || []) as Array<Record<string, unknown>>;
+  if (rows.length === 0) {
+    await tgCall('sendMessage', {chat_id: chatId, text: '📜 Audit log is empty.'});
+    return;
+  }
+  const lines = rows.map(
+    (r) =>
+      `• <b>${ctx.escapeHtml(r.action)}</b> · ${ctx.escapeHtml(r.actor_ref)}\n  Target: <code>${ctx.escapeHtml(r.target_id)}</code>${r.details ? ` · ${ctx.escapeHtml(r.details)}` : ''}`
+  );
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: `📜 <b>Internal Audit Logs (Latest ${rows.length})</b>\n\n${lines.join('\n')}`,
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
+  });
+}
+
+async function sendBotStatus(chatId: string, role: TelegramBotRole, ctx: TelegramBotContext) {
+  const supabase = ctx.getSupabase();
+  let dbStatus = 'Demo Mode (In-Memory)';
+  if (supabase) {
+    const {error} = await supabase.from('payment_submissions').select('id').limit(1);
+    dbStatus = error ? `❌ ${error.message}` : '✅ Connected (Supabase OK)';
+  }
+  const {admins} = await listTelegramAdmins(supabase);
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: [
+      '🩺 <b>Ethio Concept Telegram Bot Status</b>',
+      `💬 <b>Chat ID:</b> <code>${ctx.escapeHtml(chatId)}</code>`,
+      `🛡 <b>Your Role:</b> ${formatRoleLabel(role)}`,
+      `🔐 <b>Webhook Secret:</b> ${process.env.TELEGRAM_WEBHOOK_SECRET ? '✅ Active' : '⚠️ Optional (not set)'}`,
+      `👥 <b>Active Bot Admins:</b> ${admins.filter((a) => a.is_active).length}`,
+      `🗄 <b>Database:</b> ${ctx.escapeHtml(dbStatus)}`,
+      `🔒 <b>Student App Privacy:</b> Shows "${PUBLIC_SUPPORT_TEAM_LABEL}" only`,
+    ].join('\n'),
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
+  });
+}
+
 export async function handleTelegramWebhookUpdate(
   update: Record<string, unknown>,
   ctx: TelegramBotContext
@@ -1115,44 +1841,73 @@ export async function handleTelegramWebhookUpdate(
       return;
     }
 
-    // Main menu navigation
+    // Navigation & reports
     if (data === 'm:home') {
-      await sendMainMenu(chatId, caller.role);
+      await sendMainMenu(chatId, caller.role, ctx);
       return;
     }
-    if (data === 'm:pending') {
+    if (data === 'm:pending' || data.startsWith('m:pending:')) {
       if (!canPayments(caller.role)) return;
-      await sendPendingQueue(chatId, ctx);
+      const page = data.startsWith('m:pending:') ? parseInt(data.slice(10), 10) || 0 : 0;
+      await sendPendingQueue(chatId, ctx, page);
       return;
     }
-    if (data === 'm:find') {
-      pendingPrompts.set(userId, {type: 'find_student', expiresAt: Date.now() + 5 * 60 * 1000});
+    if (data === 'm:overdue' && canPayments(caller.role)) {
+      await sendOverdueQueue(chatId, ctx);
+      return;
+    }
+    if (data === 'm:dups' && canPayments(caller.role)) {
+      await sendDuplicatesQueue(chatId, ctx);
+      return;
+    }
+    if (data === 'm:recent' && canPayments(caller.role)) {
+      await sendRecentDecisions(chatId, ctx);
+      return;
+    }
+    if (data === 'm:tx' && canPayments(caller.role)) {
+      pendingPrompts.set(userId, {type: 'search_tx', expiresAt: Date.now() + 5 * 60 * 1000});
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: '🔍 Send the student phone number (e.g. <code>0911245890</code> or <code>+2519...</code>) or name:',
+        text: '💳 Send TX Ref (e.g. <code>FT2509...</code>), Phone, or Student Name:\n\n[#REQ:TX]',
         parse_mode: 'HTML',
         reply_markup: {force_reply: true},
       });
       return;
     }
-    if (data === 'm:stats') {
-      const allPay = await loadAllPayments(ctx);
-      const pending = allPay.filter((p) => p.status.toLowerCase() === 'pending').length;
-      const approved = allPay.filter((p) => p.status.toLowerCase() === 'approved');
-      const rev = approved.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    if (data === 'm:report' || data === 'm:stats') {
+      await sendFinancialReport(chatId, ctx);
+      return;
+    }
+    if (data === 'm:find' && canStudents(caller.role)) {
+      pendingPrompts.set(userId, {type: 'find_student', expiresAt: Date.now() + 5 * 60 * 1000});
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: [
-          '📊 <b>Quick Summary</b>',
-          `⏳ Pending receipts: <b>${pending}</b>`,
-          `✅ Approved payments: <b>${approved.length}</b>`,
-          `💰 Total revenue: <b>${rev.toLocaleString()} ETB</b>`,
-        ].join('\n'),
+        text: '🔍 Send the student phone number (e.g. <code>0911245890</code> or <code>+2519...</code>) or name:\n\n[#REQ:FIND]',
         parse_mode: 'HTML',
-        reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
+        reply_markup: {force_reply: true},
       });
       return;
     }
+    if (data === 'm:reg' && canMutateStudents(caller.role)) {
+      pendingPrompts.set(userId, {type: 'register_student', expiresAt: Date.now() + 5 * 60 * 1000});
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: '➕ Send new student details separated by <code>|</code>:\n<code>Full Name | 0911245890 | Grade</code>\nExample: <code>Abebe Kebede | 0911245890 | 12 | Natural</code>\n\n[#REQ:REG]',
+        parse_mode: 'HTML',
+        reply_markup: {force_reply: true},
+      });
+      return;
+    }
+    if (data === 'm:audit' && caller.role === 'super_admin') {
+      await sendAuditLogs(chatId, ctx);
+      return;
+    }
+    if (data === 'm:status') {
+      await sendBotStatus(chatId, caller.role, ctx);
+      return;
+    }
+
+    // Team & invites
     if (data === 'm:invite' && caller.role === 'super_admin') {
       await tgCall('sendMessage', {
         chat_id: chatId,
@@ -1183,7 +1938,7 @@ export async function handleTelegramWebhookUpdate(
       await tgCall('sendMessage', {
         chat_id: chatId,
         text: [
-          `🔗 <b>Invite Link Created (${formatRoleAmLabel(role)})</b>`,
+          `🔗 <b>Invite Link Created (${formatRoleLabel(role)})</b>`,
           '',
           linkText,
           '',
@@ -1203,7 +1958,7 @@ export async function handleTelegramWebhookUpdate(
         `👥 <b>Telegram Bot Admins (${admins.filter((a) => a.is_active).length})</b>`,
         ...admins
           .filter((a) => a.is_active)
-          .map((a) => `• ${ctx.escapeHtml(a.display_name)} — ${formatRoleAmLabel(a.role)}`),
+          .map((a) => `• ${ctx.escapeHtml(a.display_name)} — ${formatRoleLabel(a.role)}`),
         '',
         `🔗 Pending invites: <b>${pendingInv.length}</b>`,
       ];
@@ -1221,7 +1976,7 @@ export async function handleTelegramWebhookUpdate(
       for (const inv of pendingInv.slice(0, 5)) {
         kb.push([
           {
-            text: `🗑 Revoke ${formatRoleAmLabel(inv.role)} invite`,
+            text: `🗑 Revoke ${formatRoleLabel(inv.role)} invite`,
             callback_data: `t:ri:${inv.id}`,
           },
         ]);
@@ -1265,9 +2020,25 @@ export async function handleTelegramWebhookUpdate(
           inline_keyboard: [
             rows.slice(0, 2),
             rows.slice(2, 4),
+            [{text: '✏️ Custom Duration (min / days / mo)', callback_data: `p:dm:${paymentId}`}],
             [{text: 'Cancel', callback_data: `p:v:${paymentId}`}],
           ],
         },
+      });
+      return;
+    }
+    if (data.startsWith('p:dm:') && canPayments(caller.role)) {
+      const paymentId = data.slice(5);
+      pendingPrompts.set(userId, {
+        type: 'custom_duration',
+        paymentId,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: `⏱ Reply with duration (e.g. <code>14d</code>, <code>6m</code>, <code>1y</code>, or <code>1440</code> minutes):\n\n[#REQ:DM:${paymentId}]`,
+        parse_mode: 'HTML',
+        reply_markup: {force_reply: true},
       });
       return;
     }
@@ -1282,7 +2053,13 @@ export async function handleTelegramWebhookUpdate(
       // Mandatory Birr amount confirmation step!
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: `💰 <b>Confirm Received Birr Amount</b>\n\nDid you verify <b>${p.amount} ETB</b> from <b>${ctx.escapeHtml(p.student_name)}</b> (${ctx.escapeHtml(p.payment_method || 'Transfer')})?\n\nDuration: <b>${ctx.formatDurationHuman(minutes)}</b>`,
+        text: [
+          '💰 <b>Confirm Received Birr Amount</b>',
+          '',
+          `Did you verify <b>${p.amount} ETB</b> from <b>${ctx.escapeHtml(p.student_name)}</b> (${ctx.escapeHtml(p.payment_method || 'Transfer')})?`,
+          `🆔 Ref: <code>${ctx.escapeHtml(p.transaction_ref || '—')}</code>`,
+          `⏱ Duration: <b>${ctx.escapeHtml(ctx.formatDurationHuman(minutes))}</b>`,
+        ].join('\n'),
         parse_mode: 'HTML',
         reply_markup: {
           inline_keyboard: [
@@ -1348,7 +2125,7 @@ export async function handleTelegramWebhookUpdate(
       });
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: '✏️ Reply with the rejection reason to send to the student:',
+        text: `✏️ Reply with the rejection reason to send to the student:\n\n[#REQ:RX:${paymentId}]`,
         reply_markup: {force_reply: true},
       });
       return;
@@ -1481,7 +2258,7 @@ export async function handleTelegramWebhookUpdate(
       });
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: `🔑 <b>Temporary Password Created</b>\n\nPassword: <code>${tempPassword}</code>\n\n• Active sessions cleared.\n• Stored securely as a salted hash.\n• Share privately with the student.`,
+        text: `🔑 <b>Temporary Password Created</b>\n\nPassword: <code>${tempPassword}</code>\n\n• Active sessions cleared.\n• Stored securely as a salted scrypt hash.\n• Share privately with the student.`,
         parse_mode: 'HTML',
       });
       return;
@@ -1495,7 +2272,28 @@ export async function handleTelegramWebhookUpdate(
       await tgCall('sendMessage', {
         chat_id: chatId,
         text: '🎁 Select package duration to grant:',
-        reply_markup: {inline_keyboard: [btns.slice(0, 2), btns.slice(2, 4)]},
+        reply_markup: {
+          inline_keyboard: [
+            btns.slice(0, 2),
+            btns.slice(2, 4),
+            [{text: '✏️ Custom Duration', callback_data: `s:gcm:${studentId}`}],
+          ],
+        },
+      });
+      return;
+    }
+    if (data.startsWith('s:gcm:') && canMutateStudents(caller.role)) {
+      const studentId = data.slice(6);
+      pendingPrompts.set(userId, {
+        type: 'student_grant_custom',
+        studentId,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      });
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: `🎁 Reply with custom grant duration (e.g. <code>14d</code>, <code>3m</code>, or minutes):\n\n[#REQ:SGM:${studentId}]`,
+        parse_mode: 'HTML',
+        reply_markup: {force_reply: true},
       });
       return;
     }
@@ -1504,40 +2302,13 @@ export async function handleTelegramWebhookUpdate(
       const splitIdx = rest.lastIndexOf(':');
       const studentId = rest.slice(0, splitIdx);
       const minutes = Number(rest.slice(splitIdx + 1));
-      const expiresAt = new Date(Date.now() + minutes * 60 * 1000).toISOString();
-      if (!supabase) {
-        const s = ctx.sampleStore.students.find((x) => x.id === studentId);
-        if (s) s.package_expires_at = expiresAt;
-      } else {
-        const {data: stRow} = await supabase.from('students').select('*').eq('id', studentId).maybeSingle();
-        if (stRow) {
-          const patch = ctx.pickExistingColumns(
-            stRow as Record<string, unknown>,
-            [
-              ['package_expires_at', expiresAt],
-              ['subscription_expires_at', expiresAt],
-              ['expires_at', expiresAt],
-              ['paid_until', expiresAt],
-            ],
-            {}
-          );
-          if (Object.keys(patch).length > 0) {
-            await supabase.from('students').update(patch).eq('id', studentId);
-          }
-        }
-      }
-      await logInternalAudit(supabase, {
-        actorTelegramId: userId,
+      await handleStudentGrantDuration({
+        chatId,
+        studentId,
+        minutes,
+        actorId: userId,
         actorLabel: displayName,
-        action: 'student.grant_package',
-        targetType: 'student',
-        targetId: studentId,
-        details: ctx.formatDurationHuman(minutes),
-      });
-      await tgCall('sendMessage', {
-        chat_id: chatId,
-        text: `🎁 Granted <b>${ctx.formatDurationHuman(minutes)}</b> access (expires ${expiresAt.slice(0, 10)}).`,
-        parse_mode: 'HTML',
+        ctx,
       });
       return;
     }
@@ -1588,6 +2359,7 @@ export async function handleTelegramWebhookUpdate(
       text?: string;
       chat?: {id: number};
       from?: {id: number; first_name?: string; last_name?: string; username?: string};
+      reply_to_message?: {text?: string; caption?: string};
     };
     const userId = String(msg.from?.id || '');
     const chatId = String(msg.chat?.id || userId);
@@ -1616,7 +2388,8 @@ export async function handleTelegramWebhookUpdate(
       await sendMainMenu(
         chatId,
         result.role,
-        `🎉 <b>Welcome, ${ctx.escapeHtml(displayName)}!</b>\nYour Telegram account is now connected as <b>${formatRoleAmLabel(result.role)}</b>.`
+        ctx,
+        `🎉 <b>Welcome, ${ctx.escapeHtml(displayName)}!</b>\nYour Telegram account is now connected as <b>${formatRoleLabel(result.role)}</b>.`
       );
       return;
     }
@@ -1630,18 +2403,44 @@ export async function handleTelegramWebhookUpdate(
       return;
     }
 
-    // Check conversational reply prompts first
-    const prompt = pendingPrompts.get(userId);
-    if (prompt && prompt.expiresAt > Date.now() && !text.startsWith('/')) {
+    if (text.split(/\s+/)[0].toLowerCase().split('@')[0] === '/cancel') {
       pendingPrompts.delete(userId);
-      if (prompt.type === 'find_student') {
+      await tgCall('sendMessage', {chat_id: chatId, text: '✅ Active prompt cleared.'});
+      await sendMainMenu(chatId, caller.role, ctx);
+      return;
+    }
+
+    // Check conversational reply prompts (memory OR stateless ForceReply tag!)
+    const memPrompt = pendingPrompts.get(userId);
+    const activePrompt =
+      memPrompt && memPrompt.expiresAt > Date.now()
+        ? memPrompt
+        : parseStatelessReplyPrompt(msg.reply_to_message?.text || msg.reply_to_message?.caption);
+
+    if (activePrompt && !text.startsWith('/')) {
+      pendingPrompts.delete(userId);
+      if (activePrompt.type === 'find_student' && canStudents(caller.role)) {
         await sendStudentSearch(chatId, text, caller.role, ctx);
         return;
       }
-      if (prompt.type === 'reject_custom' && canPayments(caller.role)) {
+      if (activePrompt.type === 'search_tx' && canPayments(caller.role)) {
+        await sendTxSearch(chatId, text, caller.role, ctx);
+        return;
+      }
+      if (activePrompt.type === 'register_student' && canMutateStudents(caller.role)) {
+        await handleRegisterStudentInput({
+          chatId,
+          rawInput: text,
+          actorId: userId,
+          actorLabel: displayName,
+          ctx,
+        });
+        return;
+      }
+      if (activePrompt.type === 'reject_custom' && canPayments(caller.role)) {
         await performTelegramReject({
           chatId,
-          paymentId: prompt.paymentId,
+          paymentId: activePrompt.paymentId,
           reason: text.slice(0, 300),
           actorId: userId,
           actorLabel: displayName,
@@ -1649,11 +2448,57 @@ export async function handleTelegramWebhookUpdate(
         });
         return;
       }
-      if (prompt.type === 'override_reason' && caller.role === 'super_admin') {
+      if (activePrompt.type === 'custom_duration' && canPayments(caller.role)) {
+        const mins = parseCustomDurationInput(text);
+        if (!mins) {
+          await tgCall('sendMessage', {
+            chat_id: chatId,
+            text: '❌ Invalid duration. Try <code>14d</code>, <code>6m</code>, <code>1y</code>, or <code>1440</code>.',
+            parse_mode: 'HTML',
+          });
+          return;
+        }
+        const all = await loadAllPayments(ctx);
+        const p = all.find((x) => x.id === activePrompt.paymentId);
+        if (!p) return;
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: `💰 <b>Confirm Received Birr Amount</b>\n\nDid you verify <b>${p.amount} ETB</b> from <b>${ctx.escapeHtml(p.student_name)}</b> (${ctx.escapeHtml(p.payment_method || 'Transfer')})?\n⏱ Custom Duration: <b>${ctx.escapeHtml(ctx.formatDurationHuman(mins))}</b>`,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{text: `✅ Confirm ${p.amount} ETB & Approve`, callback_data: `p:c:${p.id}:${mins}`}],
+              [{text: 'Cancel', callback_data: `p:v:${p.id}`}],
+            ],
+          },
+        });
+        return;
+      }
+      if (activePrompt.type === 'student_grant_custom' && canMutateStudents(caller.role)) {
+        const mins = parseCustomDurationInput(text);
+        if (!mins) {
+          await tgCall('sendMessage', {
+            chat_id: chatId,
+            text: '❌ Invalid duration. Try <code>14d</code>, <code>3m</code>, or <code>1440</code>.',
+            parse_mode: 'HTML',
+          });
+          return;
+        }
+        await handleStudentGrantDuration({
+          chatId,
+          studentId: activePrompt.studentId,
+          minutes: mins,
+          actorId: userId,
+          actorLabel: displayName,
+          ctx,
+        });
+        return;
+      }
+      if (activePrompt.type === 'override_reason' && caller.role === 'super_admin') {
         await performTelegramApprove({
           chatId,
-          paymentId: prompt.paymentId,
-          durationMinutes: prompt.durationMinutes,
+          paymentId: activePrompt.paymentId,
+          durationMinutes: activePrompt.durationMinutes,
           actorId: userId,
           actorLabel: displayName,
           role: caller.role,
@@ -1668,11 +2513,36 @@ export async function handleTelegramWebhookUpdate(
     const arg = text.slice(text.indexOf(' ') > 0 ? text.indexOf(' ') + 1 : text.length).trim();
 
     if (cmd === '/start' || cmd === '/menu' || cmd === '/help') {
-      await sendMainMenu(chatId, caller.role);
+      await sendMainMenu(chatId, caller.role, ctx);
       return;
     }
     if (cmd === '/pending' && canPayments(caller.role)) {
-      await sendPendingQueue(chatId, ctx);
+      await sendPendingQueue(chatId, ctx, 0);
+      return;
+    }
+    if (cmd === '/overdue' && canPayments(caller.role)) {
+      await sendOverdueQueue(chatId, ctx);
+      return;
+    }
+    if ((cmd === '/duplicates' || cmd === '/dups') && canPayments(caller.role)) {
+      await sendDuplicatesQueue(chatId, ctx);
+      return;
+    }
+    if (cmd === '/recent' && canPayments(caller.role)) {
+      await sendRecentDecisions(chatId, ctx);
+      return;
+    }
+    if (cmd === '/tx' && canPayments(caller.role)) {
+      if (!arg) {
+        pendingPrompts.set(userId, {type: 'search_tx', expiresAt: Date.now() + 5 * 60 * 1000});
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: '💳 Send TX Ref, phone, or student name to search:\n\n[#REQ:TX]',
+          reply_markup: {force_reply: true},
+        });
+        return;
+      }
+      await sendTxSearch(chatId, arg, caller.role, ctx);
       return;
     }
     if (cmd === '/find' && canStudents(caller.role)) {
@@ -1680,12 +2550,32 @@ export async function handleTelegramWebhookUpdate(
         pendingPrompts.set(userId, {type: 'find_student', expiresAt: Date.now() + 5 * 60 * 1000});
         await tgCall('sendMessage', {
           chat_id: chatId,
-          text: 'Send phone number (e.g. 0911245890) or student name:',
+          text: '🔍 Send phone number (e.g. 0911245890) or student name:\n\n[#REQ:FIND]',
           reply_markup: {force_reply: true},
         });
         return;
       }
       await sendStudentSearch(chatId, arg, caller.role, ctx);
+      return;
+    }
+    if (cmd === '/register' && canMutateStudents(caller.role)) {
+      if (!arg) {
+        pendingPrompts.set(userId, {type: 'register_student', expiresAt: Date.now() + 5 * 60 * 1000});
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: '➕ Send: <code>Full Name | 0911245890 | Grade</code>\n\n[#REQ:REG]',
+          parse_mode: 'HTML',
+          reply_markup: {force_reply: true},
+        });
+        return;
+      }
+      await handleRegisterStudentInput({
+        chatId,
+        rawInput: arg,
+        actorId: userId,
+        actorLabel: displayName,
+        ctx,
+      });
       return;
     }
     if (cmd === '/invite' && caller.role === 'super_admin') {
@@ -1710,26 +2600,36 @@ export async function handleTelegramWebhookUpdate(
           `👥 <b>Active Bot Admins (${admins.filter((a) => a.is_active).length})</b>`,
           ...admins
             .filter((a) => a.is_active)
-            .map((a) => `• ${ctx.escapeHtml(a.display_name)} (${formatRoleAmLabel(a.role)})`),
+            .map((a) => `• ${ctx.escapeHtml(a.display_name)} (${formatRoleLabel(a.role)})`),
         ].join('\n'),
         parse_mode: 'HTML',
-        reply_markup: {inline_keyboard: [[{text: '➕ Create Invite', callback_data: 'm:invite'}]]},
+        reply_markup: {inline_keyboard: [[{text: '➕ Create Invite', callback_data: 'm:invite'}, {text: '👥 Full Manager', callback_data: 'm:team'}]]},
       });
       return;
     }
-    if (cmd === '/stats') {
-      const allPay = await loadAllPayments(ctx);
-      const pending = allPay.filter((p) => p.status.toLowerCase() === 'pending').length;
-      const approved = allPay.filter((p) => p.status.toLowerCase() === 'approved');
-      const rev = approved.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    if (cmd === '/audit' && caller.role === 'super_admin') {
+      await sendAuditLogs(chatId, ctx);
+      return;
+    }
+    if (cmd === '/status' || cmd === '/ping') {
+      await sendBotStatus(chatId, caller.role, ctx);
+      return;
+    }
+    if (cmd === '/setcommands' && caller.role === 'super_admin') {
+      const res = await registerTelegramCommands();
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: `📊 Pending: <b>${pending}</b> · Approved: <b>${approved.length}</b> · Revenue: <b>${rev.toLocaleString()} ETB</b>`,
-        parse_mode: 'HTML',
+        text: res.ok
+          ? '✅ Native Telegram "/" command menu updated for all users!'
+          : `❌ Failed: ${res.description || 'Unknown error'}`,
       });
+      return;
+    }
+    if (cmd === '/stats' || cmd === '/report') {
+      await sendFinancialReport(chatId, ctx);
       return;
     }
 
-    await sendMainMenu(chatId, caller.role);
+    await sendMainMenu(chatId, caller.role, ctx);
   }
 }

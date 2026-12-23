@@ -4103,7 +4103,7 @@ export function createApiApp() {
           query = query.eq('content_type', contentType);
         }
 
-        const {data, error} = await query;
+        const {data, error} = await query.limit(2000);
         if (error) throw error;
 
         const items = (data || [])
@@ -4477,6 +4477,33 @@ export function createApiApp() {
     return {A, B, C, D};
   };
 
+  const normalizeBackendSubject = (raw: unknown): string => {
+    const rawSubject = String(raw ?? '').trim();
+    const lowerSub = rawSubject.toLowerCase();
+    if (!rawSubject || lowerSub === 'general' || lowerSub === 'common') return '';
+    if (lowerSub.includes('math')) return 'Mathematics';
+    if (lowerSub.includes('phys')) return 'Physics';
+    if (lowerSub.includes('chem')) return 'Chemistry';
+    if (lowerSub.includes('bio')) return 'Biology';
+    if (lowerSub.includes('civic') || lowerSub.includes('cit')) return 'Citizenship';
+    if (lowerSub.includes('eng')) return 'English';
+    if (lowerSub.includes('econ')) return 'Economics';
+    if (lowerSub.includes('geo')) return 'Geography';
+    if (lowerSub.includes('hist')) return 'History';
+    if (lowerSub.includes('agri')) return 'Agriculture';
+    if (
+      lowerSub === 'it' ||
+      lowerSub === 'ict' ||
+      lowerSub.includes('info') ||
+      lowerSub.includes('comp')
+    ) {
+      return 'Information Technology';
+    }
+    if (lowerSub.includes('amh')) return 'Amharic';
+    if (lowerSub.includes('aptitude') || lowerSub === 'sat') return 'Aptitude / SAT';
+    return rawSubject.replace(/\b\w/g, (ch) => ch.toUpperCase());
+  };
+
   const validateQuestionPayload = (
     raw: Record<string, unknown>,
     fallbackCategory: 'practice' | 'exam' | 'quiz' = 'practice',
@@ -4510,17 +4537,7 @@ export function createApiApp() {
 
     const gradeNum = Number(raw.grade ?? 12);
     const grade = [9, 10, 11, 12].includes(gradeNum) ? gradeNum : 12;
-    const rawSubject = String(raw.subject ?? '').trim();
-    const lowerSub = rawSubject.toLowerCase();
-    const subject =
-      !rawSubject || lowerSub === 'general' || lowerSub === 'common'
-        ? ''
-        : lowerSub === 'ict' ||
-            lowerSub === 'it' ||
-            lowerSub === 'info tech' ||
-            lowerSub === 'information tech'
-          ? 'Information Technology'
-          : rawSubject;
+    const subject = normalizeBackendSubject(raw.subject);
     const unitNum = Number(raw.unit ?? raw.chapter ?? 1);
     const unit = Number.isFinite(unitNum) && unitNum >= 1 ? Math.round(unitNum) : 1;
 
@@ -4531,11 +4548,20 @@ export function createApiApp() {
         ? 'Social'
         : 'General';
 
-    const catRaw = String(raw.category ?? raw.type ?? raw.question_type ?? fallbackCategory)
+    const catRaw = String(
+      raw.question_category ??
+        raw.category ??
+        raw.type ??
+        raw.question_type ??
+        fallbackCategory
+    )
       .trim()
       .toLowerCase();
     const category: 'practice' | 'exam' | 'quiz' =
-      catRaw.includes('exam') || catRaw.includes('entrance')
+      catRaw === 'exam' ||
+      catRaw === 'entrance_12' ||
+      catRaw.includes('exam') ||
+      catRaw.includes('entrance')
         ? 'exam'
         : catRaw.includes('quiz')
           ? 'quiz'
@@ -4632,7 +4658,23 @@ export function createApiApp() {
   type QuestionPayload = Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>;
 
   const hfJsonCache = new Map<string, {fetchedAt: number; items: QuestionPayload[]}>();
-  const HF_JSON_CACHE_TTL_MS = 30_000;
+  const HF_JSON_CACHE_TTL_MS = 5 * 60_000;
+
+  const mapInBatches = async <T, R>(
+    list: T[],
+    batchSize: number,
+    fn: (item: T, index: number) => Promise<R>
+  ): Promise<R[]> => {
+    const out: R[] = [];
+    for (let i = 0; i < list.length; i += batchSize) {
+      const slice = list.slice(i, i + batchSize);
+      const batchRes = await Promise.all(
+        slice.map((item, offset) => fn(item, i + offset))
+      );
+      out.push(...batchRes);
+    }
+    return out;
+  };
 
   const invalidateHfJsonCache = (url?: string | null) => {
     if (!url) {
@@ -4714,7 +4756,7 @@ export function createApiApp() {
       .order('subject', {ascending: true})
       .order('unit_number', {ascending: true})
       .order('part_number', {ascending: true})
-      .limit(200);
+      .limit(2000);
     if (error) throw error;
     return (data || []).map((row) =>
       normalizeContentRow(row as Record<string, unknown>)
@@ -4750,21 +4792,24 @@ export function createApiApp() {
     const headers: Record<string, string> = {};
     if (hfToken) headers.Authorization = `Bearer ${hfToken}`;
     const hfPath = extractHfPathFromUrl(url, repo) || pack.title;
+    const defaultCat: 'practice' | 'exam' =
+      pack.content_type === 'entrance_json' ? 'exam' : 'practice';
+    const normalizedPackSubject = normalizeBackendSubject(pack.subject) || pack.subject;
 
     try {
       const upstream = await fetch(url, {
         headers,
-        signal: AbortSignal.timeout(9000),
+        signal: AbortSignal.timeout(10000),
       });
       if (!upstream.ok) {
         return {items: [], loadError: `HTTP ${upstream.status}`};
       }
       const json = await upstream.json();
-      const extracted = extractQuestionsPayload(json, hfPath);
+      const extracted = extractQuestionsPayload(json, hfPath, defaultCat);
       const normalized = extracted.items.map((it) => ({
         ...it,
         grade: it.grade || pack.grade,
-        subject: it.subject && it.subject !== 'General' ? it.subject : pack.subject,
+        subject: it.subject && it.subject !== 'General' ? it.subject : normalizedPackSubject,
         unit: it.unit || pack.unit_number || 1,
         source_file: hfPath,
       }));
@@ -4948,7 +4993,7 @@ export function createApiApp() {
         .from('learning_contents')
         .select('id,questions_url,file_url')
         .in('content_type', ['question_json', 'entrance_json'])
-        .limit(200);
+        .limit(2000);
       const found = (matches || []).find(
         (m: {id: string; questions_url?: string | null; file_url?: string | null}) =>
           m.questions_url === params.fileUrl || m.file_url === params.fileUrl
@@ -4996,6 +5041,69 @@ export function createApiApp() {
     return normalizeContentRow(data as Record<string, unknown>);
   };
 
+  const buildGradeBreakdown = (
+    packs: Array<{
+      grade: number;
+      subject: string;
+      total: number;
+      practice: number;
+      exam: number;
+    }>
+  ) => {
+    const gradeMap = new Map<
+      number,
+      {
+        grade: number;
+        total: number;
+        practice: number;
+        exam: number;
+        packsCount: number;
+        subjects: Set<string>;
+      }
+    >();
+    for (const g of [9, 10, 11, 12]) {
+      gradeMap.set(g, {
+        grade: g,
+        total: 0,
+        practice: 0,
+        exam: 0,
+        packsCount: 0,
+        subjects: new Set(),
+      });
+    }
+    for (const p of packs) {
+      const g = [9, 10, 11, 12].includes(p.grade) ? p.grade : 12;
+      const bucket = gradeMap.get(g)!;
+      bucket.total += p.total;
+      bucket.practice += p.practice;
+      bucket.exam += p.exam;
+      bucket.packsCount += 1;
+      if (p.subject) bucket.subjects.add(normalizeBackendSubject(p.subject) || p.subject);
+    }
+    return Array.from(gradeMap.values()).map((b) => ({
+      grade: b.grade,
+      total: b.total,
+      practice: b.practice,
+      exam: b.exam,
+      packsCount: b.packsCount,
+      subjectsCount: b.subjects.size,
+    }));
+  };
+
+  const deduplicateQuestionItems = (list: QuestionItem[]): QuestionItem[] => {
+    const seen = new Set<string>();
+    const out: QuestionItem[] = [];
+    for (const item of list) {
+      const sub = (normalizeBackendSubject(item.subject) || item.subject).toLowerCase();
+      const textKey = item.question_text.trim().toLowerCase().replace(/\s+/g, ' ');
+      const key = `${item.grade}|${sub}|${item.unit}|${item.category}|${textKey}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  };
+
   app.get(
     '/api/questions',
     requireAdminAuth,
@@ -5013,6 +5121,11 @@ export function createApiApp() {
       const contentIdFilter =
         typeof req.query.content_id === 'string' ? req.query.content_id.trim() : 'all';
       const forceRefresh = req.query.refresh === 'true';
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : NaN;
+      const rawOffset = typeof req.query.offset === 'string' ? Number(req.query.offset) : 0;
+      const hasPagination = Number.isFinite(rawLimit) && rawLimit > 0;
+      const limit = hasPagination ? Math.min(2500, Math.max(1, Math.round(rawLimit))) : 0;
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.round(rawOffset) : 0;
 
       const hfToken = (process.env.HF_TOKEN || '').trim();
       const supabase = getSupabase();
@@ -5024,12 +5137,14 @@ export function createApiApp() {
         // Demo mode without Supabase: serve sampleStore.questions grouped onto learning_contents packs
         if (!supabase) {
           const packs = packRows.map((p) => {
+            const normSub = normalizeBackendSubject(p.subject) || p.subject;
             const matched = sampleStore.questions.filter(
               (q) =>
                 q.content_id === p.id ||
                 (!q.content_id &&
                   q.grade === p.grade &&
-                  q.subject.toLowerCase() === p.subject.toLowerCase() &&
+                  (normalizeBackendSubject(q.subject) || q.subject).toLowerCase() ===
+                    normSub.toLowerCase() &&
                   (p.content_type === 'entrance_json'
                     ? q.category === 'exam'
                     : q.unit === p.unit_number))
@@ -5040,7 +5155,7 @@ export function createApiApp() {
               id: p.id,
               title: p.title,
               grade: p.grade,
-              subject: p.subject,
+              subject: normSub,
               unit_number: p.unit_number,
               part_number: p.part_number,
               stream: p.stream || 'General',
@@ -5060,103 +5175,149 @@ export function createApiApp() {
             contentIdFilter !== 'all'
               ? sampleStore.questions.filter((q) => q.content_id === contentIdFilter)
               : sampleStore.questions;
-          const items = filterQuestions(rawDemoItems, filters);
+          const dedupedDemo = deduplicateQuestionItems(rawDemoItems);
+          const filteredDemo = filterQuestions(dedupedDemo, filters);
+          const pageItems = hasPagination
+            ? filteredDemo.slice(offset, offset + limit)
+            : filteredDemo;
+
+          const gradeBreakdown = buildGradeBreakdown(packs);
+          const subjectSet = new Set(packs.map((p) => p.subject).filter(Boolean));
+          const overallCounts = {
+            total: dedupedDemo.length,
+            practice: dedupedDemo.filter((q) => q.category !== 'exam').length,
+            exam: dedupedDemo.filter((q) => q.category === 'exam').length,
+            packsCount: packs.length,
+            subjectsCount: subjectSet.size,
+          };
+
           res.json({
             configured: true,
             demoMode: true,
             hasWriteToken: Boolean(hfToken),
             repo,
             packs,
-            items,
+            gradeBreakdown,
+            overallCounts,
+            filteredTotal: filteredDemo.length,
+            items: pageItems,
           });
           return;
         }
 
-        // Production mode: load questions directly from Hugging Face JSON packs linked in learning_contents
-        const targetPacks =
-          contentIdFilter !== 'all'
-            ? packRows.filter((p) => p.id === contentIdFilter)
-            : packRows;
+        // Production mode: fetch ALL question packs in controlled batches (never sliced to 30!)
+        // When content_id, grade, subject, or unit filters are active, only unpack matching packs' items
+        // while keeping full pack counts accurate across all 299+ packs.
+        const packResults = await mapInBatches(packRows, 12, async (p) => {
+          const url = (p.questions_url || p.file_url || '').trim();
+          const hfPath = extractHfPathFromUrl(url, repo);
+          const normSub = normalizeBackendSubject(p.subject) || p.subject;
 
-        const packResults = await Promise.all(
-          packRows.slice(0, 30).map(async (p) => {
-            const url = (p.questions_url || p.file_url || '').trim();
-            const hfPath = extractHfPathFromUrl(url, repo);
-            const shouldLoadItems = targetPacks.some((tp) => tp.id === p.id);
-            if (!shouldLoadItems) {
-              return {
-                pack: {
-                  id: p.id,
-                  title: p.title,
-                  grade: p.grade,
-                  subject: p.subject,
-                  unit_number: p.unit_number,
-                  part_number: p.part_number,
-                  stream: p.stream || 'General',
-                  content_type: p.content_type,
-                  questions_url: url,
-                  hf_path: hfPath,
-                  total: p.parsed_questions?.total ?? 0,
-                  practice: p.parsed_questions?.practice ?? 0,
-                  exam: p.parsed_questions?.exam ?? 0,
-                  is_active: p.is_active,
-                  onHuggingFace: Boolean(hfPath),
-                  loadError: null,
-                },
-                items: [] as QuestionItem[],
-              };
-            }
+          const cached = !forceRefresh ? hfJsonCache.get(url) : undefined;
+          const cacheValid = Boolean(
+            cached && Date.now() - cached.fetchedAt < HF_JSON_CACHE_TTL_MS
+          );
 
-            const fetched = await fetchPackQuestionsFromHf(p, repo, hfToken, forceRefresh);
-            const practice = fetched.items.filter((q) => q.category !== 'exam').length;
-            const exam = fetched.items.filter((q) => q.category === 'exam').length;
-            const mappedItems: QuestionItem[] = fetched.items.map((it, idx) => ({
-              id: encodePackQuestionId(p.id, idx),
-              ...it,
-              content_id: p.id,
-              content_title: p.title,
-              item_index: idx,
-              source_file: hfPath || p.title,
-              created_at: p.created_at,
-              updated_at: p.updated_at || p.created_at,
-            }));
+          const matchesContent =
+            contentIdFilter === 'all' || p.id === contentIdFilter;
+          const matchesGrade =
+            filters.grade === 'all' || String(p.grade) === filters.grade;
+          const matchesSubject =
+            filters.subject === 'all' ||
+            normSub.toLowerCase() === filters.subject.toLowerCase();
+          const matchesCategory =
+            filters.category === 'all' ||
+            (filters.category === 'exam'
+              ? p.content_type === 'entrance_json' || true
+              : true);
+          const shouldExpandItems =
+            matchesContent && matchesGrade && matchesSubject && matchesCategory;
 
-            return {
-              pack: {
-                id: p.id,
-                title: p.title,
-                grade: p.grade,
-                subject: p.subject,
-                unit_number: p.unit_number,
-                part_number: p.part_number,
-                stream: p.stream || 'General',
-                content_type: p.content_type,
-                questions_url: url,
-                hf_path: hfPath,
-                total: fetched.loadError
-                  ? p.parsed_questions?.total ?? 0
-                  : fetched.items.length,
-                practice: fetched.loadError ? p.parsed_questions?.practice ?? 0 : practice,
-                exam: fetched.loadError ? p.parsed_questions?.exam ?? 0 : exam,
-                is_active: p.is_active,
-                onHuggingFace: Boolean(hfPath),
-                loadError: fetched.loadError,
-              },
-              items: mappedItems,
-            };
-          })
+          // Fetch from HF if cache missed OR we need live counts for packs missing parsed_questions OR we need items
+          const fetched = cacheValid
+            ? {items: cached!.items, loadError: null as string | null}
+            : await fetchPackQuestionsFromHf(p, repo, hfToken, forceRefresh);
+
+          const practice = fetched.items.filter((q) => q.category !== 'exam').length;
+          const exam = fetched.items.filter((q) => q.category === 'exam').length;
+          const total = fetched.loadError
+            ? p.parsed_questions?.total ?? 0
+            : fetched.items.length;
+          const safePractice = fetched.loadError
+            ? p.parsed_questions?.practice ??
+              (p.content_type === 'entrance_json' ? 0 : total)
+            : practice;
+          const safeExam = fetched.loadError
+            ? p.parsed_questions?.exam ??
+              (p.content_type === 'entrance_json' ? total : 0)
+            : exam;
+
+          const mappedItems: QuestionItem[] = shouldExpandItems
+            ? fetched.items.map((it, idx) => ({
+                id: encodePackQuestionId(p.id, idx),
+                ...it,
+                subject: normalizeBackendSubject(it.subject) || normSub,
+                content_id: p.id,
+                content_title: p.title,
+                item_index: idx,
+                source_file: hfPath || p.title,
+                created_at: p.created_at,
+                updated_at: p.updated_at || p.created_at,
+              }))
+            : [];
+
+          return {
+            pack: {
+              id: p.id,
+              title: p.title,
+              grade: p.grade,
+              subject: normSub,
+              unit_number: p.unit_number,
+              part_number: p.part_number,
+              stream: p.stream || 'General',
+              content_type: p.content_type,
+              questions_url: url,
+              hf_path: hfPath,
+              total,
+              practice: safePractice,
+              exam: safeExam,
+              is_active: p.is_active,
+              onHuggingFace: Boolean(hfPath),
+              loadError: fetched.loadError,
+            },
+            items: mappedItems,
+          };
+        });
+
+        const packs = packResults.map((r) => r.pack);
+        const gradeBreakdown = buildGradeBreakdown(packs);
+        const subjectSet = new Set(packs.map((p) => p.subject).filter(Boolean));
+        const overallCounts = {
+          total: packs.reduce((acc, p) => acc + p.total, 0),
+          practice: packs.reduce((acc, p) => acc + p.practice, 0),
+          exam: packs.reduce((acc, p) => acc + p.exam, 0),
+          packsCount: packs.length,
+          subjectsCount: subjectSet.size,
+        };
+
+        const dedupedItems = deduplicateQuestionItems(
+          packResults.flatMap((r) => r.items)
         );
-
-        const allItems = packResults.flatMap((r) => r.items);
-        const filtered = filterQuestions(allItems, filters);
+        const filtered = filterQuestions(dedupedItems, filters);
+        const pageItems = hasPagination
+          ? filtered.slice(offset, offset + limit)
+          : filtered.slice(0, 3500);
 
         res.json({
           configured: true,
           demoMode: false,
           hasWriteToken: Boolean(hfToken),
           repo,
-          packs: packResults.map((r) => r.pack),
-          items: filtered,
+          packs,
+          gradeBreakdown,
+          overallCounts,
+          filteredTotal: filtered.length,
+          items: pageItems,
         });
       } catch (err) {
         const msg = formatServerError(
@@ -5797,7 +5958,8 @@ export function createApiApp() {
 
   const extractQuestionsPayload = (
     raw: unknown,
-    sourceFile: string
+    sourceFile: string,
+    defaultCategoryOverride?: 'practice' | 'exam' | 'quiz'
   ): {
     items: Array<Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>>;
     total: number;
@@ -5806,6 +5968,11 @@ export function createApiApp() {
   } => {
     const meta = inferMetaFromPath(sourceFile);
     const items: Array<Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>> = [];
+    const seenIds = new Set<string>();
+    const seenTexts = new Set<string>();
+    const effectiveDefaultCategory =
+      defaultCategoryOverride ||
+      (meta.fileKind === 'entrance_json' ? 'exam' : 'practice');
 
     const pushList = (
       arr: unknown,
@@ -5822,32 +5989,49 @@ export function createApiApp() {
           unit: rec.unit ?? rec.chapter ?? meta.unit_number ?? 1,
         };
         const result = validateQuestionPayload(hydrated, fallbackCategory, sourceFile);
-        if (result.item) items.push(result.item);
+        if (!result.item) continue;
+
+        const rawId =
+          typeof rec.id === 'string' || typeof rec.id === 'number'
+            ? String(rec.id).trim()
+            : '';
+        if (rawId) {
+          if (seenIds.has(rawId)) continue;
+          seenIds.add(rawId);
+        }
+        const textKey = result.item.question_text
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, ' ');
+        if (seenTexts.has(textKey)) continue;
+        seenTexts.add(textKey);
+
+        items.push(result.item);
       }
     };
 
     if (Array.isArray(raw)) {
-      pushList(raw, meta.fileKind === 'entrance_json' ? 'exam' : 'practice');
+      pushList(raw, effectiveDefaultCategory);
     } else if (raw && typeof raw === 'object') {
       const obj = raw as Record<string, unknown>;
       let matched = false;
       if (Array.isArray(obj.questions)) {
-        pushList(
-          obj.questions,
-          meta.fileKind === 'entrance_json' ? 'exam' : 'practice'
-        );
+        pushList(obj.questions, effectiveDefaultCategory);
         matched = true;
       }
       if (Array.isArray(obj.items)) {
-        pushList(obj.items, meta.fileKind === 'entrance_json' ? 'exam' : 'practice');
+        pushList(obj.items, effectiveDefaultCategory);
         matched = true;
       }
       if (Array.isArray(obj.data)) {
-        pushList(obj.data, meta.fileKind === 'entrance_json' ? 'exam' : 'practice');
+        pushList(obj.data, effectiveDefaultCategory);
         matched = true;
       }
       if (Array.isArray(obj.practice)) {
-        pushList(obj.practice, 'practice');
+        pushList(
+          obj.practice,
+          defaultCategoryOverride === 'exam' ? 'exam' : 'practice'
+        );
         matched = true;
       }
       if (Array.isArray(obj.quiz)) {
@@ -5865,7 +6049,7 @@ export function createApiApp() {
       if (!matched) {
         const single = validateQuestionPayload(
           obj,
-          meta.fileKind === 'entrance_json' ? 'exam' : 'practice',
+          effectiveDefaultCategory,
           sourceFile
         );
         if (single.item) items.push(single.item);
@@ -5895,7 +6079,7 @@ export function createApiApp() {
 
       // 1. Load all learning_contents rows from DB so we can cross-match linked vs unlinked HF files
       const rawDbContents = supabase
-        ? (await supabase.from('learning_contents').select('*').limit(500)).data || []
+        ? (await supabase.from('learning_contents').select('*').limit(2000)).data || []
         : sampleStore.contents;
       const dbContents = rawDbContents.map((r) =>
         normalizeContentRow(r as unknown as Record<string, unknown>)
@@ -5969,53 +6153,57 @@ export function createApiApp() {
       const seenDbIds = new Set<string>();
       const seenUrls = new Set<string>();
 
-      // Inspect up to 20 JSON files from HF directly for live question counts
-      const jsonEntries = hfEntries.filter((e) => e.path.toLowerCase().endsWith('.json'));
-      const inspectedJsonSet = new Set(jsonEntries.slice(0, 20).map((e) => e.path));
+      await mapInBatches(hfEntries, 12, async (entry) => {
+        seenUrls.add(entry.url);
+        const dbMatch =
+          dbByHfPath.get(entry.path.toLowerCase()) || dbByUrl.get(entry.url) || null;
+        if (dbMatch) seenDbIds.add(dbMatch.id);
+        const inferred = inferMetaFromPath(entry.path);
+        const fileKind: HuggingFaceFileStat['fileKind'] = dbMatch
+          ? dbMatch.content_type === 'short_note' ||
+            dbMatch.content_type === 'question_json' ||
+            dbMatch.content_type === 'entrance_json' ||
+            dbMatch.content_type === 'video'
+            ? dbMatch.content_type
+            : inferred.fileKind
+          : inferred.fileKind;
 
-      await Promise.all(
-        hfEntries.map(async (entry) => {
-          seenUrls.add(entry.url);
-          const dbMatch =
-            dbByHfPath.get(entry.path.toLowerCase()) || dbByUrl.get(entry.url) || null;
-          if (dbMatch) seenDbIds.add(dbMatch.id);
-          const inferred = inferMetaFromPath(entry.path);
-          const fileKind: HuggingFaceFileStat['fileKind'] = dbMatch
-            ? dbMatch.content_type === 'short_note' ||
-              dbMatch.content_type === 'question_json' ||
-              dbMatch.content_type === 'entrance_json' ||
-              dbMatch.content_type === 'video'
-              ? dbMatch.content_type
-              : inferred.fileKind
-            : inferred.fileKind;
+        const baseStat: HuggingFaceFileStat = {
+          path: entry.path,
+          hfPath: entry.path,
+          url: entry.url,
+          size: entry.size,
+          fileKind,
+          grade: dbMatch?.grade ?? inferred.grade,
+          subject:
+            normalizeBackendSubject(dbMatch?.subject) ||
+            inferred.subject,
+          unit_number: dbMatch?.unit_number ?? inferred.unit_number,
+          part_number: dbMatch?.part_number ?? inferred.part_number,
+          total: dbMatch?.parsed_questions?.total ?? 0,
+          practice: dbMatch?.parsed_questions?.practice ?? 0,
+          exam: dbMatch?.parsed_questions?.exam ?? 0,
+          inDatabase: Boolean(dbMatch),
+          dbContentId: dbMatch?.id ?? null,
+          dbTitle: dbMatch?.title ?? null,
+          onHuggingFace: true,
+          status: dbMatch ? 'linked' : 'ok',
+          error: null,
+        };
 
-          const baseStat: HuggingFaceFileStat = {
-            path: entry.path,
-            hfPath: entry.path,
-            url: entry.url,
-            size: entry.size,
-            fileKind,
-            grade: dbMatch?.grade ?? inferred.grade,
-            subject: dbMatch?.subject || inferred.subject,
-            unit_number: dbMatch?.unit_number ?? inferred.unit_number,
-            part_number: dbMatch?.part_number ?? inferred.part_number,
-            total: dbMatch?.parsed_questions?.total ?? 0,
-            practice: dbMatch?.parsed_questions?.practice ?? 0,
-            exam: dbMatch?.parsed_questions?.exam ?? 0,
-            inDatabase: Boolean(dbMatch),
-            dbContentId: dbMatch?.id ?? null,
-            dbTitle: dbMatch?.title ?? null,
-            onHuggingFace: true,
-            status: dbMatch ? 'linked' : 'ok',
-            error: null,
-          };
-
-          if (entry.path.toLowerCase().endsWith('.json') && inspectedJsonSet.has(entry.path)) {
-            if (entry.size && entry.size > 8 * 1024 * 1024) {
-              baseStat.error = 'Large JSON (>8MB)';
-              files.push(baseStat);
-              return;
-            }
+        if (entry.path.toLowerCase().endsWith('.json')) {
+          if (entry.size && entry.size > 8 * 1024 * 1024) {
+            baseStat.error = 'Large JSON (>8MB)';
+            files.push(baseStat);
+            return;
+          }
+          const cached = hfJsonCache.get(entry.url);
+          if (cached && Date.now() - cached.fetchedAt < HF_JSON_CACHE_TTL_MS) {
+            baseStat.total = cached.items.length;
+            baseStat.practice = cached.items.filter((q) => q.category !== 'exam').length;
+            baseStat.exam = cached.items.filter((q) => q.category === 'exam').length;
+            baseStat.status = dbMatch ? 'linked' : 'ok';
+          } else {
             try {
               const fileRes = await fetch(entry.url, {
                 headers: authHeaders,
@@ -6026,62 +6214,82 @@ export function createApiApp() {
                 baseStat.error = `HTTP ${fileRes.status}`;
               } else {
                 const json = await fileRes.json();
-                const extracted = extractQuestionsPayload(json, entry.path);
+                const defaultCat =
+                  fileKind === 'entrance_json' ? 'exam' : 'practice';
+                const extracted = extractQuestionsPayload(json, entry.path, defaultCat);
                 baseStat.total = extracted.total;
                 baseStat.practice = extracted.practice;
                 baseStat.exam = extracted.exam;
-                baseStat.status = 'ok';
+                baseStat.status = dbMatch ? 'linked' : 'ok';
+                hfJsonCache.set(entry.url, {
+                  fetchedAt: Date.now(),
+                  items: extracted.items.map((it) => ({
+                    ...it,
+                    grade: it.grade || baseStat.grade || 12,
+                    subject:
+                      (it.subject && it.subject !== 'General'
+                        ? it.subject
+                        : baseStat.subject) || 'General',
+                    unit: it.unit || baseStat.unit_number || 1,
+                    source_file: entry.path,
+                  })),
+                });
               }
             } catch (err) {
               baseStat.status = 'error';
               baseStat.error = formatServerError(err, 'Failed to parse JSON');
             }
           }
+        }
 
-          files.push(baseStat);
-        })
-      );
+        files.push(baseStat);
+      });
 
       // 3. Also include DB records whose URLs were NOT seen in the HF repo listing (e.g. external links or repo unreachable)
       const remainingDbItems = dbContents.filter(
         (c) => !seenDbIds.has(c.id) && c.file_url && !seenUrls.has(c.file_url)
       );
-      await Promise.all(
-        remainingDbItems.slice(0, 25).map(async (item) => {
-          const isJson =
+      await mapInBatches(remainingDbItems, 12, async (item) => {
+        const isJson =
+          item.content_type === 'question_json' ||
+          item.content_type === 'entrance_json' ||
+          item.file_url.toLowerCase().includes('.json');
+        const hfPath = extractHfPathFromUrl(item.file_url, repo);
+        const stat: HuggingFaceFileStat = {
+          path: hfPath || item.title,
+          hfPath,
+          url: item.file_url,
+          size: null,
+          fileKind:
+            item.content_type === 'short_note' ||
             item.content_type === 'question_json' ||
             item.content_type === 'entrance_json' ||
-            item.file_url.toLowerCase().includes('.json');
-          const hfPath = extractHfPathFromUrl(item.file_url, repo);
-          const stat: HuggingFaceFileStat = {
-            path: hfPath || item.title,
-            hfPath,
-            url: item.file_url,
-            size: null,
-            fileKind:
-              item.content_type === 'short_note' ||
-              item.content_type === 'question_json' ||
-              item.content_type === 'entrance_json' ||
-              item.content_type === 'video'
-                ? item.content_type
-                : 'other',
-            grade: item.grade,
-            subject: item.subject,
-            unit_number: item.unit_number,
-            part_number: item.part_number,
-            total: item.parsed_questions?.total ?? 0,
-            practice: item.parsed_questions?.practice ?? 0,
-            exam: item.parsed_questions?.exam ?? 0,
-            inDatabase: true,
-            dbContentId: item.id,
-            dbTitle: item.title,
-            onHuggingFace: Boolean(hfPath),
-            status: 'linked',
-            error: null,
-          };
+            item.content_type === 'video'
+              ? item.content_type
+              : 'other',
+          grade: item.grade,
+          subject: normalizeBackendSubject(item.subject) || item.subject,
+          unit_number: item.unit_number,
+          part_number: item.part_number,
+          total: item.parsed_questions?.total ?? 0,
+          practice: item.parsed_questions?.practice ?? 0,
+          exam: item.parsed_questions?.exam ?? 0,
+          inDatabase: true,
+          dbContentId: item.id,
+          dbTitle: item.title,
+          onHuggingFace: Boolean(hfPath),
+          status: 'linked',
+          error: null,
+        };
 
-          // Fetch live count if it is a Hugging Face JSON URL
-          if (isJson && item.file_url.toLowerCase().includes('huggingface.co')) {
+        // Fetch live count if it is a Hugging Face JSON URL
+        if (isJson && item.file_url.toLowerCase().includes('huggingface.co')) {
+          const cached = hfJsonCache.get(item.file_url.trim());
+          if (cached && Date.now() - cached.fetchedAt < HF_JSON_CACHE_TTL_MS) {
+            stat.total = cached.items.length;
+            stat.practice = cached.items.filter((q) => q.category !== 'exam').length;
+            stat.exam = cached.items.filter((q) => q.category === 'exam').length;
+          } else {
             try {
               const fileRes = await fetch(item.file_url, {
                 headers: authHeaders,
@@ -6089,22 +6297,28 @@ export function createApiApp() {
               });
               if (fileRes.ok) {
                 const json = await fileRes.json();
-                const extracted = extractQuestionsPayload(json, item.title);
+                const defaultCat =
+                  item.content_type === 'entrance_json' ? 'exam' : 'practice';
+                const extracted = extractQuestionsPayload(json, item.title, defaultCat);
                 if (extracted.total > 0) {
                   stat.total = extracted.total;
                   stat.practice = extracted.practice;
                   stat.exam = extracted.exam;
-                  stat.status = 'ok';
+                  stat.status = 'linked';
+                  hfJsonCache.set(item.file_url.trim(), {
+                    fetchedAt: Date.now(),
+                    items: extracted.items,
+                  });
                 }
               }
             } catch {
               // Keep fallback count from DB description
             }
           }
+        }
 
-          files.push(stat);
-        })
-      );
+        files.push(stat);
+      });
 
       // 4. Build Grade / Subject / Unit breakdown
       const unitMap = new Map<string, HuggingFaceUnitBreakdown>();

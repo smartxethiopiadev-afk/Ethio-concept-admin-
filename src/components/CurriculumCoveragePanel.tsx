@@ -14,9 +14,12 @@ import {
   Unlink,
 } from 'lucide-react';
 import {
-  CURRICULUM_SUBJECTS,
-  STANDARD_UNIT_NUMBERS,
+  OFFICIAL_CURRICULUM_SUBJECTS,
   formatStreamLabel,
+  getCurriculumUnitDef,
+  getCurriculumUnits,
+  getSubjectsForGrade,
+  getUnitNumbersFor,
   normalizeSubjectName,
 } from '../lib/curriculum';
 import type {
@@ -32,6 +35,8 @@ export interface CoverageUnit {
   grade: number;
   subject: string;
   unit_number: number;
+  unitTitle: string;
+  unitDesc: string;
   dbQuestions: LearningContent[];
   dbShortNotes: LearningContent[];
   dbVideos: LearningContent[];
@@ -144,11 +149,14 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
       const key = makeUnitKey(grade, subject, safeUnit);
       let entry = map.get(key);
       if (!entry) {
+        const def = getCurriculumUnitDef(subject, grade, safeUnit);
         entry = {
           key,
           grade,
           subject,
           unit_number: safeUnit,
+          unitTitle: def?.enUnit || `Unit ${safeUnit}`,
+          unitDesc: def?.enDesc || '',
           dbQuestions: [],
           dbShortNotes: [],
           dbVideos: [],
@@ -167,8 +175,7 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
       return entry;
     };
 
-    // Track every (grade, subject) pair present in DB or Hugging Face
-    // and ensure all 10 standard units (Unit 1 to Unit 10) always appear.
+    // Seed all official (grade, subject) pairs from curriculum_units.dart (312 units total)
     const gradeSubjectPairs = new Map<string, {grade: number; subject: string}>();
     const recordPair = (grade: number, rawSubject: string) => {
       const subject = normalizeSubjectName(rawSubject) || rawSubject.trim();
@@ -178,6 +185,12 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
         gradeSubjectPairs.set(pKey, {grade, subject});
       }
     };
+
+    for (const g of [9, 10, 11, 12]) {
+      for (const subj of getSubjectsForGrade(g)) {
+        recordPair(g, subj);
+      }
+    }
 
     for (const item of items) {
       recordPair(item.grade, item.subject);
@@ -204,9 +217,11 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
       }
     }
 
+    // Create exact unit tiles per (grade, subject) matching mobile app curriculum_units.dart
     for (const pair of gradeSubjectPairs.values()) {
-      for (const uNum of STANDARD_UNIT_NUMBERS) {
-        getOrCreate(pair.grade, pair.subject, uNum);
+      const officialUnits = getCurriculumUnits(pair.subject, pair.grade);
+      for (const unitDef of officialUnits) {
+        getOrCreate(pair.grade, pair.subject, unitDef.unitNumber);
       }
     }
 
@@ -288,7 +303,10 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
   }, [allUnits]);
 
   const availableSubjects = useMemo(() => {
-    const set = new Set<string>(CURRICULUM_SUBJECTS);
+    const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
+    const set = new Set<string>(
+      gNum === 'all' ? OFFICIAL_CURRICULUM_SUBJECTS : getSubjectsForGrade(gNum)
+    );
     for (const u of allUnits) {
       if (gradeFilter !== 'all' && String(u.grade) !== gradeFilter) continue;
       set.add(u.subject);
@@ -297,10 +315,20 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
   }, [allUnits, gradeFilter]);
 
   const availableUnits = useMemo(() => {
-    const set = new Set<number>(STANDARD_UNIT_NUMBERS);
-    for (const u of allUnits) set.add(u.unit_number);
+    const gNum = gradeFilter === 'all' ? 'all' : Number(gradeFilter);
+    const set = new Set<number>(getUnitNumbersFor(subjectFilter, gNum));
+    for (const u of allUnits) {
+      if (gradeFilter !== 'all' && String(u.grade) !== gradeFilter) continue;
+      if (
+        subjectFilter !== 'all' &&
+        u.subject.toLowerCase() !== subjectFilter.toLowerCase()
+      ) {
+        continue;
+      }
+      set.add(u.unit_number);
+    }
     return Array.from(set).sort((a, b) => a - b);
-  }, [allUnits]);
+  }, [allUnits, gradeFilter, subjectFilter]);
 
   const filteredUnits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -318,6 +346,8 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
 
       if (!q) return true;
       const titles = [
+        u.unitTitle,
+        u.unitDesc,
         ...u.dbQuestions.map((x) => x.title),
         ...u.dbShortNotes.map((x) => x.title),
         ...u.hfUnlinkedQuestions.map((x) => x.path),
@@ -481,7 +511,10 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
               <button
                 key={g.id}
                 type="button"
-                onClick={() => setGradeFilter(g.id)}
+                onClick={() => {
+                  setGradeFilter(g.id);
+                  setUnitFilter('all');
+                }}
                 className={`min-h-[32px] px-3 rounded-md text-xs font-semibold whitespace-nowrap transition-colors ${
                   gradeFilter === g.id
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
@@ -697,7 +730,7 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
                         </div>
                       </div>
 
-                      {/* Unit Tiles Grid (2 crisp rows of 5 for 10 units) */}
+                      {/* Unit Tiles Grid (exact per Grade & Subject count from curriculum_units.dart) */}
                       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-5 gap-2.5">
                         {sub.units.map((u) => {
                           const hasHfOnly =
@@ -705,6 +738,7 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
                             !u.hasDbNotes &&
                             (u.hfUnlinkedQuestions.length > 0 ||
                               u.hfUnlinkedNotes.length > 0);
+                          const shortTitle = u.unitTitle.replace(/^Unit\s+\d+:\s*/i, '');
                           const borderClass =
                             u.status === 'both'
                               ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/30 dark:bg-emerald-950/15'
@@ -721,17 +755,25 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
                               key={u.key}
                               type="button"
                               onClick={() => setSelectedUnitKey(u.key)}
+                              title={`${u.unitTitle}${u.unitDesc ? ` — ${u.unitDesc}` : ''}`}
                               className={`text-left rounded-lg border p-2.5 hover:border-emerald-500 dark:hover:border-emerald-500 transition-colors space-y-2 ${borderClass}`}
                             >
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="font-mono text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                                  Unit {u.unit_number}
-                                </span>
-                                {u.hasVideos && (
-                                  <Film
-                                    className="w-3 h-3 text-violet-500 shrink-0"
-                                    aria-label="Has video lesson"
-                                  />
+                              <div className="space-y-0.5">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-mono text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                                    Unit {u.unit_number}
+                                  </span>
+                                  {u.hasVideos && (
+                                    <Film
+                                      className="w-3 h-3 text-violet-500 shrink-0"
+                                      aria-label="Has video lesson"
+                                    />
+                                  )}
+                                </div>
+                                {shortTitle && shortTitle !== `Unit ${u.unit_number}` && (
+                                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                    {shortTitle}
+                                  </div>
                                 )}
                               </div>
 
@@ -819,10 +861,13 @@ export const CurriculumCoveragePanel: React.FC<CurriculumCoveragePanelProps> = (
         onClose={() => setSelectedUnitKey(null)}
         title={
           selectedUnit
-            ? `Grade ${selectedUnit.grade} · ${selectedUnit.subject} · Unit ${selectedUnit.unit_number}`
+            ? `Grade ${selectedUnit.grade} · ${selectedUnit.subject} · ${selectedUnit.unitTitle}`
             : 'Unit Details'
         }
-        subtitle="Questions and Short Notes status in Database & Hugging Face"
+        subtitle={
+          selectedUnit?.unitDesc ||
+          'Questions and Short Notes status in Database & Hugging Face'
+        }
       >
         {selectedUnit && (
           <div className="space-y-5">
