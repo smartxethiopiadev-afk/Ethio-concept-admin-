@@ -50,16 +50,19 @@ import {
 import {
   ENTRANCE_EXAM_SAMPLES,
   PRACTICE_QUIZ_SAMPLES,
+  buildPracticeSampleItems,
   buildSampleJsonText,
   downloadQuestionsAsCsv,
   downloadQuestionsAsExcel,
   downloadQuestionsAsJson,
+  isTrueFalseQuestion,
   parseMultipleQuestionFiles,
   parseQuestionsFromJsonObject,
   rebuildMultiFileSummary,
   type ParsedFileEntry,
   type ParsedImportResult,
   type ParsedQuestionDraft,
+  type SampleJsonMode,
 } from '../lib/questionIO';
 import type {
   AdminTab,
@@ -159,6 +162,7 @@ const EMPTY_FORM = {
   unit: 1,
   stream: 'Natural',
   category: 'exam' as 'practice' | 'exam' | 'quiz',
+  question_type: 'multiple_choice' as 'multiple_choice' | 'true_false',
   exam_year: '2016',
   difficulty: 'medium' as 'easy' | 'medium' | 'hard',
   question_text: '',
@@ -293,6 +297,14 @@ const QuestionRow = memo<QuestionRowProps>(
                       ? 'Quiz'
                       : 'Practice'}
                 </span>
+                {isTrueFalseQuestion(item) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono font-semibold text-amber-700 dark:text-amber-400">
+                      T/F
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <span>{formatStreamLabel(item.stream)}</span>
                 <span aria-hidden="true">·</span>
@@ -528,7 +540,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     saved: number;
     total: number;
   } | null>(null);
-  const [jsonFormMode, setJsonFormMode] = useState<'practice' | 'exam' | 'pack'>('practice');
+  const [jsonFormMode, setJsonFormMode] = useState<SampleJsonMode>('practice');
   const [jsonFormText, setJsonFormText] = useState(() => buildSampleJsonText('practice'));
   const [jsonFormError, setJsonFormError] = useState<string | null>(null);
   const [copiedJsonSample, setCopiedJsonSample] = useState(false);
@@ -1246,6 +1258,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
             : 'General',
       category:
         item.category === 'exam' || item.category === 'quiz' ? item.category : 'practice',
+      question_type: isTrueFalseQuestion(item) ? 'true_false' : 'multiple_choice',
       exam_year: item.exam_year ? String(item.exam_year) : '',
       difficulty:
         item.difficulty === 'easy' || item.difficulty === 'hard'
@@ -1269,6 +1282,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     e.preventDefault();
     setSaving(true);
     setFormError(null);
+    const isTf = form.question_type === 'true_false';
     const payload = {
       content_id: form.content_id || undefined,
       grade: Number(form.grade),
@@ -1276,19 +1290,22 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
       unit: Number(form.unit),
       stream: form.stream || 'General',
       category: form.category,
+      question_type: form.question_type,
       exam_year:
         form.category === 'exam' && /^\d{4}$/.test(form.exam_year.trim())
           ? Number(form.exam_year.trim())
           : null,
       difficulty: form.difficulty,
       question_text: form.question_text.trim(),
-      options: {
-        A: form.optionA.trim(),
-        B: form.optionB.trim(),
-        C: form.optionC.trim(),
-        D: form.optionD.trim(),
-      },
-      correct_answer: form.correct_answer,
+      options: isTf
+        ? {A: 'True', B: 'False', C: '', D: ''}
+        : {
+            A: form.optionA.trim(),
+            B: form.optionB.trim(),
+            C: form.optionC.trim(),
+            D: form.optionD.trim(),
+          },
+      correct_answer: isTf && form.correct_answer !== 'B' ? 'A' : form.correct_answer,
       explanation: form.explanation.trim() || null,
     };
 
@@ -1588,7 +1605,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
     }
   };
 
-  const handleLoadJsonSample = (mode: 'practice' | 'exam' | 'pack') => {
+  const handleLoadJsonSample = (mode: SampleJsonMode) => {
     setJsonFormMode(mode);
     setJsonFormError(null);
     const activeOverrides = {
@@ -2664,6 +2681,27 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {(categoryFilter === 'practice' || categoryFilter === 'quiz') && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadQuestionsAsJson(
+                        buildPracticeSampleItems({
+                          grade: gradeFilter !== 'all' ? Number(gradeFilter) : undefined,
+                          subject: subjectFilter !== 'all' ? subjectFilter : undefined,
+                          unit: unitFilter !== 'all' ? Number(unitFilter) : undefined,
+                        }),
+                        'practice_sample_mcq_true_false.json'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
+                    title="Download Practice sample JSON with Multiple Choice & True/False"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Sample JSON (MCQ + T/F)</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => openCreateModal()}
@@ -3620,7 +3658,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    {id: 'practice' as const, label: 'Practice JSON'},
+                    {id: 'practice' as const, label: 'Practice (MCQ + T/F)'},
+                    {id: 'true_false' as const, label: 'True / False JSON'},
                     {id: 'exam' as const, label: 'Entrance JSON'},
                     {id: 'pack' as const, label: 'Full Pack JSON'},
                   ] as const
@@ -3787,28 +3826,45 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
 
                 <div className="pt-3 space-y-2">
                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    Practice &amp; Unit Quiz Samples ({PRACTICE_QUIZ_SAMPLES.length} items)
+                    Practice &amp; Unit Quiz Samples ({PRACTICE_QUIZ_SAMPLES.length} items — 3 Multiple Choice, 3 True/False)
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       onClick={() =>
                         downloadQuestionsAsJson(
-                          PRACTICE_QUIZ_SAMPLES,
-                          'practice_quiz_sample.json'
+                          buildPracticeSampleItems({
+                            grade: gradeFilter !== 'all' ? Number(gradeFilter) : undefined,
+                            subject: subjectFilter !== 'all' ? subjectFilter : undefined,
+                            unit: unitFilter !== 'all' ? Number(unitFilter) : undefined,
+                          }),
+                          'practice_sample_mcq_true_false.json'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>JSON (MCQ + T/F)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadQuestionsAsJson(
+                          PRACTICE_QUIZ_SAMPLES.filter((q) => isTrueFalseQuestion(q)),
+                          'practice_true_false_sample.json'
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                     >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>JSON</span>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>True/False JSON</span>
                     </button>
                     <button
                       type="button"
                       onClick={() =>
                         downloadQuestionsAsExcel(
                           PRACTICE_QUIZ_SAMPLES,
-                          'practice_quiz_sample.xlsx'
+                          'practice_sample_mcq_true_false.xlsx'
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
@@ -3821,7 +3877,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
                       onClick={() =>
                         downloadQuestionsAsCsv(
                           PRACTICE_QUIZ_SAMPLES,
-                          'practice_quiz_sample.csv'
+                          'practice_sample_mcq_true_false.csv'
                         )
                       }
                       className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
@@ -4124,6 +4180,50 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
           </div>
 
           <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Question Type
+              </label>
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      question_type: 'multiple_choice',
+                    })
+                  }
+                  className={`px-3 min-h-[32px] transition-colors ${
+                    form.question_type === 'multiple_choice'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Multiple Choice
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm({
+                      ...form,
+                      question_type: 'true_false',
+                      optionA: 'True',
+                      optionB: 'False',
+                      optionC: '',
+                      optionD: '',
+                      correct_answer: form.correct_answer === 'B' ? 'B' : 'A',
+                    })
+                  }
+                  className={`px-3 min-h-[32px] border-l border-slate-200 dark:border-slate-700 transition-colors ${
+                    form.question_type === 'true_false'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  True / False
+                </button>
+              </div>
+            </div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Question Text
             </label>
@@ -4132,48 +4232,92 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({onNavigate}) => {
               rows={3}
               value={form.question_text}
               onChange={(e) => setForm({...form, question_text: e.target.value})}
-              placeholder="Write the question prompt clearly..."
+              placeholder={
+                form.question_type === 'true_false'
+                  ? 'True or False: Write your statement clearly...'
+                  : 'Write the question prompt clearly...'
+              }
               className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-sm"
             />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {([
-              ['A', 'optionA', true],
-              ['B', 'optionB', true],
-              ['C', 'optionC', false],
-              ['D', 'optionD', false],
-            ] as const).map(([letter, key, req]) => (
-              <div key={letter}>
-                <label className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  <span>Option {letter}</span>
+          {form.question_type === 'true_false' ? (
+            <div className="grid grid-cols-2 gap-3">
+              {(
+                [
+                  ['A', 'True'],
+                  ['B', 'False'],
+                ] as const
+              ).map(([letter, label]) => {
+                const selected = form.correct_answer === letter;
+                return (
                   <button
+                    key={letter}
                     type="button"
-                    onClick={() => setForm({...form, correct_answer: letter})}
-                    className={`text-[11px] font-semibold ${
-                      form.correct_answer === letter
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-slate-400 hover:text-slate-600'
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        optionA: 'True',
+                        optionB: 'False',
+                        optionC: '',
+                        optionD: '',
+                        correct_answer: letter,
+                      })
+                    }
+                    className={`min-h-[46px] px-4 rounded-lg border text-sm font-semibold flex items-center justify-between transition-colors ${
+                      selected
+                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 ring-1 ring-emerald-500/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    {form.correct_answer === letter ? '✓ Correct' : 'Mark correct'}
+                    <span>
+                      <span className="font-mono mr-1.5">{letter}.</span>
+                      {label}
+                    </span>
+                    {selected && <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />}
                   </button>
-                </label>
-                <input
-                  type="text"
-                  required={req}
-                  value={form[key]}
-                  onChange={(e) => setForm({...form, [key]: e.target.value})}
-                  placeholder={`Choice ${letter}`}
-                  className={`w-full min-h-[42px] px-3 rounded-lg border text-sm bg-white dark:bg-slate-950 ${
-                    form.correct_answer === letter
-                      ? 'border-emerald-500 ring-1 ring-emerald-500/30'
-                      : 'border-slate-200 dark:border-slate-800'
-                  }`}
-                />
-              </div>
-            ))}
-          </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {([
+                ['A', 'optionA', true],
+                ['B', 'optionB', true],
+                ['C', 'optionC', false],
+                ['D', 'optionD', false],
+              ] as const).map(([letter, key, req]) => (
+                <div key={letter}>
+                  <label className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    <span>Option {letter}</span>
+                    <button
+                      type="button"
+                      onClick={() => setForm({...form, correct_answer: letter})}
+                      className={`text-[11px] font-semibold ${
+                        form.correct_answer === letter
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-400 hover:text-slate-600'
+                      }`}
+                    >
+                      {form.correct_answer === letter ? '✓ Correct' : 'Mark correct'}
+                    </button>
+                  </label>
+                  <input
+                    type="text"
+                    required={req}
+                    value={form[key]}
+                    onChange={(e) => setForm({...form, [key]: e.target.value})}
+                    placeholder={`Choice ${letter}`}
+                    className={`w-full min-h-[42px] px-3 rounded-lg border text-sm bg-white dark:bg-slate-950 ${
+                      form.correct_answer === letter
+                        ? 'border-emerald-500 ring-1 ring-emerald-500/30'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">

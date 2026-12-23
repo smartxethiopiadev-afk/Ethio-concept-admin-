@@ -8,6 +8,7 @@ export interface ParsedQuestionDraft {
   unit: number;
   stream: string | null;
   category: 'practice' | 'exam' | 'quiz';
+  question_type?: 'multiple_choice' | 'true_false';
   exam_year: number | null;
   question_text: string;
   options: {
@@ -20,6 +21,27 @@ export interface ParsedQuestionDraft {
   explanation: string | null;
   difficulty: 'easy' | 'medium' | 'hard';
   source_file?: string | null;
+}
+
+export function isTrueFalseQuestion(item: {
+  question_type?: string | null;
+  options?: {A?: string; B?: string; C?: string; D?: string};
+}): boolean {
+  const qt = String(item.question_type || '').trim().toLowerCase();
+  if (
+    qt === 'true_false' ||
+    qt === 'true/false' ||
+    qt === 'true-false' ||
+    qt === 'boolean' ||
+    qt === 'tf'
+  ) {
+    return true;
+  }
+  const a = String(item.options?.A || '').trim().toLowerCase();
+  const b = String(item.options?.B || '').trim().toLowerCase();
+  const c = String(item.options?.C || '').trim();
+  const d = String(item.options?.D || '').trim();
+  return !c && !d && ((a === 'true' && b === 'false') || (a === 'false' && b === 'true'));
 }
 
 export interface ParsedFileEntry {
@@ -133,6 +155,7 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
     unit: 1,
     stream: 'General',
     category: 'practice',
+    question_type: 'multiple_choice',
     exam_year: null,
     question_text:
       'Which organelle is primarily responsible for ATP synthesis during aerobic cellular respiration?',
@@ -143,11 +166,28 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
     difficulty: 'easy',
   },
   {
+    grade: 10,
+    subject: 'Biology',
+    unit: 1,
+    stream: 'General',
+    category: 'practice',
+    question_type: 'true_false',
+    exam_year: null,
+    question_text:
+      'True or False: Plant cells contain both a cell wall made of cellulose and chloroplasts for photosynthesis.',
+    options: {A: 'True', B: 'False', C: '', D: ''},
+    correct_answer: 'A',
+    explanation:
+      'Plant cells have a rigid cellulose cell wall outside the plasma membrane and chloroplasts that perform photosynthesis.',
+    difficulty: 'easy',
+  },
+  {
     grade: 11,
     subject: 'Mathematics',
     unit: 1,
     stream: 'Natural',
-    category: 'quiz',
+    category: 'practice',
+    question_type: 'multiple_choice',
     exam_year: null,
     question_text: 'If log₂(x − 1) = 3, what is the value of x?',
     options: {A: '7', B: '8', C: '9', D: '10'},
@@ -156,11 +196,28 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
     difficulty: 'easy',
   },
   {
+    grade: 11,
+    subject: 'Physics',
+    unit: 2,
+    stream: 'Natural',
+    category: 'practice',
+    question_type: 'true_false',
+    exam_year: null,
+    question_text:
+      'True or False: An object moving in a circle at constant speed has zero acceleration.',
+    options: {A: 'True', B: 'False', C: '', D: ''},
+    correct_answer: 'B',
+    explanation:
+      'Its velocity direction changes continuously, so it experiences centripetal acceleration directed toward the center.',
+    difficulty: 'medium',
+  },
+  {
     grade: 9,
     subject: 'Information Technology',
     unit: 2,
     stream: 'General',
     category: 'practice',
+    question_type: 'multiple_choice',
     exam_year: null,
     question_text:
       'Which type of memory is volatile and temporarily stores data while a computer is running?',
@@ -170,10 +227,50 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
       'RAM (Random Access Memory) is volatile memory that clears its contents when power is turned off.',
     difficulty: 'easy',
   },
+  {
+    grade: 9,
+    subject: 'Chemistry',
+    unit: 1,
+    stream: 'General',
+    category: 'quiz',
+    question_type: 'true_false',
+    exam_year: null,
+    question_text:
+      'True or False: Atoms of the same element always have the same number of protons.',
+    options: {A: 'True', B: 'False', C: '', D: ''},
+    correct_answer: 'A',
+    explanation:
+      'The atomic number (number of protons) uniquely identifies each chemical element.',
+    difficulty: 'easy',
+  },
 ];
 
+export type SampleJsonMode = 'practice' | 'true_false' | 'exam' | 'pack';
+
+function formatSampleEntry(
+  q: ParsedQuestionDraft,
+  overrides?: {grade?: number; subject?: string; unit?: number},
+  applyOverride = false
+) {
+  const isTf = isTrueFalseQuestion(q);
+  return {
+    grade: applyOverride && overrides?.grade ? overrides.grade : q.grade,
+    subject: applyOverride && overrides?.subject ? overrides.subject : q.subject,
+    unit_number: applyOverride && overrides?.unit ? overrides.unit : q.unit,
+    stream: q.stream || 'General',
+    category: q.category,
+    question_type: isTf ? 'true_false' : 'multiple_choice',
+    exam_year: q.exam_year ?? null,
+    difficulty: q.difficulty,
+    question_text: q.question_text,
+    options: isTf ? {A: 'True', B: 'False', C: '', D: ''} : q.options,
+    correct_answer: q.correct_answer,
+    explanation: q.explanation,
+  };
+}
+
 export function buildSampleJsonText(
-  mode: 'practice' | 'exam' | 'pack' = 'practice',
+  mode: SampleJsonMode = 'practice',
   overrides?: {grade?: number; subject?: string; unit?: number}
 ): string {
   const grade =
@@ -186,25 +283,12 @@ export function buildSampleJsonText(
     normalizeSubjectName(overrides?.subject || '') ||
     (mode === 'exam' ? 'Physics' : 'Biology');
   const unit = overrides?.unit && overrides.unit >= 1 ? overrides.unit : 1;
+  const cleanOverrides = {grade, subject, unit};
 
   if (mode === 'exam') {
-    const sampleItems = ENTRANCE_EXAM_SAMPLES.slice(0, 2).map((q, idx) => ({
-      grade: idx === 0 ? grade : q.grade,
-      subject: idx === 0 ? subject : q.subject,
-      unit_number: idx === 0 ? unit : q.unit,
-      stream: q.stream || 'Natural',
-      category: 'exam',
-      exam_year: q.exam_year || 2016,
-      difficulty: q.difficulty,
-      question_text: q.question_text,
-      options: q.options,
-      correct_answer: q.correct_answer,
-      explanation: q.explanation,
-    }));
-    return JSON.stringify({exam: sampleItems}, null, 2);
-  }
-
-  if (mode === 'pack') {
+    const sampleItems = ENTRANCE_EXAM_SAMPLES.slice(0, 2).map((q, idx) =>
+      formatSampleEntry({...q, category: 'exam'}, cleanOverrides, idx === 0)
+    );
     return JSON.stringify(
       {
         metadata: {
@@ -212,51 +296,109 @@ export function buildSampleJsonText(
           subject,
           unit_number: unit,
           source: 'Ethio Concept Admin',
+          question_types: ['multiple_choice'],
         },
-        practice: PRACTICE_QUIZ_SAMPLES.slice(0, 2).map((q, idx) => ({
-          grade: idx === 0 ? grade : q.grade,
-          subject: idx === 0 ? subject : q.subject,
-          unit_number: idx === 0 ? unit : q.unit,
-          stream: q.stream || 'General',
-          category: 'practice',
-          difficulty: q.difficulty,
-          question_text: q.question_text,
-          options: q.options,
-          correct_answer: q.correct_answer,
-          explanation: q.explanation,
-        })),
-        exam: ENTRANCE_EXAM_SAMPLES.slice(0, 1).map((q) => ({
-          grade: 12,
-          subject,
-          unit_number: unit,
-          stream: q.stream || 'Natural',
-          category: 'exam',
-          exam_year: 2016,
-          difficulty: q.difficulty,
-          question_text: q.question_text,
-          options: q.options,
-          correct_answer: q.correct_answer,
-          explanation: q.explanation,
-        })),
+        exam: sampleItems,
       },
       null,
       2
     );
   }
 
-  const practiceItems = PRACTICE_QUIZ_SAMPLES.slice(0, 2).map((q, idx) => ({
-    grade: idx === 0 ? grade : q.grade,
-    subject: idx === 0 ? subject : q.subject,
-    unit_number: idx === 0 ? unit : q.unit,
-    stream: q.stream || 'General',
-    category: 'practice',
-    difficulty: q.difficulty,
-    question_text: q.question_text,
-    options: q.options,
-    correct_answer: q.correct_answer,
-    explanation: q.explanation,
+  if (mode === 'true_false') {
+    const tfItems = PRACTICE_QUIZ_SAMPLES.filter((q) => isTrueFalseQuestion(q)).map(
+      (q, idx) => formatSampleEntry({...q, category: 'practice'}, cleanOverrides, idx === 0)
+    );
+    return JSON.stringify(
+      {
+        metadata: {
+          grade,
+          subject,
+          unit_number: unit,
+          source: 'Ethio Concept Admin',
+          question_types: ['true_false'],
+          total: tfItems.length,
+        },
+        practice: tfItems,
+      },
+      null,
+      2
+    );
+  }
+
+  if (mode === 'pack') {
+    const practiceMcq = PRACTICE_QUIZ_SAMPLES.find((q) => !isTrueFalseQuestion(q))!;
+    const practiceTf = PRACTICE_QUIZ_SAMPLES.find((q) => isTrueFalseQuestion(q))!;
+    return JSON.stringify(
+      {
+        metadata: {
+          grade,
+          subject,
+          unit_number: unit,
+          source: 'Ethio Concept Admin',
+          question_types: ['multiple_choice', 'true_false'],
+        },
+        practice: [
+          formatSampleEntry(practiceMcq, cleanOverrides, true),
+          formatSampleEntry(practiceTf, cleanOverrides, true),
+        ],
+        exam: ENTRANCE_EXAM_SAMPLES.slice(0, 1).map((q) =>
+          formatSampleEntry({...q, category: 'exam', grade: 12, exam_year: 2016}, cleanOverrides, true)
+        ),
+      },
+      null,
+      2
+    );
+  }
+
+  // Default 'practice' mode: includes BOTH Multiple Choice and True/False items
+  const practiceMcq = PRACTICE_QUIZ_SAMPLES.filter((q) => !isTrueFalseQuestion(q)).slice(0, 2);
+  const practiceTf = PRACTICE_QUIZ_SAMPLES.filter((q) => isTrueFalseQuestion(q)).slice(0, 2);
+  const mixed = [
+    formatSampleEntry(practiceMcq[0], cleanOverrides, true),
+    formatSampleEntry(practiceTf[0], cleanOverrides, true),
+    ...(practiceMcq[1] ? [formatSampleEntry(practiceMcq[1], cleanOverrides, false)] : []),
+    ...(practiceTf[1] ? [formatSampleEntry(practiceTf[1], cleanOverrides, false)] : []),
+  ];
+  return JSON.stringify(
+    {
+      metadata: {
+        grade,
+        subject,
+        unit_number: unit,
+        source: 'Ethio Concept Admin',
+        question_types: ['multiple_choice', 'true_false'],
+        total: mixed.length,
+        multiple_choice_count: mixed.filter((q) => q.question_type === 'multiple_choice').length,
+        true_false_count: mixed.filter((q) => q.question_type === 'true_false').length,
+      },
+      practice: mixed,
+    },
+    null,
+    2
+  );
+}
+
+export function buildPracticeSampleItems(overrides?: {
+  grade?: number;
+  subject?: string;
+  unit?: number;
+}): ParsedQuestionDraft[] {
+  return PRACTICE_QUIZ_SAMPLES.map((q, idx) => ({
+    ...q,
+    grade:
+      idx < 2 && overrides?.grade && [9, 10, 11, 12].includes(overrides.grade)
+        ? overrides.grade
+        : q.grade,
+    subject:
+      idx < 2 && overrides?.subject
+        ? normalizeSubjectName(overrides.subject) || q.subject
+        : q.subject,
+    unit:
+      idx < 2 && overrides?.unit && overrides.unit >= 1
+        ? overrides.unit
+        : q.unit,
   }));
-  return JSON.stringify({questions: practiceItems}, null, 2);
 }
 
 function getField(row: Record<string, unknown>, candidates: string[]): unknown {
@@ -360,7 +502,20 @@ function normalizeSingleRow(
     'key',
   ]);
 
-  if (!optA && !optB && String(raw.type || raw.question_type || '').toLowerCase().includes('true')) {
+  const rawTypeHint = String(
+    getField(raw, ['question_type', 'type', 'format', 'kind']) ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  const isTfHint =
+    rawTypeHint === 'true_false' ||
+    rawTypeHint === 'true/false' ||
+    rawTypeHint === 'true-false' ||
+    rawTypeHint === 'boolean' ||
+    rawTypeHint === 'tf' ||
+    rawTypeHint.includes('true');
+
+  if (!optA && !optB && isTfHint) {
     optA = 'True';
     optB = 'False';
   }
@@ -433,6 +588,11 @@ function normalizeSingleRow(
   const explanationRaw = getField(raw, ['explanation', 'solution', 'rationale', 'note']);
   const explanation = explanationRaw ? String(explanationRaw).trim() : null;
 
+  const questionType: 'multiple_choice' | 'true_false' =
+    isTfHint || isTrueFalseQuestion({options: {A: optA, B: optB, C: optC, D: optD}})
+      ? 'true_false'
+      : 'multiple_choice';
+
   return {
     item: {
       grade,
@@ -440,6 +600,7 @@ function normalizeSingleRow(
       unit,
       stream,
       category,
+      question_type: questionType,
       exam_year: examYear,
       question_text: qText,
       options: {A: optA, B: optB, C: optC, D: optD},
@@ -683,6 +844,7 @@ function toFlatRows(items: Array<ParsedQuestionDraft | QuestionItem>) {
     unit: q.unit,
     stream: q.stream || 'General',
     category: q.category,
+    question_type: isTrueFalseQuestion(q) ? 'true_false' : 'multiple_choice',
     exam_year: q.exam_year ?? '',
     difficulty: q.difficulty || 'medium',
     question_text: q.question_text,
@@ -710,20 +872,38 @@ export function downloadQuestionsAsJson(
   items: Array<ParsedQuestionDraft | QuestionItem>,
   filename: string
 ): void {
-  const practice = items.filter((q) => q.category !== 'exam');
-  const exam = items.filter((q) => q.category === 'exam');
-  const payload = {
+  const practice = items
+    .filter((q) => q.category !== 'exam')
+    .map((q) => ({
+      ...q,
+      question_type: isTrueFalseQuestion(q) ? 'true_false' : 'multiple_choice',
+    }));
+  const exam = items
+    .filter((q) => q.category === 'exam')
+    .map((q) => ({
+      ...q,
+      question_type: isTrueFalseQuestion(q) ? 'true_false' : 'multiple_choice',
+    }));
+  const all = [...practice, ...exam];
+  const tfCount = all.filter((q) => q.question_type === 'true_false').length;
+  const mcqCount = all.length - tfCount;
+
+  // Avoid duplicating items across both practice/exam and questions keys so re-uploading never double-imports
+  const payload: Record<string, unknown> = {
     metadata: {
       source: 'Ethio Concept Center Admin',
       exported_at: new Date().toISOString(),
-      total: items.length,
+      total: all.length,
       practice_count: practice.length,
       exam_count: exam.length,
+      multiple_choice_count: mcqCount,
+      true_false_count: tfCount,
     },
-    practice,
-    exam,
-    questions: items,
   };
+  if (practice.length > 0) payload.practice = practice;
+  if (exam.length > 0) payload.exam = exam;
+  if (practice.length === 0 && exam.length === 0) payload.questions = [];
+
   triggerDownload(
     new Blob([JSON.stringify(payload, null, 2)], {type: 'application/json'}),
     filename

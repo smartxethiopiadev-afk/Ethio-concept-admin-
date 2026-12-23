@@ -4489,7 +4489,14 @@ export function createApiApp() {
       D = String(raw.option_d ?? raw.optionD ?? raw.choice_d ?? raw.d ?? '').trim();
     }
     const qType = String(raw.question_type ?? raw.type ?? '').trim().toLowerCase();
-    if (!A && !B && (qType === 'true_false' || qType === 'boolean' || qType === 'tf')) {
+    const isTfType =
+      qType === 'true_false' ||
+      qType === 'true/false' ||
+      qType === 'true-false' ||
+      qType === 'boolean' ||
+      qType === 'tf' ||
+      qType.includes('true');
+    if (!A && !B && isTfType) {
       A = 'True';
       B = 'False';
     }
@@ -4629,6 +4636,21 @@ export function createApiApp() {
         ? raw.source_file.trim()
         : fallbackSource || null;
 
+    const rawQType = String(raw.question_type ?? raw.type ?? '').trim().toLowerCase();
+    const isTrueFalse =
+      rawQType === 'true_false' ||
+      rawQType === 'true/false' ||
+      rawQType === 'true-false' ||
+      rawQType === 'boolean' ||
+      rawQType === 'tf' ||
+      (!options.C &&
+        !options.D &&
+        ((options.A.toLowerCase() === 'true' && options.B.toLowerCase() === 'false') ||
+          (options.A.toLowerCase() === 'false' && options.B.toLowerCase() === 'true')));
+    const questionType: 'multiple_choice' | 'true_false' = isTrueFalse
+      ? 'true_false'
+      : 'multiple_choice';
+
     return {
       item: {
         grade,
@@ -4636,6 +4658,7 @@ export function createApiApp() {
         unit,
         stream,
         category,
+        question_type: questionType,
         exam_year: examYear,
         question_text: questionText,
         options,

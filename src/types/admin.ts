@@ -286,6 +286,7 @@ export interface QuestionItem {
   unit: number;
   stream: string | null;
   category: 'practice' | 'exam' | 'quiz' | string;
+  question_type?: 'multiple_choice' | 'true_false' | string;
   exam_year: number | null;
   question_text: string;
   options: {
