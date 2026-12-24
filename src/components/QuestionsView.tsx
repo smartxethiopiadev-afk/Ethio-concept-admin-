@@ -64,6 +64,7 @@ interface LinkFormState {
   subject: string;
   customSubject: string;
   unit_number: number;
+  unit_numbers: number[];
   part_number: number;
   order_index: number;
   examYear: string;
@@ -190,6 +191,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     subject: 'Physics',
     customSubject: '',
     unit_number: 1,
+    unit_numbers: [1],
     part_number: 1,
     order_index: 1,
     examYear: '',
@@ -198,6 +200,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     description: '',
     is_active: true,
   });
+  const [unitRangeInput, setUnitRangeInput] = useState('');
   const [titleManuallyEdited, setTitleManuallyEdited] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -449,6 +452,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         subject,
         customSubject: '',
         unit_number: unitNumber,
+        unit_numbers: [unitNumber],
         part_number: 1,
         order_index: 1,
         examYear: '',
@@ -457,6 +461,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         description: '',
         is_active: true,
       });
+      setUnitRangeInput('');
       setTitleManuallyEdited(Boolean(preset?.title));
       setFormError(null);
       setFormCheckResult(null);
@@ -482,6 +487,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     );
     const yearMatch = item.title.match(/\b(20\d{2})\b/);
 
+    const editUnit = Math.max(1, item.unit_number || item.unit || 1);
     setForm({
       id: item.id,
       content_type: contentType,
@@ -489,7 +495,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
       stream: item.stream || DEFAULT_STREAM_FOR_SUBJECT(item.subject, item.grade),
       subject: isKnown && matchedSubject ? matchedSubject : '__custom__',
       customSubject: isKnown ? '' : item.subject,
-      unit_number: Math.max(1, item.unit_number || item.unit || 1),
+      unit_number: editUnit,
+      unit_numbers: [editUnit],
       part_number: Math.max(1, item.part_number || 1),
       order_index: Math.max(1, item.order_index || 1),
       examYear: contentType === 'entrance_json' && yearMatch ? yearMatch[1] : '',
@@ -498,6 +505,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
       description: item.description || '',
       is_active: item.is_active !== false,
     });
+    setUnitRangeInput('');
     setTitleManuallyEdited(true);
     setFormError(null);
     setFormCheckResult(null);
@@ -516,8 +524,10 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               next.subject = avail[0];
             }
             const maxUnits = getCurriculumUnits(next.subject, value).length;
-            if (maxUnits > 0 && next.unit_number > maxUnits) {
-              next.unit_number = 1;
+            if (maxUnits > 0) {
+              const filtered = next.unit_numbers.filter((u) => u >= 1 && u <= maxUnits);
+              next.unit_numbers = filtered.length > 0 ? filtered : [1];
+              next.unit_number = next.unit_numbers[0];
             }
           }
           const activeSubj = next.subject === '__custom__' ? next.customSubject : next.subject;
@@ -527,8 +537,10 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
           next.stream = DEFAULT_STREAM_FOR_SUBJECT(value, next.grade);
           if (next.content_type === 'question_json') {
             const maxUnits = getCurriculumUnits(value, next.grade).length;
-            if (maxUnits > 0 && next.unit_number > maxUnits) {
-              next.unit_number = 1;
+            if (maxUnits > 0) {
+              const filtered = next.unit_numbers.filter((u) => u >= 1 && u <= maxUnits);
+              next.unit_numbers = filtered.length > 0 ? filtered : [1];
+              next.unit_number = next.unit_numbers[0];
             }
           }
         }
@@ -539,6 +551,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
           }
           const activeSubj = next.subject === '__custom__' ? next.customSubject : next.subject;
           next.stream = DEFAULT_STREAM_FOR_SUBJECT(activeSubj, next.grade);
+        }
+        if (field === 'unit_numbers' && Array.isArray(value)) {
+          const sorted = Array.from(
+            new Set(value.map((n) => Math.max(1, Math.min(99, Math.round(Number(n) || 1)))))
+          ).sort((a, b) => a - b);
+          next.unit_numbers = sorted;
+          next.unit_number = sorted[0] || 1;
         }
         if (!titleManuallyEdited && field !== 'title') {
           const activeSubj =
@@ -557,6 +576,64 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     },
     [titleManuallyEdited]
   );
+
+  const toggleFormUnit = useCallback(
+    (unitNum: number) => {
+      setForm((prev) => {
+        const exists = prev.unit_numbers.includes(unitNum);
+        const nextList = exists
+          ? prev.unit_numbers.filter((u) => u !== unitNum)
+          : [...prev.unit_numbers, unitNum];
+        const sorted = Array.from(new Set(nextList)).sort((a, b) => a - b);
+        const nextPrimary = sorted[0] || unitNum;
+        const next: LinkFormState = {
+          ...prev,
+          unit_numbers: sorted,
+          unit_number: nextPrimary,
+        };
+        if (!titleManuallyEdited && sorted.length > 0) {
+          const activeSubj =
+            next.subject === '__custom__' ? next.customSubject : next.subject;
+          next.title = buildAutoTitle(
+            next.content_type,
+            next.grade,
+            activeSubj,
+            nextPrimary,
+            next.part_number,
+            next.examYear
+          );
+        }
+        return next;
+      });
+    },
+    [titleManuallyEdited]
+  );
+
+  const handleApplyUnitRange = useCallback(() => {
+    const raw = unitRangeInput.trim();
+    if (!raw) return;
+    const picked = new Set<number>(form.unit_numbers);
+    for (const token of raw.split(/[,\s;]+/)) {
+      const rangeMatch = token.match(/^(\d{1,2})\s*[-–]\s*(\d{1,2})$/);
+      if (rangeMatch) {
+        const a = Number(rangeMatch[1]);
+        const b = Number(rangeMatch[2]);
+        const lo = Math.max(1, Math.min(a, b));
+        const hi = Math.min(99, Math.max(a, b));
+        for (let x = lo; x <= hi; x++) picked.add(x);
+      } else if (/^\d{1,2}$/.test(token)) {
+        const n = Number(token);
+        if (n >= 1 && n <= 99) picked.add(n);
+      }
+    }
+    if (picked.size === 0) {
+      setFormError('Enter unit numbers like "1, 2, 3" or "1-5".');
+      return;
+    }
+    setFormError(null);
+    updateFormField('unit_numbers', Array.from(picked).sort((a, b) => a - b));
+    setUnitRangeInput('');
+  }, [unitRangeInput, form.unit_numbers, updateFormField]);
 
   const handleCheckFormLink = async () => {
     const cleanUrl = form.questions_url.trim();
@@ -604,7 +681,16 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
       setFormError('Enter a valid https:// JSON link.');
       return;
     }
-    const unitNum = Math.max(1, Math.round(Number(form.unit_number) || 1));
+    const unitList = Array.from(
+      new Set(
+        form.unit_numbers.filter((u) => Number.isFinite(u) && u >= 1 && u <= 99)
+      )
+    ).sort((a, b) => a - b);
+    if (unitList.length === 0) {
+      setFormError('Select at least one unit.');
+      return;
+    }
+    const unitNum = unitList[0];
     const partNum = Math.max(1, Math.round(Number(form.part_number) || 1));
     const orderIdx = Math.max(1, Math.round(Number(form.order_index) || 1));
     const finalTitle =
@@ -621,7 +707,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     setSaving(true);
     setFormError(null);
     try {
-      const payload = {
+      const basePayload = {
         content_type: form.content_type,
         grade: form.grade,
         stream: form.stream || 'General',
@@ -629,40 +715,82 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         unit_number: unitNum,
         part_number: partNum,
         order_index: orderIdx,
-        title: finalTitle,
+        title: titleManuallyEdited ? form.title.trim() : '',
         questions_url: cleanUrl,
         description: form.description.trim() || null,
         is_active: form.is_active,
       };
 
+      const sortLinks = (arr: LearningContent[]) =>
+        arr.sort(
+          (a, b) =>
+            a.grade - b.grade ||
+            a.subject.localeCompare(b.subject) ||
+            a.unit_number - b.unit_number ||
+            a.part_number - b.part_number
+        );
+
       if (form.id) {
         const res = await apiRequest<{ok: boolean; item: LearningContent}>(
           `/api/question-links/${encodeURIComponent(form.id)}`,
-          {method: 'PATCH', body: JSON.stringify(payload)}
+          {method: 'PATCH', body: JSON.stringify({...basePayload, title: finalTitle})}
         );
+        let addedExtras: LearningContent[] = [];
+        const extraUnits = unitList.slice(1);
+        if (extraUnits.length > 0) {
+          const addRes = await apiRequest<{
+            ok: boolean;
+            count?: number;
+            item: LearningContent;
+            items?: LearningContent[];
+          }>('/api/question-links', {
+            method: 'POST',
+            body: JSON.stringify({
+              ...basePayload,
+              unit_numbers: extraUnits,
+              title: titleManuallyEdited ? finalTitle : '',
+            }),
+          });
+          addedExtras = addRes.items?.length ? addRes.items : [addRes.item];
+        }
         setItems((prev) => {
-          const next = prev.map((it) => (it.id === form.id ? res.item : it));
+          const next = sortLinks([
+            ...addedExtras,
+            ...prev.map((it) => (it.id === form.id ? res.item : it)),
+          ]);
           if (linksCache) linksCache = {...linksCache, items: next, savedAt: Date.now()};
           return next;
         });
-        showNotice('Updated link in Supabase.');
+        showNotice(
+          addedExtras.length > 0
+            ? `Updated Unit ${unitNum} and added ${addedExtras.length} extra unit link(s).`
+            : 'Updated link in Supabase.'
+        );
       } else {
-        const res = await apiRequest<{ok: boolean; item: LearningContent}>(
-          '/api/question-links',
-          {method: 'POST', body: JSON.stringify(payload)}
-        );
+        const res = await apiRequest<{
+          ok: boolean;
+          count?: number;
+          item: LearningContent;
+          items?: LearningContent[];
+        }>('/api/question-links', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...basePayload,
+            unit_numbers: unitList,
+            title: unitList.length > 1 && !titleManuallyEdited ? '' : finalTitle,
+          }),
+        });
+        const created = res.items?.length ? res.items : [res.item];
         setItems((prev) => {
-          const next = [res.item, ...prev].sort(
-            (a, b) =>
-              a.grade - b.grade ||
-              a.subject.localeCompare(b.subject) ||
-              a.unit_number - b.unit_number ||
-              a.part_number - b.part_number
-          );
+          const next = sortLinks([...created, ...prev]);
           if (linksCache) linksCache = {...linksCache, items: next, savedAt: Date.now()};
           return next;
         });
-        showNotice('Added link to Supabase.');
+        showNotice(
+          created.length > 1
+            ? `Added ${created.length} unit links (${unitList.map((u) => `U${u}`).join(', ')}) to Supabase.`
+            : 'Added link to Supabase.'
+        );
       }
       setModalOpen(false);
     } catch (err) {
@@ -1844,6 +1972,31 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     <div className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2">
                       Sample: {formCheckResult.sample[0]?.question_text}
                     </div>
+                    {formCheckResult.detectedUnits &&
+                      formCheckResult.detectedUnits.length > 0 && (
+                        <div className="flex items-center justify-between gap-2 pt-1 flex-wrap border-t border-emerald-200/70 dark:border-emerald-800/50">
+                          <span className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                            Detected units:{' '}
+                            <strong>
+                              {formCheckResult.detectedUnits
+                                .map((u) => `U${u}`)
+                                .join(', ')}
+                            </strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateFormField(
+                                'unit_numbers',
+                                formCheckResult.detectedUnits || [1]
+                              )
+                            }
+                            className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 underline hover:opacity-80 cursor-pointer"
+                          >
+                            Select detected units
+                          </button>
+                        </div>
+                      )}
                   </div>
                 )}
               </div>
@@ -1918,50 +2071,162 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                 </div>
               )}
 
-              {/* Unit, Part, Order / Exam Year */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="col-span-2 space-y-1">
-                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    {form.content_type === 'entrance_json'
-                      ? 'Unit / Section Number'
-                      : 'Curriculum Unit'}
-                  </label>
-                  {form.content_type === 'question_json' && formUnits.length > 0 ? (
-                    <select
-                      value={form.unit_number}
-                      onChange={(e) =>
-                        updateFormField('unit_number', Number(e.target.value))
-                      }
-                      className="w-full h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm text-slate-900 dark:text-slate-100"
-                    >
-                      {formUnits.map((u) => (
-                        <option key={u.id} value={u.unitNumber}>
-                          {u.enUnit}
-                        </option>
-                      ))}
-                      {!formUnits.some((u) => u.unitNumber === form.unit_number) && (
-                        <option value={form.unit_number}>
-                          Unit {form.unit_number}
-                        </option>
-                      )}
-                    </select>
-                  ) : (
-                    <input
-                      type="number"
-                      min={1}
-                      max={99}
-                      value={form.unit_number}
-                      onChange={(e) =>
-                        updateFormField(
-                          'unit_number',
-                          Math.max(1, Number(e.target.value) || 1)
-                        )
-                      }
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100"
-                    />
-                  )}
-                </div>
+              {/* Multiple Units Picker */}
+              {(() => {
+                const availableUnitNums =
+                  form.content_type === 'question_json' && formUnits.length > 0
+                    ? Array.from(
+                        new Set([
+                          ...formUnits.map((u) => u.unitNumber),
+                          ...form.unit_numbers,
+                        ])
+                      ).sort((a, b) => a - b)
+                    : Array.from(
+                        new Set([
+                          1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                          ...form.unit_numbers,
+                        ])
+                      ).sort((a, b) => a - b);
 
+                return (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <label className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        {form.content_type === 'entrance_json'
+                          ? 'Units / Sections (multiple allowed)'
+                          : 'Curriculum Units (select one or multiple)'}
+                      </label>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateFormField(
+                              'unit_numbers',
+                              form.content_type === 'question_json' &&
+                                formUnits.length > 0
+                                ? formUnits.map((u) => u.unitNumber)
+                                : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                            )
+                          }
+                          className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          Select All
+                        </button>
+                        <span className="text-slate-300 dark:text-slate-700">|</span>
+                        <button
+                          type="button"
+                          onClick={() => updateFormField('unit_numbers', [])}
+                          className="font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {availableUnitNums.map((uNum) => {
+                        const selected = form.unit_numbers.includes(uNum);
+                        const def = formUnits.find((u) => u.unitNumber === uNum);
+                        return (
+                          <button
+                            key={uNum}
+                            type="button"
+                            onClick={() => toggleFormUnit(uNum)}
+                            title={def ? def.enUnit : `Unit ${uNum}`}
+                            className={`inline-flex items-center gap-1 min-w-[46px] justify-center px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-400'
+                            }`}
+                          >
+                            {selected && <Check className="w-3 h-3 shrink-0" />}
+                            <span>U{uNum}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Optional quick unit range / custom unit numbers */}
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={unitRangeInput}
+                        onChange={(e) => setUnitRangeInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleApplyUnitRange();
+                          }
+                        }}
+                        placeholder="Add custom/range: e.g. 1, 3, 5 or 1-8"
+                        className="flex-1 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleApplyUnitRange}
+                        className="h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+                      >
+                        Add
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      {form.unit_numbers.length === 0 ? (
+                        <span className="text-rose-600 dark:text-rose-400 font-medium">
+                          Select at least one unit.
+                        </span>
+                      ) : form.id ? (
+                        form.unit_numbers.length === 1 ? (
+                          <span>
+                            Updates this link to{' '}
+                            <strong>Unit {form.unit_numbers[0]}</strong>
+                            {(() => {
+                              const def = formUnits.find(
+                                (u) => u.unitNumber === form.unit_numbers[0]
+                              );
+                              return def ? ` (${def.enUnit.replace(/^Unit \d+:\s*/i, '')})` : '';
+                            })()}
+                            .
+                          </span>
+                        ) : (
+                          <span>
+                            Updates this link as{' '}
+                            <strong>Unit {form.unit_numbers[0]}</strong> and creates{' '}
+                            <strong>{form.unit_numbers.length - 1}</strong> extra link(s) for{' '}
+                            {form.unit_numbers
+                              .slice(1)
+                              .map((u) => `U${u}`)
+                              .join(', ')}
+                            .
+                          </span>
+                        )
+                      ) : form.unit_numbers.length === 1 ? (
+                        <span>
+                          Selected: <strong>Unit {form.unit_numbers[0]}</strong>
+                          {(() => {
+                            const def = formUnits.find(
+                              (u) => u.unitNumber === form.unit_numbers[0]
+                            );
+                            return def ? ` — ${def.enUnit.replace(/^Unit \d+:\s*/i, '')}` : '';
+                          })()}
+                        </span>
+                      ) : (
+                        <span>
+                          Selected{' '}
+                          <strong className="text-emerald-700 dark:text-emerald-400">
+                            {form.unit_numbers.length} units
+                          </strong>
+                          : {form.unit_numbers.map((u) => `U${u}`).join(', ')} — saves{' '}
+                          {form.unit_numbers.length} links in Supabase at once.
+                        </span>
+                      )}
+                    </p>
+                  </div>
+                );
+              })()}
+
+              {/* Exam Year / Order & Part */}
+              <div className="grid grid-cols-2 gap-3">
                 {form.content_type === 'entrance_json' ? (
                   <div className="space-y-1">
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -2071,11 +2336,19 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || form.unit_numbers.length === 0}
                   className="inline-flex items-center gap-1.5 h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs sm:text-sm font-semibold text-white disabled:opacity-60 cursor-pointer"
                 >
                   {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-                  <span>{form.id ? 'Save Changes' : 'Save to Supabase'}</span>
+                  <span>
+                    {form.id
+                      ? form.unit_numbers.length > 1
+                        ? `Save & Add ${form.unit_numbers.length - 1} Extra`
+                        : 'Save Changes'
+                      : form.unit_numbers.length > 1
+                        ? `Save ${form.unit_numbers.length} Unit Links`
+                        : 'Save to Supabase'}
+                  </span>
                 </button>
               </div>
             </form>

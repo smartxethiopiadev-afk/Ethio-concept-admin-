@@ -486,6 +486,7 @@ export interface QuestionLinkCheckResponse {
   practice: number;
   exam: number;
   description: string;
+  detectedUnits?: number[];
   types: {
     mcq: number;
     trueFalse: number;

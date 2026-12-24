@@ -7703,12 +7703,42 @@ export function createApiApp() {
         body.content_type === 'entrance_json' ? 'entrance_json' : 'question_json';
       const grade = Number(body.grade);
       const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
-      const unitNumber = Number(body.unit_number ?? body.unit ?? 1);
       const partNumber = Number(body.part_number ?? 1);
+      const safePart =
+        Number.isFinite(partNumber) && partNumber >= 1 ? Math.round(partNumber) : 1;
       const orderIndex = Number(body.order_index ?? 1);
+      const safeOrder =
+        Number.isFinite(orderIndex) && orderIndex >= 1 ? Math.round(orderIndex) : 1;
       const title = typeof body.title === 'string' ? body.title.trim() : '';
       const rawUrl = String(body.questions_url ?? body.file_url ?? '').trim();
       const safeUrl = isSafeExternalJsonUrl(rawUrl);
+
+      // Parse single unit_number OR multiple unit_numbers (array or comma/range string)
+      const parsedUnits = new Set<number>();
+      const pushUnit = (val: unknown) => {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 1 && n <= 99) parsedUnits.add(Math.round(n));
+      };
+      if (Array.isArray(body.unit_numbers)) {
+        for (const u of body.unit_numbers) pushUnit(u);
+      } else if (typeof body.unit_numbers === 'string' && body.unit_numbers.trim()) {
+        for (const token of body.unit_numbers.split(/[,\s;]+/)) {
+          const rangeMatch = token.match(/^(\d{1,2})\s*[-–]\s*(\d{1,2})$/);
+          if (rangeMatch) {
+            const start = Number(rangeMatch[1]);
+            const end = Number(rangeMatch[2]);
+            const lo = Math.max(1, Math.min(start, end));
+            const hi = Math.min(99, Math.max(start, end));
+            for (let x = lo; x <= hi; x++) parsedUnits.add(x);
+          } else if (/^\d{1,2}$/.test(token)) {
+            pushUnit(token);
+          }
+        }
+      }
+      if (parsedUnits.size === 0) {
+        pushUnit(body.unit_number ?? body.unit ?? 1);
+      }
+      const unitList = Array.from(parsedUnits).sort((a, b) => a - b);
 
       if (![9, 10, 11, 12].includes(grade)) {
         res.status(400).json({error: 'Select a valid grade (9, 10, 11, or 12).'});
@@ -7718,24 +7748,18 @@ export function createApiApp() {
         res.status(400).json({error: 'Select a subject.'});
         return;
       }
-      if (!Number.isFinite(unitNumber) || unitNumber < 1) {
-        res.status(400).json({error: 'Enter a valid unit number (1 or higher).'});
+      if (unitList.length === 0) {
+        res.status(400).json({error: 'Select at least one valid unit number (1 or higher).'});
+        return;
+      }
+      if (unitList.length > 30) {
+        res.status(400).json({error: 'Maximum 30 units can be added at once.'});
         return;
       }
       if (!safeUrl) {
         res.status(400).json({error: 'Enter a valid https:// JSON URL.'});
         return;
       }
-
-      const finalTitle =
-        title ||
-        (contentType === 'entrance_json'
-          ? `Grade ${grade} ${subject} Entrance Exam${
-              partNumber > 1 ? ` Part ${partNumber}` : ''
-            }`
-          : `Grade ${grade} ${subject} Unit ${Math.round(unitNumber)}${
-              partNumber > 1 ? ` Part ${Math.round(partNumber)}` : ''
-            } Questions`);
 
       const nowIso = new Date().toISOString();
       const stream =
@@ -7746,16 +7770,35 @@ export function createApiApp() {
         typeof body.description === 'string' && body.description.trim()
           ? body.description.trim()
           : null;
+      const isActive = typeof body.is_active === 'boolean' ? body.is_active : true;
 
-      const rowData: Record<string, unknown> = {
+      const buildTitleForUnit = (uNum: number): string => {
+        if (!title) {
+          return contentType === 'entrance_json'
+            ? `Grade ${grade} ${subject} Entrance Exam${
+                unitList.length > 1 ? ` Unit ${uNum}` : ''
+              }${safePart > 1 ? ` Part ${safePart}` : ''}`
+            : `Grade ${grade} ${subject} Unit ${uNum}${
+                safePart > 1 ? ` Part ${safePart}` : ''
+              } Questions`;
+        }
+        if (unitList.length === 1) return title;
+        if (/\bunit\s*\d+\b/i.test(title)) {
+          return title.replace(/\bunit\s*\d+\b/i, `Unit ${uNum}`);
+        }
+        return `${title} (Unit ${uNum})`;
+      };
+
+      const rowsToInsert: Array<Record<string, unknown>> = unitList.map((uNum) => ({
         content_type: contentType,
-        video_type: null,
+        // `learning_contents.video_type` has a NOT NULL constraint in Supabase
+        video_type: 'curriculum',
         grade,
         stream,
         subject,
-        unit_number: Math.round(unitNumber),
-        part_number: Number.isFinite(partNumber) && partNumber >= 1 ? Math.round(partNumber) : 1,
-        title: finalTitle,
+        unit_number: uNum,
+        part_number: safePart,
+        title: buildTitleForUnit(uNum),
         description,
         summary: null,
         pdf_url: null,
@@ -7768,34 +7811,46 @@ export function createApiApp() {
         thumbnail_url: null,
         cover_image_url: null,
         duration_text: null,
-        order_index: Number.isFinite(orderIndex) && orderIndex >= 1 ? Math.round(orderIndex) : 1,
-        is_active: typeof body.is_active === 'boolean' ? body.is_active : true,
+        order_index: safeOrder,
+        is_active: isActive,
         updated_at: nowIso,
-      };
+      }));
 
       const supabase = getSupabase();
       if (!supabase) {
-        const newItem = normalizeContentRow({
-          id: `ql-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-          ...rowData,
-          created_at: nowIso,
+        const created = rowsToInsert.map((row, idx) =>
+          normalizeContentRow({
+            id: `ql-${Date.now()}-${idx}-${Math.floor(Math.random() * 1000)}`,
+            ...row,
+            created_at: nowIso,
+          })
+        );
+        sampleStore.contents.unshift(...created);
+        res.status(201).json({
+          ok: true,
+          demoMode: true,
+          count: created.length,
+          item: created[0],
+          items: created,
         });
-        sampleStore.contents.unshift(newItem);
-        res.status(201).json({ok: true, demoMode: true, item: newItem});
         return;
       }
 
       try {
         const {data, error} = await supabase
           .from('learning_contents')
-          .insert(rowData)
-          .select()
-          .single();
+          .insert(rowsToInsert)
+          .select();
         if (error) throw error;
         invalidateQuestionDataCaches();
+        const saved = (data || []).map((r) =>
+          normalizeContentRow(r as Record<string, unknown>)
+        );
         res.status(201).json({
           ok: true,
-          item: normalizeContentRow(data as Record<string, unknown>),
+          count: saved.length,
+          item: saved[0],
+          items: saved,
         });
       } catch (err) {
         res.status(502).json({
@@ -8019,11 +8074,16 @@ export function createApiApp() {
         let mcq = 0;
         let trueFalse = 0;
         let fillBlank = 0;
+        const unitSet = new Set<number>();
         for (const it of extracted.items) {
           if (it.question_type === 'true_false') trueFalse += 1;
           else if (it.question_type === 'fill_blank') fillBlank += 1;
           else mcq += 1;
+          if (Number.isFinite(it.unit) && it.unit >= 1 && it.unit <= 99) {
+            unitSet.add(Math.round(it.unit));
+          }
         }
+        const detectedUnits = Array.from(unitSet).sort((a, b) => a - b);
 
         res.json({
           ok: true,
@@ -8036,6 +8096,7 @@ export function createApiApp() {
             extracted.practice,
             extracted.exam
           ),
+          detectedUnits,
           types: {
             mcq,
             trueFalse,
