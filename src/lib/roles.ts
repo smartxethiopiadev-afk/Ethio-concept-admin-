@@ -5,7 +5,7 @@ export const ALL_ADMIN_MODULES: Array<{id: AdminTab; label: string; desc: string
   {id: 'analytics', label: 'Analytics', desc: 'Revenue, student & exam charts'},
   {id: 'payments', label: 'Payments', desc: 'Verify, approve & reject receipts'},
   {id: 'students', label: 'Students', desc: 'Accounts, device locks & promo grants'},
-  {id: 'questions', label: 'Question Bank', desc: 'Add, edit, import CSV/Excel/JSON & sync Hugging Face'},
+  {id: 'questions', label: 'Question Links', desc: 'Add & edit Supabase question & entrance JSON links by grade, subject & unit'},
   {id: 'contents', label: 'Content Health', desc: 'PDF notes, question JSONs & videos'},
   {id: 'leaderboard', label: 'G12 Leaderboard', desc: 'National exam mock scores'},
   {id: 'feedback', label: 'Feedback', desc: 'Question error & bug reports'},

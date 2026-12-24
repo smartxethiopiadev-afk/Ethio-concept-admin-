@@ -85,7 +85,7 @@ const NAV_ITEMS: Array<{
   },
   {
     id: 'questions',
-    label: 'Question Bank',
+    label: 'Question Links',
     shortLabel: 'Questions',
     group: 'Curriculum',
     icon: FileQuestion,

@@ -4843,6 +4843,20 @@ export function createApiApp() {
     hfJsonCache.delete(normalizeDirectJsonUrl(clean));
   };
 
+  const setHfJsonCacheEntry = (url: string, items: QuestionPayload[]) => {
+    const clean = url.trim();
+    if (!clean) return;
+    const entry = {fetchedAt: Date.now(), items};
+    hfJsonCache.set(clean, entry);
+    const normalized = normalizeDirectJsonUrl(clean);
+    if (normalized && normalized !== clean) {
+      hfJsonCache.set(normalized, entry);
+    }
+    // Clear only index/overview caches so unrelated HF packs stay warm in memory
+    questionPackRowsCache = null;
+    hfOverviewCache = null;
+  };
+
   const sanitizeHfJsonPath = (rawPath: string): string =>
     rawPath
       .replace(/^\/+/, '')
@@ -5084,6 +5098,170 @@ export function createApiApp() {
     });
   };
 
+  const serializeQuestionPackPayload = (items: QuestionPayload[]) => {
+    const practice = items.filter((q) => q.category !== 'exam');
+    const exam = items.filter((q) => q.category === 'exam');
+    // Omit duplicate top-level `questions` array and minify JSON (~60-65% smaller upload)
+    const payload = {
+      metadata: {
+        source: 'Ethio Concept Admin',
+        updated_at: new Date().toISOString(),
+        total: items.length,
+        practice_count: practice.length,
+        exam_count: exam.length,
+      },
+      practice,
+      exam,
+    };
+    return {
+      jsonContent: JSON.stringify(payload),
+      total: items.length,
+      practice: practice.length,
+      exam: exam.length,
+    };
+  };
+
+  const commitMultipleQuestionPacksToHf = async (
+    repo: string,
+    entries: Array<{cleanPath: string; items: QuestionPayload[]}>,
+    hfToken: string,
+    commitSummary?: string
+  ): Promise<{
+    ok: boolean;
+    commitUrl?: string;
+    results: Map<
+      string,
+      {fileUrl: string; total: number; practice: number; exam: number}
+    >;
+    error?: string;
+  }> => {
+    const results = new Map<
+      string,
+      {fileUrl: string; total: number; practice: number; exam: number}
+    >();
+    if (entries.length === 0) {
+      return {ok: true, results};
+    }
+
+    const prepared = entries.map((entry) => {
+      const serialized = serializeQuestionPackPayload(entry.items);
+      const base64 = Buffer.from(serialized.jsonContent, 'utf8').toString('base64');
+      return {
+        cleanPath: entry.cleanPath,
+        items: entry.items,
+        base64,
+        total: serialized.total,
+        practice: serialized.practice,
+        exam: serialized.exam,
+      };
+    });
+
+    // Chunk only when NDJSON payload would exceed ~12 MB so most batches are 1 atomic commit
+    const MAX_CHUNK_BYTES = 12 * 1024 * 1024;
+    const chunks: Array<typeof prepared> = [];
+    let currentChunk: typeof prepared = [];
+    let currentBytes = 0;
+
+    for (const item of prepared) {
+      if (currentChunk.length > 0 && currentBytes + item.base64.length > MAX_CHUNK_BYTES) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+        currentBytes = 0;
+      }
+      currentChunk.push(item);
+      currentBytes += item.base64.length;
+    }
+    if (currentChunk.length > 0) chunks.push(currentChunk);
+
+    let lastCommitUrl = `https://huggingface.co/datasets/${repo}/tree/main`;
+    const totalQuestions = prepared.reduce((acc, p) => acc + p.total, 0);
+
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx];
+      const baseSummary =
+        commitSummary?.trim().slice(0, 120) ||
+        (chunk.length === 1
+          ? `Update ${chunk[0].cleanPath} (${chunk[0].total} questions)`
+          : `Update ${chunk.length} question packs (${totalQuestions} questions)`);
+      const summary =
+        chunks.length > 1
+          ? `${baseSummary} [${cIdx + 1}/${chunks.length}]`
+          : baseSummary;
+
+      const lines = [JSON.stringify({key: 'header', value: {summary}})];
+      for (const file of chunk) {
+        lines.push(
+          JSON.stringify({
+            key: 'file',
+            value: {
+              content: file.base64,
+              path: file.cleanPath,
+              encoding: 'base64',
+            },
+          })
+        );
+      }
+      const ndjson = lines.join('\n');
+
+      let lastErr = '';
+      let committed = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const hfRes = await fetch(
+            `https://huggingface.co/api/datasets/${repo}/commit/main`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${hfToken}`,
+                'Content-Type': 'application/x-ndjson',
+              },
+              body: ndjson,
+              signal: AbortSignal.timeout(60000),
+            }
+          );
+          if (!hfRes.ok) {
+            const errText = await hfRes.text().catch(() => '');
+            lastErr = `Hugging Face commit failed (${hfRes.status}). ${errText.slice(0, 200)}`.trim();
+            if ((hfRes.status === 429 || hfRes.status >= 500) && attempt === 0) {
+              await new Promise((resolve) => setTimeout(resolve, 600));
+              continue;
+            }
+            return {ok: false, results, error: lastErr};
+          }
+          const commitData = (await hfRes.json().catch(() => ({}))) as {
+            commitUrl?: string;
+          };
+          if (commitData.commitUrl) lastCommitUrl = commitData.commitUrl;
+          committed = true;
+          break;
+        } catch (err) {
+          lastErr = formatServerError(err, 'Failed to commit JSON to Hugging Face.');
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            continue;
+          }
+        }
+      }
+
+      if (!committed) {
+        return {ok: false, results, error: lastErr || 'Failed to commit JSON to Hugging Face.'};
+      }
+
+      for (const file of chunk) {
+        const fileUrl = buildHfResolveUrl(repo, file.cleanPath);
+        setHfJsonCacheEntry(fileUrl, file.items);
+        results.set(file.cleanPath, {
+          fileUrl,
+          total: file.total,
+          practice: file.practice,
+          exam: file.exam,
+        });
+      }
+    }
+
+    return {ok: true, commitUrl: lastCommitUrl, results};
+  };
+
   const commitQuestionPackToHf = async (
     repo: string,
     cleanPath: string,
@@ -5099,83 +5277,35 @@ export function createApiApp() {
     exam: number;
     error?: string;
   }> => {
-    const practice = items.filter((q) => q.category !== 'exam');
-    const exam = items.filter((q) => q.category === 'exam');
-    const payload = {
-      metadata: {
-        source: 'Ethio Concept Admin',
-        updated_at: new Date().toISOString(),
-        total: items.length,
-        practice_count: practice.length,
-        exam_count: exam.length,
-      },
-      practice,
-      exam,
-      questions: items,
-    };
-
-    const jsonContent = JSON.stringify(payload, null, 2);
-    const summary =
-      commitSummary?.trim().slice(0, 140) ||
-      `Update ${cleanPath} (${items.length} questions) from Ethio Concept Admin`;
-
-    const ndjson = [
-      JSON.stringify({key: 'header', value: {summary}}),
-      JSON.stringify({
-        key: 'file',
-        value: {
-          content: Buffer.from(jsonContent, 'utf8').toString('base64'),
-          path: cleanPath,
-          encoding: 'base64',
-        },
-      }),
-    ].join('\n');
-
-    try {
-      const hfRes = await fetch(
-        `https://huggingface.co/api/datasets/${repo}/commit/main`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${hfToken}`,
-            'Content-Type': 'application/x-ndjson',
-          },
-          body: ndjson,
-          signal: AbortSignal.timeout(15000),
-        }
-      );
-      if (!hfRes.ok) {
-        const errText = await hfRes.text().catch(() => '');
-        return {
-          ok: false,
-          total: items.length,
-          practice: practice.length,
-          exam: exam.length,
-          error: `Hugging Face commit failed (${hfRes.status}). ${errText.slice(0, 200)}`.trim(),
-        };
-      }
-      const commitData = (await hfRes.json().catch(() => ({}))) as {
-        commitUrl?: string;
-      };
-      const fileUrl = buildHfResolveUrl(repo, cleanPath);
-      invalidateHfJsonCache(fileUrl);
-      return {
-        ok: true,
-        fileUrl,
-        commitUrl: commitData.commitUrl || `https://huggingface.co/datasets/${repo}/tree/main`,
-        total: items.length,
-        practice: practice.length,
-        exam: exam.length,
-      };
-    } catch (err) {
+    const practiceCount = items.reduce(
+      (acc, q) => acc + (q.category !== 'exam' ? 1 : 0),
+      0
+    );
+    const examCount = items.length - practiceCount;
+    const batchRes = await commitMultipleQuestionPacksToHf(
+      repo,
+      [{cleanPath, items}],
+      hfToken,
+      commitSummary
+    );
+    const entry = batchRes.results.get(cleanPath);
+    if (!batchRes.ok || !entry) {
       return {
         ok: false,
         total: items.length,
-        practice: practice.length,
-        exam: exam.length,
-        error: formatServerError(err, 'Failed to commit JSON to Hugging Face.'),
+        practice: practiceCount,
+        exam: examCount,
+        error: batchRes.error || 'Failed to commit JSON to Hugging Face.',
       };
     }
+    return {
+      ok: true,
+      fileUrl: entry.fileUrl,
+      commitUrl: batchRes.commitUrl,
+      total: entry.total,
+      practice: entry.practice,
+      exam: entry.exam,
+    };
   };
 
   const upsertQuestionPackRecord = async (
@@ -5300,6 +5430,100 @@ export function createApiApp() {
       .single();
     if (error) throw error;
     return normalizeContentRow(data as Record<string, unknown>);
+  };
+
+  type PackUpsertInput = {
+    contentId?: string | null;
+    title: string;
+    grade: number;
+    subject: string;
+    unit_number: number;
+    part_number?: number;
+    stream?: string;
+    content_type: 'question_json' | 'entrance_json';
+    fileUrl: string;
+    total: number;
+    practice: number;
+    exam: number;
+  };
+
+  const upsertQuestionPackRecordsBulk = async (
+    supabase: SupabaseClient,
+    inputs: PackUpsertInput[],
+    existingPacks: LearningContent[]
+  ): Promise<void> => {
+    if (inputs.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const byId = new Map<string, LearningContent>();
+    const byUrl = new Map<string, LearningContent>();
+    for (const p of existingPacks) {
+      byId.set(p.id, p);
+      if (p.questions_url) byUrl.set(p.questions_url, p);
+      if (p.file_url) byUrl.set(p.file_url, p);
+    }
+
+    const toUpdate: Array<{id: string; fileUrl: string; description: string}> = [];
+    const toInsert: Array<Record<string, unknown>> = [];
+
+    for (const params of inputs) {
+      const description = formatPackDescription(params.total, params.practice, params.exam);
+      const matched =
+        (params.contentId ? byId.get(params.contentId) : undefined) ||
+        byUrl.get(params.fileUrl);
+      if (matched) {
+        toUpdate.push({
+          id: matched.id,
+          fileUrl: params.fileUrl,
+          description,
+        });
+      } else {
+        toInsert.push({
+          content_type: params.content_type,
+          video_type: 'curriculum',
+          grade: params.grade,
+          stream: params.stream || 'General',
+          subject: params.subject,
+          unit_number: params.unit_number,
+          part_number: params.part_number || 1,
+          title: params.title,
+          description,
+          questions_url: params.fileUrl,
+          file_url: params.fileUrl,
+          is_active: true,
+          order_index: 1,
+          updated_at: nowIso,
+        });
+      }
+    }
+
+    const tasks: Promise<unknown>[] = [];
+    if (toUpdate.length > 0) {
+      tasks.push(
+        mapInBatches(toUpdate, 10, async (row) => {
+          const {error} = await supabase
+            .from('learning_contents')
+            .update({
+              questions_url: row.fileUrl,
+              file_url: row.fileUrl,
+              description: row.description,
+              updated_at: nowIso,
+            })
+            .eq('id', row.id);
+          if (error) throw error;
+        })
+      );
+    }
+    if (toInsert.length > 0) {
+      tasks.push(
+        (async () => {
+          const {error} = await supabase.from('learning_contents').insert(toInsert);
+          if (error) throw error;
+        })()
+      );
+    }
+    await Promise.all(tasks);
+    questionPackRowsCache = null;
+    hfOverviewCache = null;
   };
 
   const buildGradeBreakdown = (
@@ -5964,6 +6188,13 @@ export function createApiApp() {
 
       try {
         const existingPacks = await loadQuestionPackRows(supabase);
+        const packById = new Map<string, LearningContent>();
+        const packByKey = new Map<string, LearningContent>();
+        for (const p of existingPacks) {
+          packById.set(p.id, p);
+          const key = `${p.grade}|${p.subject.toLowerCase()}|${p.unit_number}|${p.content_type}`;
+          if (!packByKey.has(key)) packByKey.set(key, p);
+        }
 
         // Group incoming questions by explicit target content_id or (grade, subject, unit, type)
         const groups = new Map<
@@ -5984,7 +6215,7 @@ export function createApiApp() {
             it.category === 'exam' ? 'entrance_json' : 'question_json';
 
           if (targetContentId) {
-            const pack = existingPacks.find((p) => p.id === targetContentId);
+            const pack = packById.get(targetContentId);
             const gKey = `pack:${targetContentId}`;
             const cur = groups.get(gKey) || {
               pack,
@@ -6001,13 +6232,7 @@ export function createApiApp() {
             groups.set(gKey, cur);
           } else {
             const gKey = `${it.grade}|${it.subject.toLowerCase()}|${it.unit}|${contentType}`;
-            const matchedPack = existingPacks.find(
-              (p) =>
-                p.grade === it.grade &&
-                p.subject.toLowerCase() === it.subject.toLowerCase() &&
-                p.unit_number === it.unit &&
-                p.content_type === contentType
-            );
+            const matchedPack = packByKey.get(gKey);
             const cur = groups.get(gKey) || {
               pack: matchedPack,
               grade: it.grade,
@@ -6022,58 +6247,78 @@ export function createApiApp() {
           }
         }
 
-        let inserted = 0;
-        let packsUpdated = 0;
+        const groupList = Array.from(groups.values());
 
-        for (const group of groups.values()) {
+        // Step 1: Fetch all existing target packs in parallel (reusing warm HF cache)
+        const preparedPacks = await mapInBatches(groupList, 10, async (group) => {
           const hfPath =
             (group.pack &&
               extractHfPathFromUrl(group.pack.questions_url || group.pack.file_url, repo)) ||
             buildDefaultPackPath(group.grade, group.subject, group.unit, group.contentType);
-
           const existingItems = group.pack
-            ? (await fetchPackQuestionsFromHf(group.pack, repo, hfToken, true)).items
+            ? (await fetchPackQuestionsFromHf(group.pack, repo, hfToken, false)).items
             : [];
           const merged = [...existingItems, ...group.items];
+          return {group, hfPath, merged};
+        });
 
-          const commitRes = await commitQuestionPackToHf(
-            repo,
-            hfPath,
-            merged,
-            hfToken,
-            `Import ${group.items.length} questions into ${hfPath}`
-          );
-          if (!commitRes.ok || !commitRes.fileUrl) {
-            throw new Error(commitRes.error || `Failed to commit ${hfPath}`);
+        // Deduplicate if two groups somehow mapped to the exact same hfPath
+        const byPath = new Map<
+          string,
+          {group: (typeof groupList)[number]; hfPath: string; merged: QuestionPayload[]}
+        >();
+        for (const p of preparedPacks) {
+          const prev = byPath.get(p.hfPath);
+          if (prev) {
+            prev.merged = [...prev.merged, ...p.group.items];
+          } else {
+            byPath.set(p.hfPath, p);
           }
-
-          await upsertQuestionPackRecord(supabase, {
-            contentId: group.pack?.id || null,
-            title:
-              group.pack?.title ||
-              `Grade ${group.grade} ${group.subject} Unit ${group.unit} ${
-                group.contentType === 'entrance_json' ? 'Entrance Exam' : 'Questions'
-              }`,
-            grade: group.grade,
-            subject: group.subject,
-            unit_number: group.unit,
-            stream: group.stream,
-            content_type: group.contentType,
-            fileUrl: commitRes.fileUrl,
-            total: commitRes.total,
-            practice: commitRes.practice,
-            exam: commitRes.exam,
-          });
-          inserted += group.items.length;
-          packsUpdated += 1;
         }
+        const uniquePacks = Array.from(byPath.values());
+
+        // Step 2: Commit ALL packs to Hugging Face in ONE atomic multi-file commit
+        const commitRes = await commitMultipleQuestionPacksToHf(
+          repo,
+          uniquePacks.map((p) => ({cleanPath: p.hfPath, items: p.merged})),
+          hfToken,
+          `Bulk import ${validItems.length} questions across ${uniquePacks.length} pack(s)`
+        );
+        if (!commitRes.ok) {
+          throw new Error(commitRes.error || 'Failed to commit question packs to Hugging Face.');
+        }
+
+        // Step 3: Sync ALL pack metadata rows in Supabase in parallel + single bulk insert
+        const upsertInputs: PackUpsertInput[] = [];
+        for (const p of uniquePacks) {
+          const fileResult = commitRes.results.get(p.hfPath);
+          if (!fileResult) continue;
+          upsertInputs.push({
+            contentId: p.group.pack?.id || null,
+            title:
+              p.group.pack?.title ||
+              `Grade ${p.group.grade} ${p.group.subject} Unit ${p.group.unit} ${
+                p.group.contentType === 'entrance_json' ? 'Entrance Exam' : 'Questions'
+              }`,
+            grade: p.group.grade,
+            subject: p.group.subject,
+            unit_number: p.group.unit,
+            stream: p.group.stream,
+            content_type: p.group.contentType,
+            fileUrl: fileResult.fileUrl,
+            total: fileResult.total,
+            practice: fileResult.practice,
+            exam: fileResult.exam,
+          });
+        }
+        await upsertQuestionPackRecordsBulk(supabase, upsertInputs, existingPacks);
 
         res.status(201).json({
           ok: true,
           storage: 'learning_contents',
-          inserted,
+          inserted: validItems.length,
           skipped: errors.length,
-          packsUpdated,
+          packsUpdated: uniquePacks.length,
           errors: errors.slice(0, 25),
         });
       } catch (err) {
@@ -6429,43 +6674,60 @@ export function createApiApp() {
 
         if (packIndicesMap.size > 0) {
           const packs = await loadQuestionPackRows(supabase);
-          for (const [contentId, idxSet] of packIndicesMap.entries()) {
-            const pack = packs.find((p) => p.id === contentId);
-            if (!pack) continue;
-            const hfPath = extractHfPathFromUrl(pack.questions_url || pack.file_url, repo);
-            if (!hfPath) continue;
+          const packById = new Map<string, LearningContent>();
+          for (const p of packs) packById.set(p.id, p);
 
-            const fetched = await fetchPackQuestionsFromHf(pack, repo, hfToken, true);
-            const updatedList = fetched.items.filter((_, idx) => !idxSet.has(idx));
+          const targets = Array.from(packIndicesMap.entries())
+            .map(([contentId, idxSet]) => {
+              const pack = packById.get(contentId);
+              if (!pack) return null;
+              const hfPath = extractHfPathFromUrl(pack.questions_url || pack.file_url, repo);
+              if (!hfPath) return null;
+              return {pack, hfPath, idxSet};
+            })
+            .filter((x): x is {pack: LearningContent; hfPath: string; idxSet: Set<number>} => Boolean(x));
+
+          const fetchedResults = await mapInBatches(targets, 10, async (t) => {
+            const fetched = await fetchPackQuestionsFromHf(t.pack, repo, hfToken, false);
+            const updatedList = fetched.items.filter((_, idx) => !t.idxSet.has(idx));
             const removedCount = fetched.items.length - updatedList.length;
-            if (removedCount === 0) continue;
+            return {...t, updatedList, removedCount};
+          });
 
-            const commitRes = await commitQuestionPackToHf(
+          const changed = fetchedResults.filter((r) => r.removedCount > 0);
+          if (changed.length > 0) {
+            const totalRemoved = changed.reduce((acc, r) => acc + r.removedCount, 0);
+            const commitRes = await commitMultipleQuestionPacksToHf(
               repo,
-              hfPath,
-              updatedList,
+              changed.map((r) => ({cleanPath: r.hfPath, items: r.updatedList})),
               hfToken,
-              `Bulk delete ${removedCount} questions from ${hfPath}`
+              `Bulk delete ${totalRemoved} questions across ${changed.length} pack(s)`
             );
-            if (!commitRes.ok || !commitRes.fileUrl) {
-              throw new Error(commitRes.error || `Failed to update ${hfPath}`);
+            if (!commitRes.ok) {
+              throw new Error(commitRes.error || 'Failed to update Hugging Face packs.');
             }
 
-            await upsertQuestionPackRecord(supabase, {
-              contentId: pack.id,
-              title: pack.title,
-              grade: pack.grade,
-              subject: pack.subject,
-              unit_number: pack.unit_number,
-              stream: pack.stream || 'General',
-              content_type: pack.content_type as 'question_json' | 'entrance_json',
-              fileUrl: commitRes.fileUrl,
-              total: commitRes.total,
-              practice: commitRes.practice,
-              exam: commitRes.exam,
-            });
-            deleted += removedCount;
-            packsUpdated += 1;
+            const upsertInputs: PackUpsertInput[] = [];
+            for (const r of changed) {
+              const fileResult = commitRes.results.get(r.hfPath);
+              if (!fileResult) continue;
+              upsertInputs.push({
+                contentId: r.pack.id,
+                title: r.pack.title,
+                grade: r.pack.grade,
+                subject: r.pack.subject,
+                unit_number: r.pack.unit_number,
+                stream: r.pack.stream || 'General',
+                content_type: r.pack.content_type as 'question_json' | 'entrance_json',
+                fileUrl: fileResult.fileUrl,
+                total: fileResult.total,
+                practice: fileResult.practice,
+                exam: fileResult.exam,
+              });
+            }
+            await upsertQuestionPackRecordsBulk(supabase, upsertInputs, packs);
+            deleted += totalRemoved;
+            packsUpdated += changed.length;
           }
         }
 
@@ -6600,47 +6862,64 @@ export function createApiApp() {
 
         if (packIndicesMap.size > 0) {
           const packs = await loadQuestionPackRows(supabase);
-          for (const [contentId, idxSet] of packIndicesMap.entries()) {
-            const pack = packs.find((p) => p.id === contentId);
-            if (!pack) continue;
-            const hfPath = extractHfPathFromUrl(pack.questions_url || pack.file_url, repo);
-            if (!hfPath) continue;
+          const packById = new Map<string, LearningContent>();
+          for (const p of packs) packById.set(p.id, p);
 
-            const fetched = await fetchPackQuestionsFromHf(pack, repo, hfToken, true);
+          const targets = Array.from(packIndicesMap.entries())
+            .map(([contentId, idxSet]) => {
+              const pack = packById.get(contentId);
+              if (!pack) return null;
+              const hfPath = extractHfPathFromUrl(pack.questions_url || pack.file_url, repo);
+              if (!hfPath) return null;
+              return {pack, hfPath, idxSet};
+            })
+            .filter((x): x is {pack: LearningContent; hfPath: string; idxSet: Set<number>} => Boolean(x));
+
+          const fetchedResults = await mapInBatches(targets, 10, async (t) => {
+            const fetched = await fetchPackQuestionsFromHf(t.pack, repo, hfToken, false);
             let packChanged = 0;
             const updatedList = fetched.items.map((item, idx) => {
-              if (!idxSet.has(idx)) return item;
+              if (!t.idxSet.has(idx)) return item;
               packChanged += 1;
-              return {...item, ...patchFields, source_file: hfPath};
+              return {...item, ...patchFields, source_file: t.hfPath};
             });
-            if (packChanged === 0) continue;
+            return {...t, updatedList, packChanged};
+          });
 
-            const commitRes = await commitQuestionPackToHf(
+          const changed = fetchedResults.filter((r) => r.packChanged > 0);
+          if (changed.length > 0) {
+            const totalChanged = changed.reduce((acc, r) => acc + r.packChanged, 0);
+            const commitRes = await commitMultipleQuestionPacksToHf(
               repo,
-              hfPath,
-              updatedList,
+              changed.map((r) => ({cleanPath: r.hfPath, items: r.updatedList})),
               hfToken,
-              `Bulk edit ${packChanged} questions in ${hfPath}`
+              `Bulk edit ${totalChanged} questions across ${changed.length} pack(s)`
             );
-            if (!commitRes.ok || !commitRes.fileUrl) {
-              throw new Error(commitRes.error || `Failed to update ${hfPath}`);
+            if (!commitRes.ok) {
+              throw new Error(commitRes.error || 'Failed to update Hugging Face packs.');
             }
 
-            await upsertQuestionPackRecord(supabase, {
-              contentId: pack.id,
-              title: pack.title,
-              grade: pack.grade,
-              subject: pack.subject,
-              unit_number: pack.unit_number,
-              stream: pack.stream || 'General',
-              content_type: pack.content_type as 'question_json' | 'entrance_json',
-              fileUrl: commitRes.fileUrl,
-              total: commitRes.total,
-              practice: commitRes.practice,
-              exam: commitRes.exam,
-            });
-            updated += packChanged;
-            packsUpdated += 1;
+            const upsertInputs: PackUpsertInput[] = [];
+            for (const r of changed) {
+              const fileResult = commitRes.results.get(r.hfPath);
+              if (!fileResult) continue;
+              upsertInputs.push({
+                contentId: r.pack.id,
+                title: r.pack.title,
+                grade: r.pack.grade,
+                subject: r.pack.subject,
+                unit_number: r.pack.unit_number,
+                stream: r.pack.stream || 'General',
+                content_type: r.pack.content_type as 'question_json' | 'entrance_json',
+                fileUrl: fileResult.fileUrl,
+                total: fileResult.total,
+                practice: fileResult.practice,
+                exam: fileResult.exam,
+              });
+            }
+            await upsertQuestionPackRecordsBulk(supabase, upsertInputs, packs);
+            updated += totalChanged;
+            packsUpdated += changed.length;
           }
         }
 
@@ -7292,6 +7571,495 @@ export function createApiApp() {
     }
   );
 
+  // ------------------------------------------------------------------
+  // Direct Supabase Question & Entrance Links API (Fast, zero auto-HF)
+  // ------------------------------------------------------------------
+  const isSafeExternalJsonUrl = (rawUrl: string): string | null => {
+    const normalized = normalizeDirectJsonUrl(rawUrl);
+    const safe = validateSafeHttpsUrl(normalized);
+    if (!safe) return null;
+    try {
+      const h = new URL(safe).hostname.toLowerCase();
+      if (
+        h === '::1' ||
+        h === '[::1]' ||
+        h.endsWith('.local') ||
+        h.endsWith('.internal') ||
+        /^10\./.test(h) ||
+        /^127\./.test(h) ||
+        /^169\.254\./.test(h) ||
+        /^192\.168\./.test(h) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+        /^0\./.test(h)
+      ) {
+        return null;
+      }
+      return safe;
+    } catch {
+      return null;
+    }
+  };
+
+  app.get(
+    '/api/question-links',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const supabase = getSupabase();
+      const grade = typeof req.query.grade === 'string' ? req.query.grade : 'all';
+      const subject = typeof req.query.subject === 'string' ? req.query.subject : 'all';
+      const unit = typeof req.query.unit === 'string' ? req.query.unit : 'all';
+      const contentType =
+        typeof req.query.content_type === 'string' ? req.query.content_type : 'all';
+      const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+      const applyFilters = (list: LearningContent[]) =>
+        list
+          .filter((c) => {
+            if (c.content_type !== 'question_json' && c.content_type !== 'entrance_json') {
+              return false;
+            }
+            if (contentType !== 'all' && c.content_type !== contentType) return false;
+            if (grade !== 'all' && String(c.grade) !== grade) return false;
+            if (subject !== 'all' && c.subject.toLowerCase() !== subject.toLowerCase()) {
+              return false;
+            }
+            if (unit !== 'all' && String(c.unit_number) !== unit) return false;
+            if (status === 'active' && !c.is_active) return false;
+            if (status === 'inactive' && c.is_active) return false;
+            if (!q) return true;
+            const hay = `${c.title} ${c.subject} ${c.stream || ''} ${c.description || ''} ${
+              c.questions_url || ''
+            } ${c.file_url || ''} grade ${c.grade} g${c.grade} unit ${c.unit_number} u${
+              c.unit_number
+            }`.toLowerCase();
+            return hay.includes(q);
+          })
+          .sort(
+            (a, b) =>
+              a.grade - b.grade ||
+              a.subject.localeCompare(b.subject) ||
+              a.unit_number - b.unit_number ||
+              a.part_number - b.part_number ||
+              (a.order_index ?? 1) - (b.order_index ?? 1)
+          );
+
+      if (!supabase) {
+        const items = applyFilters(
+          sampleStore.contents.map((c) =>
+            normalizeContentRow(c as unknown as Record<string, unknown>)
+          )
+        );
+        res.json({configured: true, demoMode: true, items});
+        return;
+      }
+
+      try {
+        let query = supabase
+          .from('learning_contents')
+          .select('*')
+          .in('content_type', ['question_json', 'entrance_json'])
+          .order('grade', {ascending: true})
+          .order('subject', {ascending: true})
+          .order('unit_number', {ascending: true})
+          .order('part_number', {ascending: true});
+
+        if (contentType === 'question_json' || contentType === 'entrance_json') {
+          query = query.eq('content_type', contentType);
+        }
+        if (grade !== 'all' && /^\d+$/.test(grade)) {
+          query = query.eq('grade', Number(grade));
+        }
+        if (subject !== 'all') {
+          query = query.eq('subject', subject);
+        }
+        if (unit !== 'all' && /^\d+$/.test(unit)) {
+          query = query.eq('unit_number', Number(unit));
+        }
+
+        const {data, error} = await query.limit(2000);
+        if (error) throw error;
+
+        const items = applyFilters(
+          (data || []).map((c) => normalizeContentRow(c as Record<string, unknown>))
+        );
+        res.json({configured: true, demoMode: false, items});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to load question links from Supabase.'),
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/question-links',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const contentType =
+        body.content_type === 'entrance_json' ? 'entrance_json' : 'question_json';
+      const grade = Number(body.grade);
+      const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+      const unitNumber = Number(body.unit_number ?? body.unit ?? 1);
+      const partNumber = Number(body.part_number ?? 1);
+      const orderIndex = Number(body.order_index ?? 1);
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const rawUrl = String(body.questions_url ?? body.file_url ?? '').trim();
+      const safeUrl = isSafeExternalJsonUrl(rawUrl);
+
+      if (![9, 10, 11, 12].includes(grade)) {
+        res.status(400).json({error: 'Select a valid grade (9, 10, 11, or 12).'});
+        return;
+      }
+      if (!subject) {
+        res.status(400).json({error: 'Select a subject.'});
+        return;
+      }
+      if (!Number.isFinite(unitNumber) || unitNumber < 1) {
+        res.status(400).json({error: 'Enter a valid unit number (1 or higher).'});
+        return;
+      }
+      if (!safeUrl) {
+        res.status(400).json({error: 'Enter a valid https:// JSON URL.'});
+        return;
+      }
+
+      const finalTitle =
+        title ||
+        (contentType === 'entrance_json'
+          ? `Grade ${grade} ${subject} Entrance Exam${
+              partNumber > 1 ? ` Part ${partNumber}` : ''
+            }`
+          : `Grade ${grade} ${subject} Unit ${Math.round(unitNumber)}${
+              partNumber > 1 ? ` Part ${Math.round(partNumber)}` : ''
+            } Questions`);
+
+      const nowIso = new Date().toISOString();
+      const stream =
+        typeof body.stream === 'string' && body.stream.trim()
+          ? body.stream.trim()
+          : 'General';
+      const description =
+        typeof body.description === 'string' && body.description.trim()
+          ? body.description.trim()
+          : null;
+
+      const rowData: Record<string, unknown> = {
+        content_type: contentType,
+        video_type: null,
+        grade,
+        stream,
+        subject,
+        unit_number: Math.round(unitNumber),
+        part_number: Number.isFinite(partNumber) && partNumber >= 1 ? Math.round(partNumber) : 1,
+        title: finalTitle,
+        description,
+        summary: null,
+        pdf_url: null,
+        questions_url: safeUrl,
+        file_url: safeUrl,
+        video_url: null,
+        play_link: null,
+        download_url: safeUrl,
+        youtube_video_id: null,
+        thumbnail_url: null,
+        cover_image_url: null,
+        duration_text: null,
+        order_index: Number.isFinite(orderIndex) && orderIndex >= 1 ? Math.round(orderIndex) : 1,
+        is_active: typeof body.is_active === 'boolean' ? body.is_active : true,
+        updated_at: nowIso,
+      };
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const newItem = normalizeContentRow({
+          id: `ql-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          ...rowData,
+          created_at: nowIso,
+        });
+        sampleStore.contents.unshift(newItem);
+        res.status(201).json({ok: true, demoMode: true, item: newItem});
+        return;
+      }
+
+      try {
+        const {data, error} = await supabase
+          .from('learning_contents')
+          .insert(rowData)
+          .select()
+          .single();
+        if (error) throw error;
+        invalidateQuestionDataCaches();
+        res.status(201).json({
+          ok: true,
+          item: normalizeContentRow(data as Record<string, unknown>),
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to save question link to Supabase.'),
+        });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/question-links/:id',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Link ID is required.'});
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+
+      if (body.content_type === 'question_json' || body.content_type === 'entrance_json') {
+        patch.content_type = body.content_type;
+      }
+      if (body.grade !== undefined && [9, 10, 11, 12].includes(Number(body.grade))) {
+        patch.grade = Number(body.grade);
+      }
+      if (typeof body.subject === 'string' && body.subject.trim()) {
+        patch.subject = body.subject.trim();
+      }
+      if (body.unit_number !== undefined || body.unit !== undefined) {
+        const u = Number(body.unit_number ?? body.unit);
+        if (Number.isFinite(u) && u >= 1) patch.unit_number = Math.round(u);
+      }
+      if (body.part_number !== undefined) {
+        const p = Number(body.part_number);
+        if (Number.isFinite(p) && p >= 1) patch.part_number = Math.round(p);
+      }
+      if (body.order_index !== undefined) {
+        const o = Number(body.order_index);
+        if (Number.isFinite(o) && o >= 1) patch.order_index = Math.round(o);
+      }
+      if (body.stream !== undefined) {
+        patch.stream =
+          typeof body.stream === 'string' && body.stream.trim()
+            ? body.stream.trim()
+            : 'General';
+      }
+      if (typeof body.title === 'string' && body.title.trim()) {
+        patch.title = body.title.trim();
+      }
+      if (body.description !== undefined) {
+        patch.description =
+          typeof body.description === 'string' && body.description.trim()
+            ? body.description.trim()
+            : null;
+      }
+      if (body.questions_url !== undefined || body.file_url !== undefined) {
+        const rawUrl = String(body.questions_url ?? body.file_url ?? '').trim();
+        const safeUrl = isSafeExternalJsonUrl(rawUrl);
+        if (!safeUrl) {
+          res.status(400).json({error: 'Link must be a valid https:// JSON URL.'});
+          return;
+        }
+        patch.questions_url = safeUrl;
+        patch.file_url = safeUrl;
+        patch.download_url = safeUrl;
+      }
+      if (typeof body.is_active === 'boolean') {
+        patch.is_active = body.is_active;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        res.status(400).json({error: 'No valid fields to update.'});
+        return;
+      }
+      patch.updated_at = new Date().toISOString();
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const idx = sampleStore.contents.findIndex((c) => c.id === id);
+        if (idx === -1) {
+          res.status(404).json({error: 'Question link not found.'});
+          return;
+        }
+        const merged = normalizeContentRow({
+          ...(sampleStore.contents[idx] as unknown as Record<string, unknown>),
+          ...patch,
+        });
+        sampleStore.contents[idx] = merged;
+        res.json({ok: true, demoMode: true, item: merged});
+        return;
+      }
+
+      try {
+        const {data, error} = await supabase
+          .from('learning_contents')
+          .update(patch)
+          .eq('id', id)
+          .in('content_type', ['question_json', 'entrance_json'])
+          .select()
+          .single();
+        if (error) throw error;
+        invalidateQuestionDataCaches();
+        res.json({
+          ok: true,
+          item: normalizeContentRow(data as Record<string, unknown>),
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to update question link in Supabase.'),
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/question-links/:id',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Link ID is required.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        sampleStore.contents = sampleStore.contents.filter((c) => c.id !== id);
+        res.json({ok: true, demoMode: true});
+        return;
+      }
+
+      try {
+        const {error} = await supabase
+          .from('learning_contents')
+          .delete()
+          .eq('id', id)
+          .in('content_type', ['question_json', 'entrance_json']);
+        if (error) throw error;
+        invalidateQuestionDataCaches();
+        res.json({ok: true});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to delete question link from Supabase.'),
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/question-links/check',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const defaultCat: 'practice' | 'exam' =
+        req.body?.content_type === 'entrance_json' ? 'exam' : 'practice';
+      const safeUrl = isSafeExternalJsonUrl(rawUrl);
+      if (!safeUrl) {
+        res.status(400).json({error: 'Enter a valid public https:// JSON URL.'});
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json,text/plain,*/*',
+      };
+      try {
+        const hostname = new URL(safeUrl).hostname;
+        const hfToken = (process.env.HF_TOKEN || '').trim();
+        // Send HF token ONLY to official Hugging Face hosts
+        if (hfToken && isAllowedHfHostname(hostname)) {
+          headers.Authorization = `Bearer ${hfToken}`;
+        }
+      } catch {
+        res.status(400).json({error: 'Invalid URL.'});
+        return;
+      }
+
+      try {
+        const upstream = await fetch(safeUrl, {
+          headers,
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!upstream.ok) {
+          res.status(502).json({
+            error: `Link returned HTTP ${upstream.status}. Make sure the file is publicly readable.`,
+          });
+          return;
+        }
+        const contentLength = Number(upstream.headers.get('content-length') || '0');
+        if (contentLength > 20 * 1024 * 1024) {
+          res.status(400).json({error: 'JSON file is larger than 20 MB limit.'});
+          return;
+        }
+        const text = (await upstream.text()).trim();
+        if (!text) {
+          res.status(400).json({error: 'The link returned an empty response.'});
+          return;
+        }
+        if (text.startsWith('<')) {
+          res.status(400).json({
+            error:
+              'The link returned an HTML webpage instead of raw JSON. Use a direct/raw file link.',
+          });
+          return;
+        }
+        const json = JSON.parse(text) as unknown;
+        const sourceFile = safeUrl.split('/').pop()?.split('?')[0] || 'questions.json';
+        const extracted = extractQuestionsPayload(json, sourceFile, defaultCat);
+        if (extracted.items.length === 0) {
+          res.status(400).json({
+            error: 'Valid JSON loaded, but no recognizable questions were found inside.',
+          });
+          return;
+        }
+
+        let mcq = 0;
+        let trueFalse = 0;
+        let fillBlank = 0;
+        for (const it of extracted.items) {
+          if (it.question_type === 'true_false') trueFalse += 1;
+          else if (it.question_type === 'fill_blank') fillBlank += 1;
+          else mcq += 1;
+        }
+
+        res.json({
+          ok: true,
+          resolvedUrl: safeUrl,
+          total: extracted.total,
+          practice: extracted.practice,
+          exam: extracted.exam,
+          description: formatPackDescription(
+            extracted.total,
+            extracted.practice,
+            extracted.exam
+          ),
+          types: {
+            mcq,
+            trueFalse,
+            fillBlank,
+          },
+          sample: extracted.items.slice(0, 4).map((q) => ({
+            question_text: q.question_text,
+            question_type: q.question_type || 'multiple_choice',
+            category: q.category,
+            correct_answer: q.correct_answer,
+            options: q.options,
+          })),
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(
+            err,
+            'Could not fetch or parse JSON from that link.'
+          ),
+        });
+      }
+    }
+  );
+
   app.post(
     '/api/huggingface/import',
     requireAdminAuth,
@@ -7441,7 +8209,7 @@ export function createApiApp() {
 
       type QuestionPayload = Omit<QuestionItem, 'id' | 'created_at' | 'updated_at'>;
       const validItems: QuestionPayload[] = [];
-      for (const r of rawItems.slice(0, 1000)) {
+      for (const r of rawItems.slice(0, 2500)) {
         if (!r || typeof r !== 'object') continue;
         const checked = validateQuestionPayload(
           r as Record<string, unknown>,
@@ -7451,73 +8219,30 @@ export function createApiApp() {
         if (checked.item) validItems.push(checked.item);
       }
 
-      const practice = validItems.filter((q) => q.category !== 'exam');
-      const exam = validItems.filter((q) => q.category === 'exam');
-      const jsonContent = JSON.stringify(
-        {
-          metadata: {
-            source: 'Ethio Concept Admin',
-            updated_at: new Date().toISOString(),
-            total: validItems.length,
-            practice_count: practice.length,
-            exam_count: exam.length,
-          },
-          practice,
-          exam,
-          questions: validItems,
-        },
-        null,
-        2
-      );
-
       const commitMsg =
         typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
           ? req.body.commitMessage.trim().slice(0, 140)
           : `Update ${cleanPath} (${validItems.length} questions) from Ethio Concept Admin`;
 
-      const ndjson = [
-        JSON.stringify({key: 'header', value: {summary: commitMsg}}),
-        JSON.stringify({
-          key: 'file',
-          value: {
-            content: Buffer.from(jsonContent, 'utf8').toString('base64'),
-            path: cleanPath,
-            encoding: 'base64',
-          },
-        }),
-      ].join('\n');
-
       try {
-        const hfRes = await fetch(
-          `https://huggingface.co/api/datasets/${repo}/commit/main`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${hfToken}`,
-              'Content-Type': 'application/x-ndjson',
-            },
-            body: ndjson,
-            signal: AbortSignal.timeout(15000),
-          }
+        const commitRes = await commitQuestionPackToHf(
+          repo,
+          cleanPath,
+          validItems,
+          hfToken,
+          commitMsg
         );
-
-        if (!hfRes.ok) {
-          const errText = await hfRes.text().catch(() => '');
+        if (!commitRes.ok || !commitRes.fileUrl) {
           res.status(502).json({
-            error: `Hugging Face commit failed (${hfRes.status}). ${errText.slice(0, 200)}`.trim(),
+            error: commitRes.error || 'Hugging Face commit failed.',
           });
           return;
         }
 
-        const commitData = (await hfRes.json().catch(() => ({}))) as {
-          commitUrl?: string;
-        };
-        const encodedPath = cleanPath
-          .split('/')
-          .map((seg: string) => encodeURIComponent(seg))
-          .join('/');
-        const fileUrl = `https://huggingface.co/datasets/${repo}/resolve/main/${encodedPath}`;
-        invalidateHfJsonCache(fileUrl);
+        const commitData = {commitUrl: commitRes.commitUrl};
+        const fileUrl = commitRes.fileUrl;
+        const practice = {length: commitRes.practice};
+        const exam = {length: commitRes.exam};
 
         // Automatically link/update the pushed JSON inside public.learning_contents
         const meta = inferMetaFromPath(cleanPath);

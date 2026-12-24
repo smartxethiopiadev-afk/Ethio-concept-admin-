@@ -479,5 +479,23 @@ export interface PlayStoreOverview {
   installs?: PlayStoreInstallPoint[];
 }
 
-
-
+export interface QuestionLinkCheckResponse {
+  ok: boolean;
+  resolvedUrl: string;
+  total: number;
+  practice: number;
+  exam: number;
+  description: string;
+  types: {
+    mcq: number;
+    trueFalse: number;
+    fillBlank: number;
+  };
+  sample: Array<{
+    question_text: string;
+    question_type: 'multiple_choice' | 'true_false' | 'fill_blank' | string;
+    category: string;
+    correct_answer: string;
+    options: {A: string; B: string; C: string; D: string};
+  }>;
+}
