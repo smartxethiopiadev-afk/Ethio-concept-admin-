@@ -165,6 +165,26 @@ const parseUnitsText = (raw: string): number[] => {
   return Array.from(picked).sort((a, b) => a - b);
 };
 
+const extractBatchUrls = (raw: string): string[] => {
+  if (!raw.trim()) return [];
+  // Split on commas, semicolons, whitespace, newlines, and JSON/bracket wrappers.
+  const tokens = raw.split(/[,;\s\r\n"'\[\](){}]+/);
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const token of tokens) {
+    const cleaned = token
+      .trim()
+      .replace(/^[^hH]+(?=https?:\/\/)/i, '')
+      .replace(/[,;'"\])}]+$/g, '');
+    if (!/^https?:\/\/[^\s,]+$/i.test(cleaned)) continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      urls.push(cleaned);
+    }
+  }
+  return urls;
+};
+
 interface BatchDraftRow {
   id: string;
   url: string;
@@ -264,6 +284,8 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchRows, setBatchRows] = useState<BatchDraftRow[]>([]);
   const [batchSaving, setBatchSaving] = useState(false);
+  const [batchCopied, setBatchCopied] = useState(false);
+  const [bulkCopied, setBulkCopied] = useState(false);
 
   // Row actions state
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -962,25 +984,57 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     setBatchModalOpen(true);
   }, []);
 
+  const parsedBatchUrls = useMemo(
+    () => extractBatchUrls(batchUrlsText),
+    [batchUrlsText]
+  );
+
   const handlePasteBatchUrls = async () => {
     try {
       const text = (await navigator.clipboard.readText()).trim();
-      if (text) {
-        setBatchUrlsText((prev) => (prev.trim() ? `${prev.trim()}\n${text}` : text));
+      if (!text) return;
+      const incoming = extractBatchUrls(text);
+      if (incoming.length > 0) {
+        setBatchUrlsText((prev) => {
+          const existing = extractBatchUrls(prev);
+          const merged = Array.from(new Set([...existing, ...incoming]));
+          return merged.join(', ');
+        });
+      } else {
+        setBatchUrlsText((prev) => (prev.trim() ? `${prev.trim()}, ${text}` : text));
       }
+      setBatchError(null);
     } catch {
       setBatchError('Clipboard permission denied. Paste links using Ctrl+V.');
     }
   };
 
+  const handleFormatBatchAsComma = () => {
+    if (parsedBatchUrls.length === 0) return;
+    setBatchUrlsText(parsedBatchUrls.join(', '));
+    setBatchError(null);
+  };
+
+  const handleCopyBatchUrls = async () => {
+    if (parsedBatchUrls.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(parsedBatchUrls.join(', '));
+      setBatchCopied(true);
+      setTimeout(() => setBatchCopied(false), 1800);
+    } catch {
+      setBatchError('Could not copy automatically.');
+    }
+  };
+
+  const handleRemoveParsedBatchUrl = (urlToRemove: string) => {
+    const remaining = parsedBatchUrls.filter((u) => u !== urlToRemove);
+    setBatchUrlsText(remaining.join(', '));
+  };
+
   const handleBatchCheckUrls = async () => {
-    const rawTokens = batchUrlsText
-      .split(/[\r\n\s]+/)
-      .map((s) => s.trim())
-      .filter((s) => /^https?:\/\//i.test(s));
-    const uniqueUrls = Array.from(new Set(rawTokens)).slice(0, 40);
+    const uniqueUrls = parsedBatchUrls.slice(0, 40);
     if (uniqueUrls.length === 0) {
-      setBatchError('Paste at least one valid https:// JSON link (one per line).');
+      setBatchError('Paste valid https:// JSON links separated by commas (e.g. link1, link2).');
       return;
     }
 
@@ -1434,6 +1488,24 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     () => items.filter((it) => selectedIds.has(it.id)),
     [items, selectedIds]
   );
+
+  const handleCopySelectedUrls = async () => {
+    const urls = Array.from(
+      new Set(selectedItemsList.map((it) => getLinkUrl(it)).filter(Boolean))
+    );
+    if (urls.length === 0) {
+      showNotice('No URLs found in the selected items.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(urls.join(', '));
+      setBulkCopied(true);
+      setTimeout(() => setBulkCopied(false), 1800);
+      showNotice(`Copied ${urls.length} link(s) separated by commas.`);
+    } catch {
+      showNotice('Could not copy automatically.');
+    }
+  };
 
   const handleBulkDelete = async () => {
     const ids = Array.from(selectedIds);
@@ -2005,6 +2077,18 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     Select All ({filteredItems.length})
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={handleCopySelectedUrls}
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  {bulkCopied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{bulkCopied ? 'Copied' : 'Copy Links (,)'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={clearSelection}
@@ -3602,9 +3686,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <label className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    1. Paste JSON Links (one URL per line, max 40)
+                    1. Paste Comma-Separated JSON Links (max 40)
                   </label>
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <select
                       value={batchHintType}
                       onChange={(e) => setBatchHintType(e.target.value as 'auto' | LinkType)}
@@ -3618,10 +3702,46 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     <button
                       type="button"
                       onClick={handlePasteBatchUrls}
-                      className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                      className="h-7 px-2 rounded-md border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 cursor-pointer"
                     >
                       Paste
                     </button>
+                    {parsedBatchUrls.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleFormatBatchAsComma}
+                          title="Format all links as clean comma-separated text"
+                          className="h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          Format (,)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCopyBatchUrls}
+                          className="inline-flex items-center gap-1 h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          {batchCopied ? (
+                            <Check className="w-3 h-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{batchCopied ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </>
+                    )}
+                    {batchUrlsText.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBatchUrlsText('');
+                          setBatchError(null);
+                        }}
+                        className="h-7 px-2 rounded-md text-[11px] font-medium text-slate-500 hover:text-rose-600 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -3629,21 +3749,47 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                   rows={4}
                   value={batchUrlsText}
                   onChange={(e) => setBatchUrlsText(e.target.value)}
-                  placeholder={`https://huggingface.co/datasets/.../resolve/main/g12_physics_u1.json\nhttps://huggingface.co/datasets/.../resolve/main/g12_physics_u2.json\nhttps://huggingface.co/datasets/.../resolve/main/g12_chemistry_2016_entrance.json`}
+                  placeholder={`https://huggingface.co/.../g12_physics_u1.json, https://huggingface.co/.../g12_physics_u2.json, https://huggingface.co/.../g12_chemistry_2016_entrance.json`}
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
                 />
 
+                {parsedBatchUrls.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pt-0.5">
+                    {parsedBatchUrls.slice(0, 40).map((url, idx) => (
+                      <span
+                        key={`${url}-${idx}`}
+                        title={url}
+                        className="inline-flex items-center gap-1 max-w-[260px] pl-2 pr-1 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-700 dark:text-slate-300"
+                      >
+                        <span className="truncate">
+                          {idx + 1}. {formatShortUrl(url)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveParsedBatchUrl(url)}
+                          aria-label={`Remove link ${idx + 1}`}
+                          className="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {batchUrlsText
-                      .split(/[\r\n\s]+/)
-                      .filter((s) => /^https?:\/\//i.test(s.trim())).length}{' '}
-                    link(s) detected in text
+                    <strong className="text-slate-700 dark:text-slate-200">
+                      {parsedBatchUrls.length}
+                    </strong>{' '}
+                    unique link(s) detected
+                    {parsedBatchUrls.length > 40 ? ' (first 40 will be checked)' : ''}
+                    {' · '}comma-separated supported
                   </span>
                   <button
                     type="button"
                     onClick={handleBatchCheckUrls}
-                    disabled={batchChecking || !batchUrlsText.trim()}
+                    disabled={batchChecking || parsedBatchUrls.length === 0}
                     className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
                   >
                     {batchChecking ? (
@@ -3654,7 +3800,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     <span>
                       {batchChecking
                         ? 'Checking & Detecting...'
-                        : 'Check & Auto-Detect All'}
+                        : `Check & Auto-Detect All${
+                            parsedBatchUrls.length > 0
+                              ? ` (${Math.min(parsedBatchUrls.length, 40)})`
+                              : ''
+                          }`}
                     </span>
                   </button>
                 </div>
