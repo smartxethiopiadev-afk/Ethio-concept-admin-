@@ -271,6 +271,12 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Bulk selection & bulk delete state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+
   // Per-row Check/Preview modal
   const [checkModalItem, setCheckModalItem] = useState<LearningContent | null>(null);
   const [checkModalLoading, setCheckModalLoading] = useState(false);
@@ -1349,11 +1355,119 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         return next;
       });
       setConfirmDeleteId(null);
+      setSelectedIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       showNotice('Removed link from Supabase.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete link.');
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const selectedFilteredCount = useMemo(() => {
+    let count = 0;
+    for (const item of filteredItems) {
+      if (selectedIds.has(item.id)) count += 1;
+    }
+    return count;
+  }, [filteredItems, selectedIds]);
+
+  const allFilteredSelected =
+    filteredItems.length > 0 && selectedFilteredCount === filteredItems.length;
+  const someFilteredSelected =
+    selectedFilteredCount > 0 && selectedFilteredCount < filteredItems.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someFilteredSelected;
+    }
+  }, [someFilteredSelected]);
+
+  // Prune any selected IDs that are no longer in items (e.g. after refresh).
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(items.map((it) => it.id));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [items]);
+
+  const toggleSelectItem = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAllFiltered = useCallback(() => {
+    setSelectedIds((prev) => {
+      const allSelected =
+        filteredItems.length > 0 && filteredItems.every((it) => prev.has(it.id));
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const it of filteredItems) next.delete(it.id);
+      } else {
+        for (const it of filteredItems) next.add(it.id);
+      }
+      return next;
+    });
+  }, [filteredItems]);
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+  }, []);
+
+  const selectedItemsList = useMemo(
+    () => items.filter((it) => selectedIds.has(it.id)),
+    [items, selectedIds]
+  );
+
+  const handleBulkDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setBulkDeleting(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        deletedCount: number;
+        deletedIds?: string[];
+      }>('/api/question-links/batch-delete', {
+        method: 'POST',
+        body: JSON.stringify({ids}),
+      });
+      const removedSet = new Set(
+        Array.isArray(res.deletedIds) && res.deletedIds.length > 0 ? res.deletedIds : ids
+      );
+      setItems((prev) => {
+        const next = prev.filter((it) => !removedSet.has(it.id));
+        if (linksCache) linksCache = {...linksCache, items: next, savedAt: Date.now()};
+        return next;
+      });
+      setSelectedIds(new Set());
+      setBulkDeleteConfirmOpen(false);
+      showNotice(
+        `Deleted ${(res.deletedCount || removedSet.size).toLocaleString()} link(s) from Supabase.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to bulk delete selected links.'
+      );
+    } finally {
+      setBulkDeleting(false);
     }
   };
 
@@ -1825,21 +1939,91 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               </select>
             </div>
 
-            {hasActiveFilters && (
-              <div className="mt-2.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>
-                  Showing <strong className="text-slate-800 dark:text-slate-200">{filteredItems.length}</strong> of {items.length} links
-                </span>
-                <button
-                  type="button"
-                  onClick={clearFilters}
-                  className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium cursor-pointer"
-                >
-                  Clear filters
-                </button>
+            {(hasActiveFilters || filteredItems.length > 0) && (
+              <div className="mt-2.5 flex items-center justify-between flex-wrap gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <span>
+                    Showing{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">
+                      {filteredItems.length}
+                    </strong>{' '}
+                    of {items.length} links
+                  </span>
+                  {filteredItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={toggleSelectAllFiltered}
+                      className="inline-flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>
+                        {allFilteredSelected
+                          ? `Deselect visible (${filteredItems.length})`
+                          : `Select all visible (${filteredItems.length})`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={clearFilters}
+                    className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium cursor-pointer"
+                  >
+                    Clear filters
+                  </button>
+                )}
               </div>
             )}
           </div>
+
+          {/* Bulk Selection Action Bar */}
+          {selectedIds.size > 0 && (
+            <div className="sticky top-2 z-20 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 rounded-xl border border-rose-200 dark:border-rose-800/80 bg-rose-50 dark:bg-rose-950/60 px-3.5 py-2.5 shadow-sm backdrop-blur-xs">
+              <div className="flex items-center gap-2 text-xs sm:text-sm text-rose-900 dark:text-rose-200 flex-wrap">
+                <span className="inline-flex items-center justify-center min-w-[24px] h-6 px-2 rounded-md bg-rose-600 text-white text-xs font-bold tabular-nums">
+                  {selectedIds.size}
+                </span>
+                <span className="font-semibold">
+                  {selectedIds.size === 1
+                    ? '1 link selected'
+                    : `${selectedIds.size} links selected`}
+                </span>
+                {selectedIds.size > selectedFilteredCount && (
+                  <span className="text-[11px] text-rose-700/80 dark:text-rose-300/80">
+                    ({selectedFilteredCount} visible in current filter)
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {filteredItems.length > 0 && !allFilteredSelected && (
+                  <button
+                    type="button"
+                    onClick={toggleSelectAllFiltered}
+                    className="h-8 px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    Select All ({filteredItems.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={clearSelection}
+                  className="h-8 px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBulkDeleteConfirmOpen(true)}
+                  disabled={bulkDeleting}
+                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold text-white shadow-xs transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Selected ({selectedIds.size})</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Loading / Empty / Table */}
           {loading ? (
@@ -1893,7 +2077,17 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        <th className="py-2.5 px-3.5 font-semibold">Type</th>
+                        <th className="py-2.5 pl-3.5 pr-1 w-9">
+                          <input
+                            ref={selectAllRef}
+                            type="checkbox"
+                            checked={allFilteredSelected}
+                            onChange={toggleSelectAllFiltered}
+                            aria-label="Select all visible links"
+                            className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-rose-600 focus:ring-rose-500 cursor-pointer align-middle"
+                          />
+                        </th>
+                        <th className="py-2.5 px-3 font-semibold">Type</th>
                         <th className="py-2.5 px-3 font-semibold">Grade / Stream</th>
                         <th className="py-2.5 px-3 font-semibold">Subject &amp; Unit</th>
                         <th className="py-2.5 px-3 font-semibold">Title &amp; Supabase Link</th>
@@ -1906,15 +2100,29 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                       {filteredItems.map((item) => {
                         const url = getLinkUrl(item);
                         const isEntrance = item.content_type === 'entrance_json';
+                        const isSelected = selectedIds.has(item.id);
                         const unitTitle = !isEntrance
                           ? getCurriculumUnitTitle(item.subject, item.grade, item.unit_number)
                           : '';
                         return (
                           <tr
                             key={item.id}
-                            className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                            className={`transition-colors ${
+                              isSelected
+                                ? 'bg-rose-50/60 dark:bg-rose-950/25 hover:bg-rose-50/90 dark:hover:bg-rose-950/35'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                            }`}
                           >
-                            <td className="py-3 px-3.5 whitespace-nowrap">
+                            <td className="py-3 pl-3.5 pr-1 whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={() => toggleSelectItem(item.id)}
+                                aria-label={`Select ${item.title}`}
+                                className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-rose-600 focus:ring-rose-500 cursor-pointer align-middle"
+                              />
+                            </td>
+                            <td className="py-3 px-3 whitespace-nowrap">
                               <span
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold ${
                                   isEntrance
@@ -2087,31 +2295,45 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                 {filteredItems.map((item) => {
                   const url = getLinkUrl(item);
                   const isEntrance = item.content_type === 'entrance_json';
+                  const isSelected = selectedIds.has(item.id);
                   return (
                     <div
                       key={item.id}
-                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-2.5"
+                      className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                        isSelected
+                          ? 'border-rose-300 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/25 ring-1 ring-rose-500/20'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                      }`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                isEntrance
-                                  ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
-                                  : 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                              }`}
-                            >
-                              {isEntrance ? 'Entrance' : 'Practice'}
-                            </span>
-                            <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                              G{item.grade} · {item.subject} · U{item.unit_number}
-                              {item.part_number > 1 ? ` P${item.part_number}` : ''}
-                            </span>
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectItem(item.id)}
+                            aria-label={`Select ${item.title}`}
+                            className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-rose-600 focus:ring-rose-500 shrink-0 cursor-pointer"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                  isEntrance
+                                    ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                                    : 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                }`}
+                              >
+                                {isEntrance ? 'Entrance' : 'Practice'}
+                              </span>
+                              <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                                G{item.grade} · {item.subject} · U{item.unit_number}
+                                {item.part_number > 1 ? ` P${item.part_number}` : ''}
+                              </span>
+                            </div>
+                            <h3 className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                              {item.title}
+                            </h3>
                           </div>
-                          <h3 className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100 leading-snug">
-                            {item.title}
-                          </h3>
                         </div>
                         <button
                           type="button"
@@ -3658,6 +3880,87 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                   </span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteConfirmOpen && selectedIds.size > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-rose-200 dark:border-rose-900/70 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2 text-rose-700 dark:text-rose-400">
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <h3 className="text-sm sm:text-base font-bold">
+                  Delete {selectedIds.size} Selected Link(s)?
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => !bulkDeleting && setBulkDeleteConfirmOpen(false)}
+                disabled={bulkDeleting}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="px-5 py-4 space-y-3">
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                This will permanently remove{' '}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {selectedIds.size}
+                </strong>{' '}
+                question link record(s) from Supabase. This action cannot be undone.
+              </p>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50 p-3 max-h-48 overflow-y-auto space-y-1.5">
+                {selectedItemsList.slice(0, 8).map((it) => (
+                  <div
+                    key={it.id}
+                    className="flex items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-300"
+                  >
+                    <span className="truncate font-medium">{it.title}</span>
+                    <span className="shrink-0 text-[10px] text-slate-500">
+                      G{it.grade} · U{it.unit_number}
+                    </span>
+                  </div>
+                ))}
+                {selectedItemsList.length > 8 && (
+                  <div className="pt-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 border-t border-slate-200/70 dark:border-slate-800">
+                    + {selectedItemsList.length - 8} more link(s)
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50">
+              <button
+                type="button"
+                onClick={() => setBulkDeleteConfirmOpen(false)}
+                disabled={bulkDeleting}
+                className="h-9 px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleBulkDelete}
+                disabled={bulkDeleting}
+                className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs sm:text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+              >
+                {bulkDeleting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+                <span>
+                  {bulkDeleting
+                    ? 'Deleting...'
+                    : `Confirm Delete (${selectedIds.size})`}
+                </span>
+              </button>
             </div>
           </div>
         </div>

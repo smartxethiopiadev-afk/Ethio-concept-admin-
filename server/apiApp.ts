@@ -8004,6 +8004,74 @@ export function createApiApp() {
     }
   );
 
+  app.post(
+    '/api/question-links/batch-delete',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const ids = Array.from(
+        new Set(
+          rawIds
+            .map((v) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''))
+            .filter((v) => v.length > 0 && v.length <= 128)
+        )
+      ).slice(0, 500);
+
+      if (ids.length === 0) {
+        res.status(400).json({error: 'Select at least one link to delete.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const idSet = new Set(ids);
+        const before = sampleStore.contents.length;
+        sampleStore.contents = sampleStore.contents.filter((c) => !idSet.has(c.id));
+        const deletedCount = before - sampleStore.contents.length;
+        res.json({ok: true, demoMode: true, deletedCount, deletedIds: ids});
+        return;
+      }
+
+      try {
+        // Chunk .in('id', ...) calls so large bulk deletes stay well within PostgREST URL limits.
+        const chunkSize = 100;
+        const deletedIds: string[] = [];
+        for (let i = 0; i < ids.length; i += chunkSize) {
+          const chunk = ids.slice(i, i + chunkSize);
+          const {data, error} = await supabase
+            .from('learning_contents')
+            .delete()
+            .in('id', chunk)
+            .in('content_type', ['question_json', 'entrance_json'])
+            .select('id');
+          if (error) throw error;
+          if (Array.isArray(data)) {
+            for (const row of data) {
+              if (row && typeof (row as {id?: unknown}).id === 'string') {
+                deletedIds.push((row as {id: string}).id);
+              }
+            }
+          }
+        }
+        invalidateQuestionDataCaches();
+        const finalIds = deletedIds.length > 0 ? deletedIds : ids;
+        res.json({
+          ok: true,
+          deletedCount: finalIds.length,
+          deletedIds: finalIds,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(
+            err,
+            'Failed to bulk delete question links from Supabase.'
+          ),
+        });
+      }
+    }
+  );
+
   const inspectQuestionJsonLink = async (
     rawUrl: string,
     hintContentType?: 'question_json' | 'entrance_json'
