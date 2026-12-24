@@ -13,6 +13,7 @@ import {
   EyeOff,
   FileJson2,
   GraduationCap,
+  Layers,
   Link2,
   Loader2,
   Pencil,
@@ -26,6 +27,7 @@ import {
 import type {
   AdminTab,
   LearningContent,
+  QuestionLinkBatchCheckResult,
   QuestionLinkCheckResponse,
 } from '../types/admin';
 import {apiRequest, getAuthToken} from '../lib/api';
@@ -47,7 +49,7 @@ interface QuestionsViewProps {
   onNavigate?: (tab: AdminTab) => void;
 }
 
-type SubTab = 'all' | 'practice' | 'entrance' | 'map';
+type SubTab = 'all' | 'practice' | 'entrance' | 'missing' | 'map';
 type LinkType = 'question_json' | 'entrance_json';
 
 interface QuestionLinksResponse {
@@ -144,6 +146,45 @@ const buildAutoTitle = (
   return `Grade ${grade} ${cleanSubj} Unit ${unitNumber}${partSuffix} Questions`;
 };
 
+const parseUnitsText = (raw: string): number[] => {
+  const picked = new Set<number>();
+  for (const token of raw.trim().split(/[,\s;]+/)) {
+    if (!token) continue;
+    const rangeMatch = token.match(/^(\d{1,2})\s*[-–]\s*(\d{1,2})$/);
+    if (rangeMatch) {
+      const a = Number(rangeMatch[1]);
+      const b = Number(rangeMatch[2]);
+      const lo = Math.max(1, Math.min(a, b));
+      const hi = Math.min(99, Math.max(a, b));
+      for (let x = lo; x <= hi; x++) picked.add(x);
+    } else if (/^\d{1,2}$/.test(token)) {
+      const n = Number(token);
+      if (n >= 1 && n <= 99) picked.add(n);
+    }
+  }
+  return Array.from(picked).sort((a, b) => a - b);
+};
+
+interface BatchDraftRow {
+  id: string;
+  url: string;
+  resolvedUrl: string;
+  ok: boolean;
+  error?: string;
+  content_type: LinkType;
+  grade: number;
+  stream: string;
+  subject: string;
+  unitsText: string;
+  examYear: string;
+  title: string;
+  description: string;
+  total: number;
+  types: {mcq: number; trueFalse: number; fillBlank: number};
+  is_active: boolean;
+  selected: boolean;
+}
+
 const triggerJsonDownload = (content: string, fileName: string) => {
   const blob = new Blob([content], {type: 'application/json;charset=utf-8'});
   const url = URL.createObjectURL(blob);
@@ -180,6 +221,10 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
 
   const [mapGrade, setMapGrade] = useState<number>(12);
+  const [missingGradeFilter, setMissingGradeFilter] = useState<'all' | '9' | '10' | '11' | '12'>('all');
+  const [missingSubjectFilter, setMissingSubjectFilter] = useState<string>('all');
+  const [missingViewMode, setMissingViewMode] = useState<'remaining' | 'complete' | 'all'>('remaining');
+  const [missingSearch, setMissingSearch] = useState('');
 
   // Add / Edit modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -209,6 +254,16 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [checkingFormLink, setCheckingFormLink] = useState(false);
   const [formCheckResult, setFormCheckResult] = useState<QuestionLinkCheckResponse | null>(null);
   const [formCheckError, setFormCheckError] = useState<string | null>(null);
+  const [autoFilledFields, setAutoFilledFields] = useState<string[]>([]);
+
+  // Multiple JSON links batch auto-detect modal
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchUrlsText, setBatchUrlsText] = useState('');
+  const [batchHintType, setBatchHintType] = useState<'auto' | LinkType>('auto');
+  const [batchChecking, setBatchChecking] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchRows, setBatchRows] = useState<BatchDraftRow[]>([]);
+  const [batchSaving, setBatchSaving] = useState(false);
 
   // Row actions state
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -414,12 +469,138 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     return getCurriculumUnits(activeSubj, form.grade);
   }, [form.subject, form.customSubject, form.grade]);
 
+  // Exact Database Coverage & Remaining Units Breakdown (by Grade, Subject, Unit)
+  const coverage = useMemo(() => {
+    const grades = [9, 10, 11, 12] as const;
+    type SubjectCoverageRow = {
+      key: string;
+      grade: number;
+      subject: string;
+      totalUnits: number;
+      linkedUnits: number[];
+      missingUnits: Array<{unitNumber: number; title: string}>;
+      missingCount: number;
+      pct: number;
+    };
+    type GradeCoverageSummary = {
+      grade: number;
+      totalUnits: number;
+      linkedUnits: number;
+      missingUnits: number;
+      totalSubjects: number;
+      completeSubjects: number;
+      pct: number;
+    };
+
+    const subjectRows: SubjectCoverageRow[] = [];
+    const gradeSummaries: GradeCoverageSummary[] = [];
+    let grandTotalUnits = 0;
+    let grandLinkedUnits = 0;
+
+    for (const g of grades) {
+      let gTotal = 0;
+      let gLinked = 0;
+      let gSubjects = 0;
+      let gCompleteSubjects = 0;
+
+      for (const subj of OFFICIAL_CURRICULUM_SUBJECTS) {
+        const units = CURRICULUM_CATALOG[subj]?.[g] || [];
+        if (units.length === 0) continue;
+        gSubjects += 1;
+
+        const linkedNums: number[] = [];
+        const missingList: Array<{unitNumber: number; title: string}> = [];
+
+        for (const u of units) {
+          const key = `${g}|${subj.toLowerCase()}|${u.unitNumber}`;
+          if ((practiceIndex.get(key)?.length || 0) > 0) {
+            linkedNums.push(u.unitNumber);
+          } else {
+            missingList.push({unitNumber: u.unitNumber, title: u.enUnit});
+          }
+        }
+
+        const total = units.length;
+        const pct = total > 0 ? Math.round((linkedNums.length / total) * 100) : 0;
+        gTotal += total;
+        gLinked += linkedNums.length;
+        if (missingList.length === 0) gCompleteSubjects += 1;
+
+        subjectRows.push({
+          key: `${g}-${subj}`,
+          grade: g,
+          subject: subj,
+          totalUnits: total,
+          linkedUnits: linkedNums,
+          missingUnits: missingList,
+          missingCount: missingList.length,
+          pct,
+        });
+      }
+
+      grandTotalUnits += gTotal;
+      grandLinkedUnits += gLinked;
+      gradeSummaries.push({
+        grade: g,
+        totalUnits: gTotal,
+        linkedUnits: gLinked,
+        missingUnits: gTotal - gLinked,
+        totalSubjects: gSubjects,
+        completeSubjects: gCompleteSubjects,
+        pct: gTotal > 0 ? Math.round((gLinked / gTotal) * 100) : 0,
+      });
+    }
+
+    const entranceMissingSubjects = ENTRANCE_SUBJECTS.filter((subj) => {
+      const norm = normalizeSubjectName(subj).toLowerCase();
+      return (entranceBySubject.get(norm)?.length || 0) === 0;
+    });
+
+    const entranceCoveredCount = ENTRANCE_SUBJECTS.length - entranceMissingSubjects.length;
+
+    return {
+      grandTotalUnits,
+      grandLinkedUnits,
+      grandMissingUnits: grandTotalUnits - grandLinkedUnits,
+      grandPct:
+        grandTotalUnits > 0
+          ? Math.round((grandLinkedUnits / grandTotalUnits) * 100)
+          : 0,
+      gradeSummaries,
+      subjectRows,
+      entranceTotalSubjects: ENTRANCE_SUBJECTS.length,
+      entranceCoveredCount,
+      entranceMissingSubjects,
+    };
+  }, [practiceIndex, entranceBySubject]);
+
+  const filteredMissingRows = useMemo(() => {
+    const q = missingSearch.trim().toLowerCase();
+    return coverage.subjectRows.filter((row) => {
+      if (missingGradeFilter !== 'all' && String(row.grade) !== missingGradeFilter) {
+        return false;
+      }
+      if (
+        missingSubjectFilter !== 'all' &&
+        row.subject.toLowerCase() !== missingSubjectFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (missingViewMode === 'remaining' && row.missingCount === 0) return false;
+      if (missingViewMode === 'complete' && row.missingCount > 0) return false;
+      if (!q) return true;
+      const unitsText = row.missingUnits.map((u) => `u${u.unitNumber} unit ${u.unitNumber} ${u.title}`).join(' ');
+      return `grade ${row.grade} g${row.grade} ${row.subject} ${unitsText}`.toLowerCase().includes(q);
+    });
+  }, [coverage.subjectRows, missingGradeFilter, missingSubjectFilter, missingViewMode, missingSearch]);
+
   const openAddModal = useCallback(
     (preset?: {
       content_type?: LinkType;
       grade?: number;
       subject?: string;
       unit_number?: number;
+      unit_numbers?: number[];
       stream?: string;
       title?: string;
     }) => {
@@ -437,8 +618,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         (subjectFilter !== 'all' && subjectFilter
           ? subjectFilter
           : validSubjects[0] || 'Mathematics');
-      const unitNumber =
-        preset?.unit_number || (unitFilter !== 'all' ? Number(unitFilter) : 1);
+      const presetUnits =
+        preset?.unit_numbers && preset.unit_numbers.length > 0
+          ? Array.from(new Set(preset.unit_numbers)).sort((a, b) => a - b)
+          : [preset?.unit_number || (unitFilter !== 'all' ? Number(unitFilter) : 1)];
+      const unitNumber = presetUnits[0];
       const stream = preset?.stream || DEFAULT_STREAM_FOR_SUBJECT(subject, grade);
       const title =
         preset?.title ||
@@ -452,7 +636,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         subject,
         customSubject: '',
         unit_number: unitNumber,
-        unit_numbers: [unitNumber],
+        unit_numbers: presetUnits,
         part_number: 1,
         order_index: 1,
         examYear: '',
@@ -466,6 +650,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
       setFormError(null);
       setFormCheckResult(null);
       setFormCheckError(null);
+      setAutoFilledFields([]);
       setModalOpen(true);
     },
     [subTab, gradeFilter, subjectFilter, unitFilter]
@@ -510,6 +695,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     setFormError(null);
     setFormCheckResult(null);
     setFormCheckError(null);
+    setAutoFilledFields([]);
     setModalOpen(true);
   }, []);
 
@@ -644,26 +830,354 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     setCheckingFormLink(true);
     setFormCheckError(null);
     setFormCheckResult(null);
+    setAutoFilledFields([]);
     try {
       const res = await apiRequest<QuestionLinkCheckResponse>('/api/question-links/check', {
         method: 'POST',
         body: JSON.stringify({
           url: cleanUrl,
-          content_type: form.content_type,
         }),
       });
       setFormCheckResult(res);
-      setForm((prev) => ({
-        ...prev,
-        questions_url: res.resolvedUrl || prev.questions_url,
-        description: prev.description.trim() ? prev.description : res.description,
-      }));
+
+      const filled: string[] = [];
+      setForm((prev) => {
+        const nextType: LinkType =
+          res.detectedContentType === 'entrance_json' || res.detectedContentType === 'question_json'
+            ? res.detectedContentType
+            : prev.content_type;
+        if (res.detectedContentType) {
+          filled.push(nextType === 'entrance_json' ? 'Entrance Exam' : 'Practice');
+        }
+
+        const nextGrade =
+          res.detectedGrade && [9, 10, 11, 12].includes(res.detectedGrade)
+            ? res.detectedGrade
+            : nextType === 'entrance_json'
+              ? 12
+              : prev.grade;
+        if (res.detectedGrade) {
+          filled.push(`Grade ${nextGrade}`);
+        }
+
+        let nextSubject = prev.subject;
+        let nextCustomSubject = prev.customSubject;
+        let activeSubj = prev.subject === '__custom__' ? prev.customSubject : prev.subject;
+
+        if (res.detectedSubject) {
+          const normDetected = normalizeSubjectName(res.detectedSubject) || res.detectedSubject;
+          const avail =
+            nextType === 'entrance_json'
+              ? [...ENTRANCE_SUBJECTS]
+              : Array.from(
+                  new Set([
+                    ...(getSubjectsForGrade(nextGrade).length > 0
+                      ? getSubjectsForGrade(nextGrade)
+                      : OFFICIAL_CURRICULUM_SUBJECTS),
+                    'Aptitude / SAT',
+                    'Amharic',
+                  ])
+                );
+          const matched = avail.find(
+            (s) =>
+              s.toLowerCase() === res.detectedSubject!.toLowerCase() ||
+              s.toLowerCase() === normDetected.toLowerCase()
+          );
+          if (matched) {
+            nextSubject = matched;
+            nextCustomSubject = '';
+            activeSubj = matched;
+          } else {
+            nextSubject = '__custom__';
+            nextCustomSubject = normDetected;
+            activeSubj = normDetected;
+          }
+          filled.push(activeSubj);
+        }
+
+        const nextStream =
+          res.detectedStream && ['General', 'Natural', 'Social'].includes(res.detectedStream)
+            ? res.detectedStream
+            : DEFAULT_STREAM_FOR_SUBJECT(activeSubj, nextGrade);
+
+        const nextUnits =
+          res.detectedUnits && res.detectedUnits.length > 0
+            ? Array.from(new Set(res.detectedUnits)).sort((a, b) => a - b)
+            : prev.unit_numbers;
+        if (res.detectedUnits && res.detectedUnits.length > 0) {
+          filled.push(nextUnits.map((u) => `U${u}`).join(', '));
+        }
+
+        const nextExamYear = res.detectedExamYear || prev.examYear;
+        if (res.detectedExamYear && nextType === 'entrance_json') {
+          filled.push(res.detectedExamYear);
+        }
+
+        const nextPrimaryUnit = nextUnits[0] || 1;
+        const nextTitle =
+          res.detectedTitle?.trim() ||
+          buildAutoTitle(
+            nextType,
+            nextGrade,
+            activeSubj,
+            nextPrimaryUnit,
+            prev.part_number,
+            nextExamYear
+          );
+
+        return {
+          ...prev,
+          content_type: nextType,
+          grade: nextGrade,
+          stream: nextStream,
+          subject: nextSubject,
+          customSubject: nextCustomSubject,
+          unit_numbers: nextUnits,
+          unit_number: nextPrimaryUnit,
+          examYear: nextExamYear,
+          title: nextTitle,
+          questions_url: res.resolvedUrl || prev.questions_url,
+          description: res.description || prev.description,
+        };
+      });
+      setTitleManuallyEdited(false);
+      setAutoFilledFields(filled);
     } catch (err) {
       setFormCheckError(
         err instanceof Error ? err.message : 'Could not check JSON link.'
       );
     } finally {
       setCheckingFormLink(false);
+    }
+  };
+
+  const openBatchModal = useCallback(() => {
+    setBatchError(null);
+    setBatchModalOpen(true);
+  }, []);
+
+  const handlePasteBatchUrls = async () => {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (text) {
+        setBatchUrlsText((prev) => (prev.trim() ? `${prev.trim()}\n${text}` : text));
+      }
+    } catch {
+      setBatchError('Clipboard permission denied. Paste links using Ctrl+V.');
+    }
+  };
+
+  const handleBatchCheckUrls = async () => {
+    const rawTokens = batchUrlsText
+      .split(/[\r\n\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^https?:\/\//i.test(s));
+    const uniqueUrls = Array.from(new Set(rawTokens)).slice(0, 40);
+    if (uniqueUrls.length === 0) {
+      setBatchError('Paste at least one valid https:// JSON link (one per line).');
+      return;
+    }
+
+    setBatchChecking(true);
+    setBatchError(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        total: number;
+        validCount: number;
+        results: QuestionLinkBatchCheckResult[];
+      }>('/api/question-links/check-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          urls: uniqueUrls,
+          content_type: batchHintType === 'auto' ? undefined : batchHintType,
+        }),
+      });
+
+      const drafts: BatchDraftRow[] = (res.results || []).map((r, idx) => {
+        const type: LinkType =
+          r.detectedContentType === 'entrance_json' || r.detectedContentType === 'question_json'
+            ? r.detectedContentType
+            : batchHintType !== 'auto'
+              ? batchHintType
+              : 'question_json';
+        const grade =
+          r.detectedGrade && [9, 10, 11, 12].includes(r.detectedGrade)
+            ? r.detectedGrade
+            : type === 'entrance_json'
+              ? 12
+              : 12;
+        const subject = r.detectedSubject
+          ? normalizeSubjectName(r.detectedSubject) || r.detectedSubject
+          : 'Mathematics';
+        const stream =
+          r.detectedStream && ['General', 'Natural', 'Social'].includes(r.detectedStream)
+            ? r.detectedStream
+            : DEFAULT_STREAM_FOR_SUBJECT(subject, grade);
+        const units =
+          r.detectedUnits && r.detectedUnits.length > 0 ? r.detectedUnits : [1];
+        const examYear = r.detectedExamYear || '';
+        const title =
+          r.detectedTitle?.trim() ||
+          buildAutoTitle(type, grade, subject, units[0], 1, examYear);
+
+        return {
+          id: `batch-${Date.now()}-${idx}`,
+          url: r.url,
+          resolvedUrl: r.resolvedUrl || r.url,
+          ok: Boolean(r.ok),
+          error: r.error,
+          content_type: type,
+          grade,
+          stream,
+          subject,
+          unitsText: units.join(', '),
+          examYear,
+          title,
+          description: r.description || '',
+          total: r.total || 0,
+          types: r.types || {mcq: 0, trueFalse: 0, fillBlank: 0},
+          is_active: true,
+          selected: Boolean(r.ok),
+        };
+      });
+
+      setBatchRows(drafts);
+      if (drafts.filter((d) => d.ok).length === 0) {
+        setBatchError('None of those links returned valid question JSON. Check the errors below.');
+      }
+    } catch (err) {
+      setBatchError(
+        err instanceof Error ? err.message : 'Failed to check JSON links.'
+      );
+    } finally {
+      setBatchChecking(false);
+    }
+  };
+
+  const updateBatchRow = useCallback(
+    (id: string, patch: Partial<BatchDraftRow>) => {
+      setBatchRows((prev) =>
+        prev.map((row) => {
+          if (row.id !== id) return row;
+          const next = {...row, ...patch};
+          if (patch.grade !== undefined || patch.subject !== undefined) {
+            next.stream = DEFAULT_STREAM_FOR_SUBJECT(next.subject, next.grade);
+          }
+          if (
+            patch.title === undefined &&
+            (patch.content_type !== undefined ||
+              patch.grade !== undefined ||
+              patch.subject !== undefined ||
+              patch.unitsText !== undefined ||
+              patch.examYear !== undefined)
+          ) {
+            const parsed = parseUnitsText(next.unitsText);
+            const firstU = parsed[0] || 1;
+            next.title = buildAutoTitle(
+              next.content_type,
+              next.grade,
+              next.subject,
+              firstU,
+              1,
+              next.examYear
+            );
+          }
+          return next;
+        })
+      );
+    },
+    []
+  );
+
+  const removeBatchRow = useCallback((id: string) => {
+    setBatchRows((prev) => prev.filter((r) => r.id !== id));
+  }, []);
+
+  const batchSummary = useMemo(() => {
+    let selectedLinks = 0;
+    let totalRowsToSave = 0;
+    let totalQuestions = 0;
+    for (const r of batchRows) {
+      if (!r.ok || !r.selected) continue;
+      const units = parseUnitsText(r.unitsText);
+      if (units.length === 0 || !r.subject.trim()) continue;
+      selectedLinks += 1;
+      totalRowsToSave += units.length;
+      totalQuestions += r.total;
+    }
+    return {
+      selectedLinks,
+      totalRowsToSave,
+      totalQuestions,
+      validCount: batchRows.filter((r) => r.ok).length,
+      failedCount: batchRows.filter((r) => !r.ok).length,
+    };
+  }, [batchRows]);
+
+  const handleBatchConfirmSave = async () => {
+    const payloadItems = batchRows
+      .filter((r) => r.ok && r.selected && r.subject.trim())
+      .map((r) => {
+        const unitNumbers = parseUnitsText(r.unitsText);
+        if (unitNumbers.length === 0) return null;
+        return {
+          content_type: r.content_type,
+          grade: r.grade,
+          stream: r.stream || DEFAULT_STREAM_FOR_SUBJECT(r.subject, r.grade),
+          subject: r.subject.trim(),
+          unit_number: unitNumbers[0],
+          unit_numbers: unitNumbers,
+          part_number: 1,
+          order_index: 1,
+          title: unitNumbers.length > 1 ? '' : r.title.trim(),
+          questions_url: r.resolvedUrl || r.url,
+          description: r.description.trim() || null,
+          is_active: r.is_active,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    if (payloadItems.length === 0) {
+      setBatchError('Select at least one valid link with a subject and unit number.');
+      return;
+    }
+
+    setBatchSaving(true);
+    setBatchError(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        count: number;
+        items: LearningContent[];
+      }>('/api/question-links/batch', {
+        method: 'POST',
+        body: JSON.stringify({items: payloadItems}),
+      });
+      const created = Array.isArray(res.items) ? res.items : [];
+      setItems((prev) => {
+        const next = [...created, ...prev].sort(
+          (a, b) =>
+            a.grade - b.grade ||
+            a.subject.localeCompare(b.subject) ||
+            a.unit_number - b.unit_number ||
+            a.part_number - b.part_number
+        );
+        if (linksCache) linksCache = {...linksCache, items: next, savedAt: Date.now()};
+        return next;
+      });
+      setBatchModalOpen(false);
+      setBatchUrlsText('');
+      setBatchRows([]);
+      showNotice(
+        `Saved ${created.length} link(s) from ${payloadItems.length} JSON file(s) to Supabase.`
+      );
+    } catch (err) {
+      setBatchError(
+        err instanceof Error ? err.message : 'Failed to save batch links to Supabase.'
+      );
+    } finally {
+      setBatchSaving(false);
     }
   };
 
@@ -1045,6 +1559,15 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
 
           <button
             type="button"
+            onClick={openBatchModal}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-lg border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 text-xs sm:text-sm font-semibold text-sky-800 dark:text-sky-300 transition-colors cursor-pointer"
+          >
+            <Layers className="w-4 h-4" />
+            <span>Multiple Links</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => openAddModal({content_type: 'entrance_json', grade: 12})}
             className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-lg border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs sm:text-sm font-semibold text-amber-800 dark:text-amber-300 transition-colors cursor-pointer"
           >
@@ -1093,7 +1616,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
       )}
 
       {/* Instant KPI Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4">
           <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
             <span className="text-xs font-medium">Total Links</span>
@@ -1109,16 +1632,36 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4">
           <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
-            <span className="text-xs font-medium">Practice Packs</span>
+            <span className="text-xs font-medium">Linked Units</span>
             <BookOpen className="w-4 h-4 text-emerald-500" />
           </div>
-          <p className="mt-1.5 text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {stats.practiceCount.toLocaleString()}
+          <p className="mt-1.5 text-xl sm:text-2xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+            {coverage.grandLinkedUnits}
+            <span className="text-sm font-medium text-slate-400 dark:text-slate-500">
+              {' '}/ {coverage.grandTotalUnits}
+            </span>
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            Unit question JSON links
+            {coverage.grandPct}% complete ({stats.practiceCount} packs)
           </p>
         </div>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('missing')}
+          className="text-left rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/25 hover:bg-amber-50 dark:hover:bg-amber-950/40 p-3.5 sm:p-4 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-amber-800 dark:text-amber-300">
+            <span className="text-xs font-semibold">Remaining Units</span>
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+          </div>
+          <p className="mt-1.5 text-xl sm:text-2xl font-bold text-amber-900 dark:text-amber-200 tabular-nums">
+            {coverage.grandMissingUnits.toLocaleString()}
+          </p>
+          <p className="mt-0.5 text-[11px] text-amber-700/90 dark:text-amber-400/90">
+            Missing from DB · Tap to view
+          </p>
+        </button>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4">
           <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
@@ -1129,11 +1672,12 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
             {stats.entranceCount.toLocaleString()}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            National exam JSON links
+            {coverage.entranceCoveredCount}/{coverage.entranceTotalSubjects} subj ·{' '}
+            {coverage.entranceMissingSubjects.length} missing
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4">
+        <div className="col-span-2 sm:col-span-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4">
           <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
             <span className="text-xs font-medium">Questions Listed</span>
             <GraduationCap className="w-4 h-4 text-sky-500" />
@@ -1156,10 +1700,16 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         {(
           [
             {id: 'all', label: 'All Links', count: stats.total},
-            {id: 'practice', label: 'Practice Questions', count: stats.practiceCount},
+            {id: 'practice', label: 'Practice', count: stats.practiceCount},
             {id: 'entrance', label: 'Entrance Exams', count: stats.entranceCount},
+            {
+              id: 'missing',
+              label: 'Remaining / Missing',
+              count: coverage.grandMissingUnits,
+              alert: coverage.grandMissingUnits > 0,
+            },
             {id: 'map', label: 'Curriculum Map', count: null},
-          ] as Array<{id: SubTab; label: string; count: number | null}>
+          ] as Array<{id: SubTab; label: string; count: number | null; alert?: boolean}>
         ).map((tab) => {
           const active = subTab === tab.id;
           return (
@@ -1169,7 +1719,9 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               onClick={() => setSubTab(tab.id)}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
                 active
-                  ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400'
+                  ? tab.alert
+                    ? 'border-amber-500 text-amber-800 dark:text-amber-300'
+                    : 'border-emerald-600 text-emerald-700 dark:text-emerald-400'
                   : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
@@ -1177,9 +1729,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               {tab.count !== null && (
                 <span
                   className={`text-[11px] tabular-nums px-1.5 py-0.5 rounded-md ${
-                    active
-                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                    tab.alert
+                      ? active
+                        ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200'
+                        : 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                      : active
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
                   }`}
                 >
                   {tab.count}
@@ -1191,7 +1747,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
       </div>
 
       {/* List View: All / Practice / Entrance */}
-      {subTab !== 'map' && (
+      {(subTab === 'all' || subTab === 'practice' || subTab === 'entrance') && (
         <div className="space-y-4">
           {/* Filter Bar */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
@@ -1655,6 +2211,304 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
         </div>
       )}
 
+      {/* Remaining / Missing from Database Tab */}
+      {subTab === 'missing' && (
+        <div className="space-y-5">
+          {/* Grade Summary Cards */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {coverage.gradeSummaries.map((gs) => {
+              const selected = missingGradeFilter === String(gs.grade);
+              return (
+                <button
+                  key={`gs-${gs.grade}`}
+                  type="button"
+                  onClick={() =>
+                    setMissingGradeFilter(selected ? 'all' : (String(gs.grade) as '9' | '10' | '11' | '12'))
+                  }
+                  className={`text-left rounded-xl border p-3.5 sm:p-4 transition-all cursor-pointer ${
+                    selected
+                      ? 'border-amber-500 bg-amber-50/70 dark:bg-amber-950/35 ring-2 ring-amber-500/20'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-amber-300 dark:hover:border-amber-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Grade {gs.grade}
+                    </span>
+                    <span
+                      className={`text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-md ${
+                        gs.missingUnits === 0
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                      }`}
+                    >
+                      {gs.missingUnits === 0
+                        ? 'Complete'
+                        : `${gs.missingUnits} left`}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${
+                        gs.pct === 100 ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                      style={{width: `${gs.pct}%`}}
+                    />
+                  </div>
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span>
+                      {gs.linkedUnits}/{gs.totalUnits} units done
+                    </span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">
+                      {gs.pct}%
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Filters */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5">
+              <div className="relative lg:col-span-4">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={missingSearch}
+                  onChange={(e) => setMissingSearch(e.target.value)}
+                  placeholder="Search grade, subject, or unit name..."
+                  className="w-full h-9 pl-9 pr-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                />
+              </div>
+
+              <select
+                value={missingGradeFilter}
+                onChange={(e) =>
+                  setMissingGradeFilter(e.target.value as 'all' | '9' | '10' | '11' | '12')
+                }
+                aria-label="Filter missing by grade"
+                className="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm text-slate-800 dark:text-slate-200 lg:col-span-2"
+              >
+                <option value="all">All Grades</option>
+                <option value="9">Grade 9</option>
+                <option value="10">Grade 10</option>
+                <option value="11">Grade 11</option>
+                <option value="12">Grade 12</option>
+              </select>
+
+              <select
+                value={missingSubjectFilter}
+                onChange={(e) => setMissingSubjectFilter(e.target.value)}
+                aria-label="Filter missing by subject"
+                className="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm text-slate-800 dark:text-slate-200 lg:col-span-3"
+              >
+                <option value="all">All Subjects</option>
+                {OFFICIAL_CURRICULUM_SUBJECTS.map((subj) => (
+                  <option key={`ms-${subj}`} value={subj}>
+                    {subj}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={missingViewMode}
+                onChange={(e) =>
+                  setMissingViewMode(e.target.value as 'remaining' | 'complete' | 'all')
+                }
+                aria-label="Filter completion status"
+                className="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm text-slate-800 dark:text-slate-200 lg:col-span-3"
+              >
+                <option value="remaining">Remaining Only</option>
+                <option value="all">All Subjects (Done + Left)</option>
+                <option value="complete">Completed Only</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Subject-by-Subject Remaining Cards */}
+          {filteredMissingRows.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 p-10 text-center">
+              <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
+              <h3 className="mt-2.5 text-sm font-bold text-slate-900 dark:text-slate-100">
+                {missingViewMode === 'remaining'
+                  ? 'No missing units match this filter!'
+                  : 'No subjects match your filter.'}
+              </h3>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {missingViewMode === 'remaining'
+                  ? 'Every unit in this selection already has a link saved in Supabase.'
+                  : 'Try clearing filters to see all grades and subjects.'}
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {filteredMissingRows.map((row) => {
+                const isDone = row.missingCount === 0;
+                return (
+                  <div
+                    key={row.key}
+                    className={`rounded-xl border p-4 space-y-3 ${
+                      isDone
+                        ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/15'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                            G{row.grade}
+                          </span>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {row.subject}
+                          </h3>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {row.linkedUnits.length} of {row.totalUnits} units in DB ({row.pct}%)
+                        </p>
+                      </div>
+
+                      {isDone ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[11px] font-semibold shrink-0">
+                          <CheckCircle2 className="w-3 h-3" />
+                          Complete
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openAddModal({
+                              content_type: 'question_json',
+                              grade: row.grade,
+                              subject: row.subject,
+                              unit_numbers: row.missingUnits.map((u) => u.unitNumber),
+                              stream: DEFAULT_STREAM_FOR_SUBJECT(row.subject, row.grade),
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 border border-amber-200 dark:border-amber-800/70 text-[11px] font-semibold text-amber-900 dark:text-amber-300 transition-colors shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Add All ({row.missingCount})
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Progress bar */}
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          isDone ? 'bg-emerald-500' : 'bg-amber-500'
+                        }`}
+                        style={{width: `${row.pct}%`}}
+                      />
+                    </div>
+
+                    {/* Missing Unit Chips */}
+                    {row.missingUnits.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                          Remaining Units ({row.missingUnits.length}):
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {row.missingUnits.map((mu) => (
+                            <button
+                              key={`${row.key}-m-${mu.unitNumber}`}
+                              type="button"
+                              onClick={() =>
+                                openAddModal({
+                                  content_type: 'question_json',
+                                  grade: row.grade,
+                                  subject: row.subject,
+                                  unit_number: mu.unitNumber,
+                                  stream: DEFAULT_STREAM_FOR_SUBJECT(row.subject, row.grade),
+                                })
+                              }
+                              title={`${mu.title} — Click to add link`}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-dashed border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-[11px] font-semibold text-amber-900 dark:text-amber-200 transition-colors cursor-pointer"
+                            >
+                              <span>U{mu.unitNumber}</span>
+                              <span className="max-w-[130px] truncate font-normal opacity-80 hidden sm:inline">
+                                {mu.title.replace(/^Unit \d+:\s*/i, '')}
+                              </span>
+                              <Plus className="w-3 h-3 shrink-0 opacity-75" />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Already Linked Units (shown in All / Complete modes) */}
+                    {missingViewMode !== 'remaining' && row.linkedUnits.length > 0 && (
+                      <div className="space-y-1 pt-1 border-t border-slate-100 dark:border-slate-800">
+                        <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Already in Supabase ({row.linkedUnits.length}):
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {row.linkedUnits.map((uNum) => (
+                            <span
+                              key={`${row.key}-d-${uNum}`}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold"
+                            >
+                              <Check className="w-2.5 h-2.5" />
+                              U{uNum}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Missing Grade 12 Entrance Exams */}
+          <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/40 dark:bg-amber-950/15 p-4 space-y-3">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                <Award className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Remaining Entrance Exam Subjects (
+                  {coverage.entranceMissingSubjects.length} of{' '}
+                  {coverage.entranceTotalSubjects} missing)
+                </h3>
+              </div>
+              <span className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                {coverage.entranceCoveredCount} covered
+              </span>
+            </div>
+
+            {coverage.entranceMissingSubjects.length === 0 ? (
+              <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                All Entrance Exam subjects have at least one link in Supabase!
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {coverage.entranceMissingSubjects.map((subj) => (
+                  <button
+                    key={`miss-ent-${subj}`}
+                    type="button"
+                    onClick={() =>
+                      openAddModal({
+                        content_type: 'entrance_json',
+                        grade: 12,
+                        subject: subj,
+                        unit_number: 1,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-950/40 text-xs font-semibold text-amber-900 dark:text-amber-200 transition-colors cursor-pointer"
+                  >
+                    <span>{subj}</span>
+                    <Plus className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Curriculum Map Tab */}
       {subTab === 'map' && (
         <div className="space-y-5">
@@ -1959,7 +2813,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
                         <CheckCircle2 className="w-4 h-4" />
-                        Valid JSON — {formCheckResult.total.toLocaleString()} questions found
+                        Auto-detected — {formCheckResult.total.toLocaleString()} questions found
                       </span>
                       <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
                         <span>MCQ: {formCheckResult.types.mcq}</span>
@@ -1969,34 +2823,33 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                         <span>Blank: {formCheckResult.types.fillBlank}</span>
                       </div>
                     </div>
+                    {autoFilledFields.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                        <span className="text-[11px] font-medium text-emerald-900 dark:text-emerald-200">
+                          Auto-filled:
+                        </span>
+                        {autoFilledFields.map((label, idx) => (
+                          <span
+                            key={`${label}-${idx}`}
+                            className="inline-flex items-center px-2 py-0.5 rounded bg-white/90 dark:bg-emerald-900/50 border border-emerald-200 dark:border-emerald-700 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200"
+                          >
+                            {label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2">
                       Sample: {formCheckResult.sample[0]?.question_text}
                     </div>
-                    {formCheckResult.detectedUnits &&
-                      formCheckResult.detectedUnits.length > 0 && (
-                        <div className="flex items-center justify-between gap-2 pt-1 flex-wrap border-t border-emerald-200/70 dark:border-emerald-800/50">
-                          <span className="text-[11px] text-emerald-800 dark:text-emerald-300">
-                            Detected units:{' '}
-                            <strong>
-                              {formCheckResult.detectedUnits
-                                .map((u) => `U${u}`)
-                                .join(', ')}
-                            </strong>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateFormField(
-                                'unit_numbers',
-                                formCheckResult.detectedUnits || [1]
-                              )
-                            }
-                            className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 underline hover:opacity-80 cursor-pointer"
-                          >
-                            Select detected units
-                          </button>
-                        </div>
-                      )}
+                    <p className="text-[11px] font-medium text-emerald-800/90 dark:text-emerald-300/90 pt-1 border-t border-emerald-200/70 dark:border-emerald-800/50">
+                      Review the auto-filled details below and click{' '}
+                      <strong>
+                        {form.unit_numbers.length > 1
+                          ? `Save ${form.unit_numbers.length} Unit Links`
+                          : 'Save to Supabase'}
+                      </strong>{' '}
+                      to confirm.
+                    </p>
                   </div>
                 )}
               </div>
@@ -2484,6 +3337,326 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     Save Count to Supabase
                   </button>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Multiple JSON Links — Auto-Detect & Confirm Modal */}
+      {batchModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-2.5 sm:p-4 backdrop-blur-xs">
+          <div className="w-full max-w-4xl max-h-[93vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            {/* Header */}
+            <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="min-w-0 pr-3">
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                  <span>Multiple JSON Links (Auto-Detect)</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Paste multiple links, auto-detect Grade, Subject &amp; Unit, review, and confirm once
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="overflow-y-auto flex-1 px-4 sm:px-5 py-4 space-y-4">
+              {batchError && (
+                <div className="flex items-center gap-2 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span className="flex-1">{batchError}</span>
+                </div>
+              )}
+
+              {/* Step 1: Paste URLs */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <label className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    1. Paste JSON Links (one URL per line, max 40)
+                  </label>
+                  <div className="flex items-center gap-2.5">
+                    <select
+                      value={batchHintType}
+                      onChange={(e) => setBatchHintType(e.target.value as 'auto' | LinkType)}
+                      aria-label="Default type detection mode"
+                      className="h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] text-slate-700 dark:text-slate-200"
+                    >
+                      <option value="auto">Auto-detect type</option>
+                      <option value="question_json">Force Practice</option>
+                      <option value="entrance_json">Force Entrance Exam</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handlePasteBatchUrls}
+                      className="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                    >
+                      Paste
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={4}
+                  value={batchUrlsText}
+                  onChange={(e) => setBatchUrlsText(e.target.value)}
+                  placeholder={`https://huggingface.co/datasets/.../resolve/main/g12_physics_u1.json\nhttps://huggingface.co/datasets/.../resolve/main/g12_physics_u2.json\nhttps://huggingface.co/datasets/.../resolve/main/g12_chemistry_2016_entrance.json`}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                />
+
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {batchUrlsText
+                      .split(/[\r\n\s]+/)
+                      .filter((s) => /^https?:\/\//i.test(s.trim())).length}{' '}
+                    link(s) detected in text
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleBatchCheckUrls}
+                    disabled={batchChecking || !batchUrlsText.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+                  >
+                    {batchChecking ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    <span>
+                      {batchChecking
+                        ? 'Checking & Detecting...'
+                        : 'Check & Auto-Detect All'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Step 2: Review & Confirm */}
+              {batchRows.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      2. Confirm Detected Details ({batchSummary.validCount} ready
+                      {batchSummary.failedCount > 0
+                        ? ` · ${batchSummary.failedCount} failed`
+                        : ''}
+                      )
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => setBatchRows([])}
+                      className="text-[11px] font-medium text-slate-500 hover:text-rose-600 cursor-pointer"
+                    >
+                      Clear preview
+                    </button>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {batchRows.map((row) => {
+                      const parsedUnits = parseUnitsText(row.unitsText);
+                      const rowSubjects =
+                        row.content_type === 'entrance_json'
+                          ? [...ENTRANCE_SUBJECTS]
+                          : Array.from(
+                              new Set([
+                                ...OFFICIAL_CURRICULUM_SUBJECTS,
+                                'Aptitude / SAT',
+                                'Amharic',
+                                row.subject,
+                              ])
+                            );
+
+                      return (
+                        <div
+                          key={row.id}
+                          className={`rounded-xl border p-3 space-y-2.5 ${
+                            !row.ok
+                              ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20'
+                              : row.selected
+                                ? 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/35 dark:bg-emerald-950/15'
+                                : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30 opacity-75'
+                          }`}
+                        >
+                          {/* Row header */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-start gap-2 min-w-0 flex-1">
+                              {row.ok && (
+                                <input
+                                  type="checkbox"
+                                  checked={row.selected}
+                                  onChange={(e) =>
+                                    updateBatchRow(row.id, {selected: e.target.checked})
+                                  }
+                                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {row.ok ? (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-bold">
+                                      <CheckCircle2 className="w-3 h-3" />
+                                      Ready · {row.total} Qs
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 text-[10px] font-bold">
+                                      <AlertTriangle className="w-3 h-3" />
+                                      Failed
+                                    </span>
+                                  )}
+                                  {row.ok && (
+                                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                      MCQ {row.types.mcq} · T/F {row.types.trueFalse} · Blank{' '}
+                                      {row.types.fillBlank}
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className="mt-0.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 truncate"
+                                  title={row.resolvedUrl}
+                                >
+                                  {formatShortUrl(row.resolvedUrl)}
+                                </div>
+                                {!row.ok && row.error && (
+                                  <p className="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
+                                    {row.error}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => removeBatchRow(row.id)}
+                              title="Remove link"
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 shrink-0 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          {/* Editable fields for valid rows */}
+                          {row.ok && (
+                            <div className="grid grid-cols-2 sm:grid-cols-12 gap-2">
+                              <select
+                                value={row.content_type}
+                                onChange={(e) =>
+                                  updateBatchRow(row.id, {
+                                    content_type: e.target.value as LinkType,
+                                  })
+                                }
+                                aria-label="Link type"
+                                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200 sm:col-span-2"
+                              >
+                                <option value="question_json">Practice</option>
+                                <option value="entrance_json">Entrance</option>
+                              </select>
+
+                              <select
+                                value={row.grade}
+                                onChange={(e) =>
+                                  updateBatchRow(row.id, {grade: Number(e.target.value)})
+                                }
+                                aria-label="Grade"
+                                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200 sm:col-span-2"
+                              >
+                                <option value={9}>Grade 9</option>
+                                <option value={10}>Grade 10</option>
+                                <option value={11}>Grade 11</option>
+                                <option value={12}>Grade 12</option>
+                              </select>
+
+                              <select
+                                value={row.subject}
+                                onChange={(e) =>
+                                  updateBatchRow(row.id, {subject: e.target.value})
+                                }
+                                aria-label="Subject"
+                                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200 col-span-2 sm:col-span-3"
+                              >
+                                {rowSubjects.map((s) => (
+                                  <option key={s} value={s}>
+                                    {s}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <input
+                                type="text"
+                                value={row.unitsText}
+                                onChange={(e) =>
+                                  updateBatchRow(row.id, {unitsText: e.target.value})
+                                }
+                                placeholder="Units: 1 or 1-3"
+                                title="Enter unit numbers like 1, 2, 3 or 1-4"
+                                className={`h-8 px-2 rounded-lg border bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200 sm:col-span-2 ${
+                                  parsedUnits.length === 0
+                                    ? 'border-rose-400'
+                                    : 'border-slate-200 dark:border-slate-700'
+                                }`}
+                              />
+
+                              <input
+                                type="text"
+                                value={row.title}
+                                onChange={(e) =>
+                                  updateBatchRow(row.id, {title: e.target.value})
+                                }
+                                placeholder="Title"
+                                className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200 col-span-2 sm:col-span-3"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="flex items-center justify-between flex-wrap gap-2 px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 shrink-0">
+              <div className="text-xs text-slate-600 dark:text-slate-400">
+                {batchSummary.selectedLinks > 0 ? (
+                  <span>
+                    <strong className="text-emerald-700 dark:text-emerald-400">
+                      {batchSummary.selectedLinks} link(s)
+                    </strong>{' '}
+                    → {batchSummary.totalRowsToSave} unit row(s) ·{' '}
+                    {batchSummary.totalQuestions.toLocaleString()} Qs
+                  </span>
+                ) : (
+                  <span>Paste links and click Check &amp; Auto-Detect All</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBatchModalOpen(false)}
+                  className="h-9 px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBatchConfirmSave}
+                  disabled={batchSaving || batchSummary.selectedLinks === 0}
+                  className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs sm:text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
+                >
+                  {batchSaving && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {batchSummary.selectedLinks > 0
+                      ? `Confirm & Save ${batchSummary.totalRowsToSave} Link(s)`
+                      : 'Confirm & Save'}
+                  </span>
+                </button>
               </div>
             </div>
           </div>

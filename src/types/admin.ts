@@ -487,6 +487,12 @@ export interface QuestionLinkCheckResponse {
   exam: number;
   description: string;
   detectedUnits?: number[];
+  detectedGrade?: number | null;
+  detectedSubject?: string | null;
+  detectedStream?: string | null;
+  detectedContentType?: 'question_json' | 'entrance_json';
+  detectedExamYear?: string | null;
+  detectedTitle?: string | null;
   types: {
     mcq: number;
     trueFalse: number;
@@ -500,3 +506,11 @@ export interface QuestionLinkCheckResponse {
     options: {A: string; B: string; C: string; D: string};
   }>;
 }
+
+export interface QuestionLinkBatchCheckResult
+  extends Partial<QuestionLinkCheckResponse> {
+  url: string;
+  ok: boolean;
+  error?: string;
+}
+

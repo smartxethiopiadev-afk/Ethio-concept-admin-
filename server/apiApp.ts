@@ -8004,118 +8004,497 @@ export function createApiApp() {
     }
   );
 
+  const inspectQuestionJsonLink = async (
+    rawUrl: string,
+    hintContentType?: 'question_json' | 'entrance_json'
+  ) => {
+    const defaultCat: 'practice' | 'exam' =
+      hintContentType === 'entrance_json' ? 'exam' : 'practice';
+    const safeUrl = isSafeExternalJsonUrl(rawUrl);
+    if (!safeUrl) {
+      return {
+        ok: false as const,
+        url: rawUrl,
+        error: 'Enter a valid public https:// JSON URL.',
+      };
+    }
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json,text/plain,*/*',
+    };
+    let decodedPath = safeUrl;
+    try {
+      const parsedUrl = new URL(safeUrl);
+      const hostname = parsedUrl.hostname;
+      decodedPath = decodeURIComponent(parsedUrl.pathname || safeUrl);
+      const hfToken = (process.env.HF_TOKEN || '').trim();
+      // Send HF token ONLY to official Hugging Face hosts
+      if (hfToken && isAllowedHfHostname(hostname)) {
+        headers.Authorization = `Bearer ${hfToken}`;
+      }
+    } catch {
+      return {
+        ok: false as const,
+        url: rawUrl,
+        error: 'Invalid URL.',
+      };
+    }
+
+    try {
+      const upstream = await fetch(safeUrl, {
+        headers,
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!upstream.ok) {
+        return {
+          ok: false as const,
+          url: safeUrl,
+          error: `Link returned HTTP ${upstream.status}. Make sure the file is publicly readable.`,
+        };
+      }
+      const contentLength = Number(upstream.headers.get('content-length') || '0');
+      if (contentLength > 20 * 1024 * 1024) {
+        return {
+          ok: false as const,
+          url: safeUrl,
+          error: 'JSON file is larger than 20 MB limit.',
+        };
+      }
+      const text = (await upstream.text()).trim();
+      if (!text) {
+        return {
+          ok: false as const,
+          url: safeUrl,
+          error: 'The link returned an empty response.',
+        };
+      }
+      if (text.startsWith('<')) {
+        return {
+          ok: false as const,
+          url: safeUrl,
+          error:
+            'The link returned an HTML webpage instead of raw JSON. Use a direct/raw file link.',
+        };
+      }
+      const json = JSON.parse(text) as unknown;
+      const sourceFile = decodedPath.split('/').pop()?.split('?')[0] || 'questions.json';
+      const pathMeta = inferMetaFromPath(decodedPath);
+      const jsonObj =
+        json && typeof json === 'object' && !Array.isArray(json)
+          ? (json as Record<string, unknown>)
+          : null;
+      const metaObj =
+        jsonObj?.metadata && typeof jsonObj.metadata === 'object' && !Array.isArray(jsonObj.metadata)
+          ? (jsonObj.metadata as Record<string, unknown>)
+          : null;
+
+      // Detect Grade hint from JSON metadata or URL path before extracting
+      const metaGradeRaw = Number(metaObj?.grade ?? jsonObj?.grade);
+      const metaGrade = [9, 10, 11, 12].includes(metaGradeRaw)
+        ? metaGradeRaw
+        : pathMeta.grade;
+      const metaSubjectRaw =
+        typeof metaObj?.subject === 'string' && metaObj.subject.trim()
+          ? metaObj.subject
+          : typeof jsonObj?.subject === 'string' && jsonObj.subject.trim()
+            ? jsonObj.subject
+            : '';
+      const metaSubject =
+        normalizeBackendSubject(metaSubjectRaw) ||
+        (pathMeta.subject ? normalizeBackendSubject(pathMeta.subject) || pathMeta.subject : '');
+      const metaUnitRaw = Number(
+        metaObj?.unit ?? metaObj?.unit_number ?? jsonObj?.unit ?? jsonObj?.unit_number
+      );
+      const metaUnit =
+        Number.isFinite(metaUnitRaw) && metaUnitRaw >= 1 && metaUnitRaw <= 99
+          ? Math.round(metaUnitRaw)
+          : pathMeta.unit_number;
+
+      const extracted = extractQuestionsPayload(json, decodedPath, defaultCat, {
+        grade: metaGrade ?? null,
+        subject: metaSubject || null,
+        unit: metaUnit ?? null,
+      });
+      if (extracted.items.length === 0) {
+        return {
+          ok: false as const,
+          url: safeUrl,
+          error: 'Valid JSON loaded, but no recognizable questions were found inside.',
+        };
+      }
+
+      let mcq = 0;
+      let trueFalse = 0;
+      let fillBlank = 0;
+      const unitSet = new Set<number>();
+      const gradeCounts = new Map<number, number>();
+      const subjectCounts = new Map<string, number>();
+      const yearCounts = new Map<string, number>();
+
+      for (const it of extracted.items) {
+        if (it.question_type === 'true_false') trueFalse += 1;
+        else if (it.question_type === 'fill_blank') fillBlank += 1;
+        else mcq += 1;
+
+        if (Number.isFinite(it.unit) && it.unit >= 1 && it.unit <= 99) {
+          unitSet.add(Math.round(it.unit));
+        }
+        if ([9, 10, 11, 12].includes(it.grade)) {
+          gradeCounts.set(it.grade, (gradeCounts.get(it.grade) || 0) + 1);
+        }
+        const subj = normalizeBackendSubject(it.subject);
+        if (subj && subj.toLowerCase() !== 'general' && subj.toLowerCase() !== 'common') {
+          subjectCounts.set(subj, (subjectCounts.get(subj) || 0) + 1);
+        }
+        if (it.exam_year && Number.isFinite(Number(it.exam_year))) {
+          const yStr = String(it.exam_year).trim();
+          if (/^20\d{2}$/.test(yStr)) {
+            yearCounts.set(yStr, (yearCounts.get(yStr) || 0) + 1);
+          }
+        }
+      }
+
+      // Also check raw JSON array objects for explicit unit ranges in metadata or filename
+      if (Array.isArray(metaObj?.units)) {
+        for (const u of metaObj.units) {
+          const n = Number(u);
+          if (Number.isFinite(n) && n >= 1 && n <= 99) unitSet.add(Math.round(n));
+        }
+      }
+      const rangeInName = sourceFile.match(/(?:unit|u)[_\-\s]*(\d{1,2})\s*(?:-|to|_to_)\s*(\d{1,2})/i);
+      if (rangeInName) {
+        const a = Number(rangeInName[1]);
+        const b = Number(rangeInName[2]);
+        const lo = Math.max(1, Math.min(a, b));
+        const hi = Math.min(99, Math.max(a, b));
+        for (let x = lo; x <= hi; x++) unitSet.add(x);
+      }
+      if (unitSet.size === 0 && metaUnit) unitSet.add(metaUnit);
+      const detectedUnits = Array.from(unitSet).sort((a, b) => a - b);
+
+      // Pick dominant Grade
+      let detectedGrade: number | null = metaGrade ?? null;
+      let bestGradeCount = 0;
+      for (const [g, cnt] of gradeCounts.entries()) {
+        if (cnt > bestGradeCount) {
+          bestGradeCount = cnt;
+          detectedGrade = g;
+        }
+      }
+      if (!detectedGrade) {
+        detectedGrade = 12;
+      }
+
+      // Pick dominant Subject
+      let detectedSubject: string | null = metaSubject || null;
+      let bestSubjCount = 0;
+      for (const [s, cnt] of subjectCounts.entries()) {
+        if (cnt > bestSubjCount) {
+          bestSubjCount = cnt;
+          detectedSubject = s;
+        }
+      }
+
+      // Detect Entrance Exam vs Practice Questions
+      const pathLower = decodedPath.toLowerCase();
+      const metaTypeStr = String(
+        metaObj?.type ?? metaObj?.category ?? jsonObj?.type ?? jsonObj?.category ?? ''
+      ).toLowerCase();
+      const looksLikeEntrance =
+        hintContentType === 'entrance_json' ||
+        pathMeta.fileKind === 'entrance_json' ||
+        /\b(entrance|euee|matric|national[_\s-]*exam|past[_\s-]*paper|mock[_\s-]*exam)\b/i.test(
+          pathLower
+        ) ||
+        /\b(entrance|euee|exam)\b/.test(metaTypeStr) ||
+        extracted.exam > extracted.practice;
+      const detectedContentType: 'question_json' | 'entrance_json' = looksLikeEntrance
+        ? 'entrance_json'
+        : 'question_json';
+
+      if (detectedContentType === 'entrance_json' && !metaGrade) {
+        // Entrance exams default to Grade 12 unless explicitly tagged otherwise
+        detectedGrade = bestGradeCount > 0 ? detectedGrade : 12;
+      }
+
+      // Detect Exam Year
+      let detectedExamYear: string | null = null;
+      let bestYearCount = 0;
+      for (const [yr, cnt] of yearCounts.entries()) {
+        if (cnt > bestYearCount) {
+          bestYearCount = cnt;
+          detectedExamYear = yr;
+        }
+      }
+      if (!detectedExamYear) {
+        const metaYear = String(metaObj?.exam_year ?? metaObj?.year ?? jsonObj?.exam_year ?? jsonObj?.year ?? '').trim();
+        if (/^20\d{2}$/.test(metaYear)) {
+          detectedExamYear = metaYear;
+        } else {
+          const fnYear = sourceFile.match(/\b(20\d{2})\b/);
+          if (fnYear) detectedExamYear = fnYear[1];
+        }
+      }
+
+      // Detect Stream
+      const rawMetaStream = String(metaObj?.stream ?? jsonObj?.stream ?? '').trim().toLowerCase();
+      let detectedStream = 'General';
+      if (rawMetaStream.startsWith('nat')) {
+        detectedStream = 'Natural';
+      } else if (rawMetaStream.startsWith('soc')) {
+        detectedStream = 'Social';
+      } else if (detectedGrade === 11 || detectedGrade === 12) {
+        const sl = (detectedSubject || '').toLowerCase();
+        if (['physics', 'chemistry', 'biology', 'agriculture'].includes(sl)) {
+          detectedStream = 'Natural';
+        } else if (['history', 'geography', 'economics'].includes(sl)) {
+          detectedStream = 'Social';
+        }
+      }
+
+      // Build smart auto-title
+      const titleSubj = detectedSubject || 'Questions';
+      const firstUnit = detectedUnits[0] || 1;
+      const detectedTitle =
+        detectedContentType === 'entrance_json'
+          ? `Grade ${detectedGrade} ${titleSubj}${
+              detectedExamYear ? ` ${detectedExamYear}` : ''
+            } Entrance Exam`
+          : `Grade ${detectedGrade} ${titleSubj} Unit ${firstUnit} Questions`;
+
+      return {
+        ok: true as const,
+        resolvedUrl: safeUrl,
+        total: extracted.total,
+        practice: extracted.practice,
+        exam: extracted.exam,
+        description: formatPackDescription(
+          extracted.total,
+          extracted.practice,
+          extracted.exam
+        ),
+        detectedUnits,
+        detectedGrade,
+        detectedSubject,
+        detectedStream,
+        detectedContentType,
+        detectedExamYear,
+        detectedTitle,
+        types: {
+          mcq,
+          trueFalse,
+          fillBlank,
+        },
+        sample: extracted.items.slice(0, 4).map((q) => ({
+          question_text: q.question_text,
+          question_type: q.question_type || 'multiple_choice',
+          category: q.category,
+          correct_answer: q.correct_answer,
+          options: q.options,
+        })),
+      };
+    } catch (err) {
+      return {
+        ok: false as const,
+        url: safeUrl,
+        error: formatServerError(err, 'Could not fetch or parse JSON from that link.'),
+      };
+    }
+  };
+
   app.post(
     '/api/question-links/check',
     requireAdminAuth,
     requireModuleAccess('questions'),
     async (req: Request, res: Response) => {
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-      const defaultCat: 'practice' | 'exam' =
-        req.body?.content_type === 'entrance_json' ? 'exam' : 'practice';
-      const safeUrl = isSafeExternalJsonUrl(rawUrl);
-      if (!safeUrl) {
-        res.status(400).json({error: 'Enter a valid public https:// JSON URL.'});
+      const hintType =
+        req.body?.content_type === 'entrance_json'
+          ? 'entrance_json'
+          : req.body?.content_type === 'question_json'
+            ? 'question_json'
+            : undefined;
+      const result = await inspectQuestionJsonLink(rawUrl, hintType);
+      if (!result.ok) {
+        res.status(400).json({error: result.error});
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.post(
+    '/api/question-links/check-batch',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawUrls: string[] = Array.isArray(req.body?.urls)
+        ? req.body.urls
+            .map((u: unknown) => String(u || '').trim())
+            .filter(Boolean)
+        : [];
+      const uniqueUrls = Array.from(new Set(rawUrls)).slice(0, 40);
+      if (uniqueUrls.length === 0) {
+        res.status(400).json({error: 'Paste at least one https:// JSON link.'});
+        return;
+      }
+      const hintType =
+        req.body?.content_type === 'entrance_json'
+          ? 'entrance_json'
+          : req.body?.content_type === 'question_json'
+            ? 'question_json'
+            : undefined;
+
+      const results = await mapInBatches(uniqueUrls, 6, async (url) => {
+        const checked = await inspectQuestionJsonLink(url, hintType);
+        return {url, ...checked};
+      });
+
+      res.json({
+        ok: true,
+        total: results.length,
+        validCount: results.filter((r) => r.ok).length,
+        results,
+      });
+    }
+  );
+
+  app.post(
+    '/api/question-links/batch',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const rawEntries = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawEntries.length === 0) {
+        res.status(400).json({error: 'Provide at least one link to save.'});
+        return;
+      }
+      if (rawEntries.length > 100) {
+        res.status(400).json({error: 'Maximum 100 links per batch save.'});
         return;
       }
 
-      const headers: Record<string, string> = {
-        Accept: 'application/json,text/plain,*/*',
-      };
-      try {
-        const hostname = new URL(safeUrl).hostname;
-        const hfToken = (process.env.HF_TOKEN || '').trim();
-        // Send HF token ONLY to official Hugging Face hosts
-        if (hfToken && isAllowedHfHostname(hostname)) {
-          headers.Authorization = `Bearer ${hfToken}`;
-        }
-      } catch {
-        res.status(400).json({error: 'Invalid URL.'});
-        return;
-      }
+      const nowIso = new Date().toISOString();
+      const rowsToInsert: Array<Record<string, unknown>> = [];
 
-      try {
-        const upstream = await fetch(safeUrl, {
-          headers,
-          signal: AbortSignal.timeout(12000),
-        });
-        if (!upstream.ok) {
-          res.status(502).json({
-            error: `Link returned HTTP ${upstream.status}. Make sure the file is publicly readable.`,
-          });
-          return;
-        }
-        const contentLength = Number(upstream.headers.get('content-length') || '0');
-        if (contentLength > 20 * 1024 * 1024) {
-          res.status(400).json({error: 'JSON file is larger than 20 MB limit.'});
-          return;
-        }
-        const text = (await upstream.text()).trim();
-        if (!text) {
-          res.status(400).json({error: 'The link returned an empty response.'});
-          return;
-        }
-        if (text.startsWith('<')) {
-          res.status(400).json({
-            error:
-              'The link returned an HTML webpage instead of raw JSON. Use a direct/raw file link.',
-          });
-          return;
-        }
-        const json = JSON.parse(text) as unknown;
-        const sourceFile = safeUrl.split('/').pop()?.split('?')[0] || 'questions.json';
-        const extracted = extractQuestionsPayload(json, sourceFile, defaultCat);
-        if (extracted.items.length === 0) {
-          res.status(400).json({
-            error: 'Valid JSON loaded, but no recognizable questions were found inside.',
-          });
-          return;
-        }
+      for (const entry of rawEntries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const body = entry as Record<string, unknown>;
+        const contentType =
+          body.content_type === 'entrance_json' ? 'entrance_json' : 'question_json';
+        const grade = Number(body.grade);
+        const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+        const safeUrl = isSafeExternalJsonUrl(
+          String(body.questions_url ?? body.file_url ?? '').trim()
+        );
+        if (![9, 10, 11, 12].includes(grade) || !subject || !safeUrl) continue;
 
-        let mcq = 0;
-        let trueFalse = 0;
-        let fillBlank = 0;
+        const partRaw = Number(body.part_number ?? 1);
+        const safePart = Number.isFinite(partRaw) && partRaw >= 1 ? Math.round(partRaw) : 1;
+        const orderRaw = Number(body.order_index ?? 1);
+        const safeOrder = Number.isFinite(orderRaw) && orderRaw >= 1 ? Math.round(orderRaw) : 1;
+        const stream =
+          typeof body.stream === 'string' && body.stream.trim()
+            ? body.stream.trim()
+            : 'General';
+        const description =
+          typeof body.description === 'string' && body.description.trim()
+            ? body.description.trim()
+            : null;
+        const isActive = typeof body.is_active === 'boolean' ? body.is_active : true;
+        const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+
         const unitSet = new Set<number>();
-        for (const it of extracted.items) {
-          if (it.question_type === 'true_false') trueFalse += 1;
-          else if (it.question_type === 'fill_blank') fillBlank += 1;
-          else mcq += 1;
-          if (Number.isFinite(it.unit) && it.unit >= 1 && it.unit <= 99) {
-            unitSet.add(Math.round(it.unit));
+        if (Array.isArray(body.unit_numbers)) {
+          for (const u of body.unit_numbers) {
+            const n = Number(u);
+            if (Number.isFinite(n) && n >= 1 && n <= 99) unitSet.add(Math.round(n));
           }
         }
-        const detectedUnits = Array.from(unitSet).sort((a, b) => a - b);
+        if (unitSet.size === 0) {
+          const single = Number(body.unit_number ?? body.unit ?? 1);
+          unitSet.add(
+            Number.isFinite(single) && single >= 1 && single <= 99
+              ? Math.round(single)
+              : 1
+          );
+        }
+        const unitList = Array.from(unitSet).sort((a, b) => a - b);
 
-        res.json({
-          ok: true,
-          resolvedUrl: safeUrl,
-          total: extracted.total,
-          practice: extracted.practice,
-          exam: extracted.exam,
-          description: formatPackDescription(
-            extracted.total,
-            extracted.practice,
-            extracted.exam
-          ),
-          detectedUnits,
-          types: {
-            mcq,
-            trueFalse,
-            fillBlank,
-          },
-          sample: extracted.items.slice(0, 4).map((q) => ({
-            question_text: q.question_text,
-            question_type: q.question_type || 'multiple_choice',
-            category: q.category,
-            correct_answer: q.correct_answer,
-            options: q.options,
-          })),
-        });
+        for (const uNum of unitList) {
+          const rowTitle = !rawTitle
+            ? contentType === 'entrance_json'
+              ? `Grade ${grade} ${subject} Entrance Exam${
+                  unitList.length > 1 ? ` Unit ${uNum}` : ''
+                }`
+              : `Grade ${grade} ${subject} Unit ${uNum} Questions`
+            : unitList.length === 1
+              ? rawTitle
+              : /\bunit\s*\d+\b/i.test(rawTitle)
+                ? rawTitle.replace(/\bunit\s*\d+\b/i, `Unit ${uNum}`)
+                : `${rawTitle} (Unit ${uNum})`;
+
+          rowsToInsert.push({
+            content_type: contentType,
+            video_type: 'curriculum',
+            grade,
+            stream,
+            subject,
+            unit_number: uNum,
+            part_number: safePart,
+            title: rowTitle,
+            description,
+            summary: null,
+            pdf_url: null,
+            questions_url: safeUrl,
+            file_url: safeUrl,
+            video_url: null,
+            play_link: null,
+            download_url: safeUrl,
+            youtube_video_id: null,
+            thumbnail_url: null,
+            cover_image_url: null,
+            duration_text: null,
+            order_index: safeOrder,
+            is_active: isActive,
+            updated_at: nowIso,
+          });
+        }
+      }
+
+      if (rowsToInsert.length === 0) {
+        res.status(400).json({error: 'No valid question links found to save.'});
+        return;
+      }
+
+      const supabase = getSupabase();
+      if (!supabase) {
+        const created = rowsToInsert.map((row, idx) =>
+          normalizeContentRow({
+            id: `qlb-${Date.now()}-${idx}-${Math.floor(Math.random() * 1000)}`,
+            ...row,
+            created_at: nowIso,
+          })
+        );
+        sampleStore.contents.unshift(...created);
+        res.status(201).json({ok: true, demoMode: true, count: created.length, items: created});
+        return;
+      }
+
+      try {
+        const {data, error} = await supabase
+          .from('learning_contents')
+          .insert(rowsToInsert)
+          .select();
+        if (error) throw error;
+        invalidateQuestionDataCaches();
+        const saved = (data || []).map((r) =>
+          normalizeContentRow(r as Record<string, unknown>)
+        );
+        res.status(201).json({ok: true, count: saved.length, items: saved});
       } catch (err) {
         res.status(502).json({
-          error: formatServerError(
-            err,
-            'Could not fetch or parse JSON from that link.'
-          ),
+          error: formatServerError(err, 'Failed to batch save question links to Supabase.'),
         });
       }
     }
