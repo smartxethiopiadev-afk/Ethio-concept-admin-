@@ -44,12 +44,13 @@ import {
   normalizeSubjectName,
 } from '../lib/curriculum';
 import {buildSampleJsonText, type SampleJsonMode} from '../lib/questionIO';
+import {DuplicatesAuditPanel} from './DuplicatesAuditPanel';
 
 interface QuestionsViewProps {
   onNavigate?: (tab: AdminTab) => void;
 }
 
-type SubTab = 'all' | 'practice' | 'entrance' | 'missing' | 'map';
+type SubTab = 'all' | 'practice' | 'entrance' | 'missing' | 'duplicates' | 'map';
 type LinkType = 'question_json' | 'entrance_json';
 
 interface QuestionLinksResponse {
@@ -298,6 +299,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const [auditBadgeCount, setAuditBadgeCount] = useState<number | null>(null);
+  const handleAuditSummaryChange = useCallback(
+    (s: {duplicateGroupCount: number; issueCount: number}) => {
+      setAuditBadgeCount(s.duplicateGroupCount + s.issueCount);
+    },
+    []
+  );
 
   // Per-row Check/Preview modal
   const [checkModalItem, setCheckModalItem] = useState<LearningContent | null>(null);
@@ -1894,6 +1902,12 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               count: coverage.grandMissingUnits,
               alert: coverage.grandMissingUnits > 0,
             },
+            {
+              id: 'duplicates',
+              label: 'Duplicates & Fix',
+              count: auditBadgeCount,
+              alert: (auditBadgeCount ?? 0) > 0,
+            },
             {id: 'map', label: 'Curriculum Map', count: null},
           ] as Array<{id: SubTab; label: string; count: number | null; alert?: boolean}>
         ).map((tab) => {
@@ -2997,6 +3011,14 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Duplicates & Mobile App Compatibility Audit Tab */}
+      {subTab === 'duplicates' && (
+        <DuplicatesAuditPanel
+          onDataChanged={() => loadLinks(true)}
+          onSummaryChange={handleAuditSummaryChange}
+        />
       )}
 
       {/* Add / Edit Supabase Link Modal */}

@@ -514,3 +514,67 @@ export interface QuestionLinkBatchCheckResult
   error?: string;
 }
 
+export interface ContentAuditItem {
+  id: string;
+  content_type: 'short_note' | 'question_json' | 'entrance_json' | 'video' | string;
+  grade: number;
+  stream: string;
+  subject: string;
+  unit_number: number;
+  part_number: number;
+  title: string;
+  url: string;
+  description: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DuplicateContentGroup {
+  key: string;
+  content_type: 'short_note' | 'question_json' | 'entrance_json' | 'video' | string;
+  grade: number;
+  subject: string;
+  unit_number: number;
+  stream: string;
+  count: number;
+  recommendedKeepId: string;
+  extraIds: string[];
+  items: ContentAuditItem[];
+}
+
+export interface ContentCompatibilityIssue {
+  id: string;
+  issueType:
+    | 'grade_9_11_entrance'
+    | 'missing_questions_url'
+    | 'missing_pdf_url'
+    | 'inactive_item'
+    | 'civics_subject_name'
+    | 'entrance_stream_mismatch';
+  severity: 'high' | 'medium';
+  title: string;
+  reason: string;
+  fixLabel: string;
+  item: ContentAuditItem;
+  patch: Record<string, unknown>;
+}
+
+export interface ContentAuditResponse {
+  configured: boolean;
+  demoMode?: boolean;
+  summary: {
+    totalRows: number;
+    duplicateGroupCount: number;
+    totalExtraDuplicates: number;
+    shortNoteDuplicateGroups: number;
+    questionDuplicateGroups: number;
+    entranceDuplicateGroups: number;
+    videoDuplicateGroups: number;
+    issueCount: number;
+  };
+  duplicateGroups: DuplicateContentGroup[];
+  issues: ContentCompatibilityIssue[];
+}
+
+

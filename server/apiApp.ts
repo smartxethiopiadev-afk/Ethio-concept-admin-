@@ -8263,26 +8263,42 @@ export function createApiApp() {
         }
       }
 
-      // Detect Entrance Exam vs Practice Questions
+      // Detect Entrance Exam vs Practice Questions (strictly mobile-app compatible!)
+      // `entrance_exam_service.dart` queries `content_type = 'entrance_json'` AND `grade = 12`.
+      // `quiz_service.dart` queries `content_type = 'question_json'` for all unit practice quizzes.
       const pathLower = decodedPath.toLowerCase();
       const metaTypeStr = String(
-        metaObj?.type ?? metaObj?.category ?? jsonObj?.type ?? jsonObj?.category ?? ''
+        metaObj?.content_type ??
+          metaObj?.type ??
+          metaObj?.category ??
+          jsonObj?.content_type ??
+          jsonObj?.type ??
+          jsonObj?.category ??
+          ''
       ).toLowerCase();
-      const looksLikeEntrance =
-        hintContentType === 'entrance_json' ||
-        pathMeta.fileKind === 'entrance_json' ||
+      const hasExplicitUnitInName = /(?:^|[_\-\s/])(?:unit|u)[_\-\s]*\d{1,2}(?:$|[_\-\s./])/i.test(
+        sourceFile
+      );
+      const hasExplicitEntranceMarker =
         /\b(entrance|euee|matric|national[_\s-]*exam|past[_\s-]*paper|mock[_\s-]*exam)\b/i.test(
           pathLower
         ) ||
-        /\b(entrance|euee|exam)\b/.test(metaTypeStr) ||
-        extracted.exam > extracted.practice;
+        /\b(entrance|entrance_json|entrance_12|euee)\b/.test(metaTypeStr);
+
+      const looksLikeEntrance =
+        detectedGrade === 12 &&
+        (hintContentType === 'entrance_json' ||
+          pathMeta.fileKind === 'entrance_json' ||
+          hasExplicitEntranceMarker ||
+          (!hasExplicitUnitInName &&
+            extracted.exam > 0 &&
+            extracted.exam > extracted.practice));
       const detectedContentType: 'question_json' | 'entrance_json' = looksLikeEntrance
         ? 'entrance_json'
         : 'question_json';
 
-      if (detectedContentType === 'entrance_json' && !metaGrade) {
-        // Entrance exams default to Grade 12 unless explicitly tagged otherwise
-        detectedGrade = bestGradeCount > 0 ? detectedGrade : 12;
+      if (detectedContentType === 'entrance_json') {
+        detectedGrade = 12;
       }
 
       // Detect Exam Year
@@ -8565,6 +8581,493 @@ export function createApiApp() {
           error: formatServerError(err, 'Failed to batch save question links to Supabase.'),
         });
       }
+    }
+  );
+
+  // Unified Duplicate Link & Mobile App Compatibility Auditor (Short Notes + Questions + Entrance + Videos)
+  const normalizeAuditSubjectKey = (raw: string): string => {
+    const s = raw.toLowerCase().trim();
+    if (s.includes('math')) return 'mathematics';
+    if (s.includes('phys')) return 'physics';
+    if (s.includes('chem')) return 'chemistry';
+    if (s.includes('bio')) return 'biology';
+    if (s.includes('civ') || s.includes('citizen')) return 'civics';
+    if (s.includes('eng')) return 'english';
+    if (s.includes('econ')) return 'economics';
+    if (s.includes('geo')) return 'geography';
+    if (s.includes('hist')) return 'history';
+    if (s.includes('agr')) return 'agriculture';
+    if (s.includes('ict') || s.includes('info') || s.includes('comp') || s === 'it') {
+      return 'ict';
+    }
+    if (s.includes('amh')) return 'amharic';
+    if (s.includes('apt') || s.includes('sat')) return 'aptitude';
+    return s.replace(/\s+/g, ' ');
+  };
+
+  app.get(
+    '/api/content-audit/duplicates',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (_req: Request, res: Response) => {
+      const supabase = getSupabase();
+      let rawRows: Array<Record<string, unknown>> = [];
+
+      if (!supabase) {
+        rawRows = sampleStore.contents as unknown as Array<Record<string, unknown>>;
+      } else {
+        try {
+          const {data, error} = await supabase
+            .from('learning_contents')
+            .select('*')
+            .order('updated_at', {ascending: false})
+            .limit(4000);
+          if (error) throw error;
+          rawRows = (data || []) as Array<Record<string, unknown>>;
+        } catch (err) {
+          res.status(502).json({
+            error: formatServerError(
+              err,
+              'Failed to scan learning_contents for duplicates.'
+            ),
+          });
+          return;
+        }
+      }
+
+      type AuditItem = {
+        id: string;
+        content_type: string;
+        grade: number;
+        stream: string;
+        subject: string;
+        unit_number: number;
+        part_number: number;
+        title: string;
+        url: string;
+        description: string | null;
+        is_active: boolean;
+        created_at: string;
+        updated_at: string;
+      };
+
+      const groupMap = new Map<
+        string,
+        {
+          key: string;
+          content_type: string;
+          grade: number;
+          subject: string;
+          unit_number: number;
+          stream: string;
+          items: AuditItem[];
+        }
+      >();
+
+      const issues: Array<{
+        id: string;
+        issueType: string;
+        severity: 'high' | 'medium';
+        title: string;
+        reason: string;
+        fixLabel: string;
+        item: AuditItem;
+        patch: Record<string, unknown>;
+      }> = [];
+
+      for (const raw of rawRows) {
+        const ct = String(raw.content_type || '').trim();
+        if (!['short_note', 'question_json', 'entrance_json', 'video'].includes(ct)) {
+          continue;
+        }
+        const grade = Number(raw.grade) || 0;
+        const subject = String(raw.subject || '').trim();
+        const stream = String(raw.stream || 'General').trim() || 'General';
+        const unitNumber = Math.max(0, Number(raw.unit_number ?? raw.unit ?? 0) || 0);
+        const partNumber = Math.max(1, Number(raw.part_number ?? 1) || 1);
+        const qUrl = typeof raw.questions_url === 'string' ? raw.questions_url.trim() : '';
+        const fUrl = typeof raw.file_url === 'string' ? raw.file_url.trim() : '';
+        const pUrl = typeof raw.pdf_url === 'string' ? raw.pdf_url.trim() : '';
+        const dUrl = typeof raw.download_url === 'string' ? raw.download_url.trim() : '';
+        const vUrl = typeof raw.video_url === 'string' ? raw.video_url.trim() : '';
+        const primaryUrl =
+          ct === 'short_note'
+            ? pUrl || fUrl || dUrl
+            : ct === 'video'
+              ? vUrl || fUrl
+              : qUrl || fUrl || dUrl || pUrl;
+
+        const auditItem: AuditItem = {
+          id: String(raw.id || ''),
+          content_type: ct,
+          grade,
+          stream,
+          subject,
+          unit_number: unitNumber,
+          part_number: partNumber,
+          title: String(raw.title || ''),
+          url: primaryUrl,
+          description:
+            typeof raw.description === 'string' && raw.description.trim()
+              ? raw.description.trim()
+              : null,
+          is_active: raw.is_active !== false,
+          created_at: String(raw.created_at || ''),
+          updated_at: String(raw.updated_at || ''),
+        };
+        if (!auditItem.id) continue;
+
+        const normSubj = normalizeAuditSubjectKey(subject);
+        // Group entrance exams by grade+subject+stream (no unit), others by grade+subject+unit
+        const groupKey =
+          ct === 'entrance_json'
+            ? `${ct}|${grade}|${normSubj}|${stream.toLowerCase()}`
+            : `${ct}|${grade}|${normSubj}|u${unitNumber}`;
+
+        const existingGroup = groupMap.get(groupKey);
+        if (existingGroup) {
+          existingGroup.items.push(auditItem);
+        } else {
+          groupMap.set(groupKey, {
+            key: groupKey,
+            content_type: ct,
+            grade,
+            subject,
+            unit_number: unitNumber,
+            stream,
+            items: [auditItem],
+          });
+        }
+
+        // --- Mobile App Compatibility Checks (quiz_service.dart & entrance_exam_service.dart) ---
+        if (ct === 'entrance_json' && grade !== 12 && [9, 10, 11].includes(grade)) {
+          issues.push({
+            id: `${auditItem.id}:grade_9_11_entrance`,
+            issueType: 'grade_9_11_entrance',
+            severity: 'high',
+            title: `Grade ${grade} saved as Entrance Exam`,
+            reason:
+              'Mobile app only loads Entrance Exams for Grade 12. Grades 9–11 must use content_type "question_json".',
+            fixLabel: 'Change to Practice (question_json)',
+            item: auditItem,
+            patch: {
+              content_type: 'question_json',
+              ...(primaryUrl
+                ? {questions_url: primaryUrl, file_url: primaryUrl, download_url: primaryUrl}
+                : {}),
+            },
+          });
+        }
+
+        if ((ct === 'question_json' || ct === 'entrance_json') && !qUrl && primaryUrl) {
+          issues.push({
+            id: `${auditItem.id}:missing_questions_url`,
+            issueType: 'missing_questions_url',
+            severity: 'high',
+            title: 'Missing questions_url field',
+            reason:
+              'The link is stored in another column, not questions_url. Mobile app expects questions_url.',
+            fixLabel: 'Sync URL to questions_url',
+            item: auditItem,
+            patch: {
+              questions_url: primaryUrl,
+              file_url: primaryUrl,
+              download_url: primaryUrl,
+            },
+          });
+        }
+
+        if (ct === 'short_note' && !pUrl && primaryUrl) {
+          issues.push({
+            id: `${auditItem.id}:missing_pdf_url`,
+            issueType: 'missing_pdf_url',
+            severity: 'high',
+            title: 'Missing pdf_url field',
+            reason:
+              'Short note link is missing from pdf_url. Syncing ensures the mobile PDF viewer finds it.',
+            fixLabel: 'Sync URL to pdf_url',
+            item: auditItem,
+            patch: {
+              pdf_url: primaryUrl,
+              file_url: primaryUrl,
+            },
+          });
+        }
+
+        if (
+          (ct === 'question_json' || ct === 'entrance_json') &&
+          subject.toLowerCase().includes('citizen')
+        ) {
+          issues.push({
+            id: `${auditItem.id}:civics_subject_name`,
+            issueType: 'civics_subject_name',
+            severity: 'medium',
+            title: 'Subject "Citizenship" vs mobile "Civics"',
+            reason:
+              'Older quiz_service.dart searches for "civ"/"civics" and does not match "Citizenship".',
+            fixLabel: 'Rename subject to Civics',
+            item: auditItem,
+            patch: {
+              subject: 'Civics',
+            },
+          });
+        }
+
+        if (ct === 'entrance_json' && grade === 12 && stream.toLowerCase() === 'general') {
+          const sl = normSubj;
+          const expectedStream = ['physics', 'chemistry', 'biology', 'agriculture'].includes(sl)
+            ? 'Natural'
+            : ['history', 'geography', 'economics'].includes(sl)
+              ? 'Social'
+              : null;
+          if (expectedStream) {
+            issues.push({
+              id: `${auditItem.id}:entrance_stream_mismatch`,
+              issueType: 'entrance_stream_mismatch',
+              severity: 'medium',
+              title: `Stream set to "General" instead of "${expectedStream}"`,
+              reason: `entrance_exam_service.dart filters Grade 12 ${subject} by stream "${expectedStream}".`,
+              fixLabel: `Set stream to ${expectedStream}`,
+              item: auditItem,
+              patch: {
+                stream: expectedStream,
+              },
+            });
+          }
+        }
+
+        if (
+          (ct === 'question_json' || ct === 'entrance_json' || ct === 'short_note') &&
+          !auditItem.is_active
+        ) {
+          issues.push({
+            id: `${auditItem.id}:inactive_item`,
+            issueType: 'inactive_item',
+            severity: 'medium',
+            title: 'Hidden from mobile app (is_active = false)',
+            reason: 'Students cannot see this link until it is set to Active.',
+            fixLabel: 'Set Active',
+            item: auditItem,
+            patch: {
+              is_active: true,
+            },
+          });
+        }
+      }
+
+      const duplicateGroups = Array.from(groupMap.values())
+        .filter((g) => g.items.length >= 2)
+        .map((g) => {
+          // Pick best record to keep: active first, then has description/count, then newest updated_at
+          const sorted = [...g.items].sort((a, b) => {
+            if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
+            const aHasDesc = a.description ? 1 : 0;
+            const bHasDesc = b.description ? 1 : 0;
+            if (aHasDesc !== bHasDesc) return bHasDesc - aHasDesc;
+            const aTime = Date.parse(a.updated_at || a.created_at || '') || 0;
+            const bTime = Date.parse(b.updated_at || b.created_at || '') || 0;
+            return bTime - aTime;
+          });
+          const recommendedKeepId = sorted[0].id;
+          const extraIds = sorted.slice(1).map((x) => x.id);
+          return {
+            ...g,
+            count: sorted.length,
+            recommendedKeepId,
+            extraIds,
+            items: sorted,
+          };
+        })
+        .sort((a, b) => {
+          const order: Record<string, number> = {
+            short_note: 0,
+            question_json: 1,
+            entrance_json: 2,
+            video: 3,
+          };
+          const oa = order[a.content_type] ?? 9;
+          const ob = order[b.content_type] ?? 9;
+          return (
+            oa - ob ||
+            a.grade - b.grade ||
+            a.subject.localeCompare(b.subject) ||
+            a.unit_number - b.unit_number
+          );
+        });
+
+      const summary = {
+        totalRows: rawRows.length,
+        duplicateGroupCount: duplicateGroups.length,
+        totalExtraDuplicates: duplicateGroups.reduce((sum, g) => sum + g.extraIds.length, 0),
+        shortNoteDuplicateGroups: duplicateGroups.filter(
+          (g) => g.content_type === 'short_note'
+        ).length,
+        questionDuplicateGroups: duplicateGroups.filter(
+          (g) => g.content_type === 'question_json'
+        ).length,
+        entranceDuplicateGroups: duplicateGroups.filter(
+          (g) => g.content_type === 'entrance_json'
+        ).length,
+        videoDuplicateGroups: duplicateGroups.filter((g) => g.content_type === 'video')
+          .length,
+        issueCount: issues.length,
+      };
+
+      res.json({
+        configured: true,
+        demoMode: !supabase,
+        summary,
+        duplicateGroups,
+        issues: issues.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === 'high' ? -1 : 1)),
+      });
+    }
+  );
+
+  app.post(
+    '/api/content-audit/fix',
+    requireAdminAuth,
+    requireModuleAccess('questions'),
+    async (req: Request, res: Response) => {
+      const action = String(req.body?.action || '').trim();
+      const supabase = getSupabase();
+
+      if (action === 'delete_ids') {
+        const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+        const ids = Array.from(
+          new Set(
+            rawIds
+              .map((v) =>
+                typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''
+              )
+              .filter((v) => v.length > 0 && v.length <= 128)
+          )
+        ).slice(0, 500);
+
+        if (ids.length === 0) {
+          res.status(400).json({error: 'No duplicate IDs provided.'});
+          return;
+        }
+
+        if (!supabase) {
+          const idSet = new Set(ids);
+          sampleStore.contents = sampleStore.contents.filter((c) => !idSet.has(c.id));
+          res.json({ok: true, demoMode: true, deletedCount: ids.length, deletedIds: ids});
+          return;
+        }
+
+        try {
+          const chunkSize = 100;
+          let deletedCount = 0;
+          for (let i = 0; i < ids.length; i += chunkSize) {
+            const chunk = ids.slice(i, i + chunkSize);
+            const {data, error} = await supabase
+              .from('learning_contents')
+              .delete()
+              .in('id', chunk)
+              .in('content_type', ['short_note', 'question_json', 'entrance_json', 'video'])
+              .select('id');
+            if (error) throw error;
+            deletedCount += Array.isArray(data) ? data.length : 0;
+          }
+          invalidateQuestionDataCaches();
+          res.json({ok: true, deletedCount: deletedCount || ids.length, deletedIds: ids});
+        } catch (err) {
+          res.status(502).json({
+            error: formatServerError(err, 'Failed to delete duplicate links from Supabase.'),
+          });
+        }
+        return;
+      }
+
+      if (action === 'fix_issues') {
+        const rawFixes: unknown[] = Array.isArray(req.body?.fixes) ? req.body.fixes : [];
+        const allowedPatchKeys = new Set([
+          'content_type',
+          'questions_url',
+          'pdf_url',
+          'file_url',
+          'download_url',
+          'stream',
+          'subject',
+          'is_active',
+        ]);
+        const cleanFixes = rawFixes
+          .filter((f): f is {id: string; patch: Record<string, unknown>} => {
+            return Boolean(
+              f &&
+                typeof f === 'object' &&
+                typeof (f as {id?: unknown}).id === 'string' &&
+                (f as {patch?: unknown}).patch &&
+                typeof (f as {patch?: unknown}).patch === 'object'
+            );
+          })
+          .slice(0, 200)
+          .map((f) => {
+            const safePatch: Record<string, unknown> = {
+              updated_at: new Date().toISOString(),
+            };
+            for (const [k, v] of Object.entries(f.patch)) {
+              if (!allowedPatchKeys.has(k)) continue;
+              if (
+                k === 'content_type' &&
+                !['short_note', 'question_json', 'entrance_json', 'video'].includes(String(v))
+              ) {
+                continue;
+              }
+              if (
+                (k === 'questions_url' || k === 'pdf_url' || k === 'file_url' || k === 'download_url') &&
+                typeof v === 'string'
+              ) {
+                const safe = isSafeExternalJsonUrl(v) || validateSafeHttpsUrl(v);
+                if (!safe) continue;
+                safePatch[k] = safe;
+                continue;
+              }
+              safePatch[k] = v;
+            }
+            return {id: f.id.trim(), patch: safePatch};
+          })
+          .filter((f) => f.id && Object.keys(f.patch).length > 1);
+
+        if (cleanFixes.length === 0) {
+          res.status(400).json({error: 'No valid fixes provided.'});
+          return;
+        }
+
+        if (!supabase) {
+          for (const fix of cleanFixes) {
+            const idx = sampleStore.contents.findIndex((c) => c.id === fix.id);
+            if (idx !== -1) {
+              sampleStore.contents[idx] = normalizeContentRow({
+                ...(sampleStore.contents[idx] as unknown as Record<string, unknown>),
+                ...fix.patch,
+              });
+            }
+          }
+          res.json({ok: true, demoMode: true, fixedCount: cleanFixes.length});
+          return;
+        }
+
+        try {
+          let fixedCount = 0;
+          await mapInBatches(cleanFixes, 6, async (fix) => {
+            const {error} = await supabase
+              .from('learning_contents')
+              .update(fix.patch)
+              .eq('id', fix.id);
+            if (!error) fixedCount += 1;
+          });
+          invalidateQuestionDataCaches();
+          res.json({ok: true, fixedCount});
+        } catch (err) {
+          res.status(502).json({
+            error: formatServerError(err, 'Failed to apply mobile compatibility fixes.'),
+          });
+        }
+        return;
+      }
+
+      res.status(400).json({error: 'Unsupported audit action.'});
     }
   );
 

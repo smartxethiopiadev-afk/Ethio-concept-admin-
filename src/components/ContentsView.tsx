@@ -578,7 +578,7 @@ export const ContentsView: React.FC<ContentsViewProps> = ({onNavigate}) => {
       unit_number: Math.max(1, Number(form.unit_number) || 1),
       part_number: Math.max(1, Number(form.part_number) || 1),
       stream: form.stream || 'General',
-      video_type: isVideoType(form.content_type) ? form.video_type || 'curriculum' : null,
+      video_type: isVideoType(form.content_type) ? form.video_type || 'curriculum' : 'curriculum',
       content_type: form.content_type,
       file_url: primaryUrl || `https://youtube.com/watch?v=${form.youtube_video_id.trim()}`,
       pdf_url: form.pdf_url.trim() || (form.content_type === 'short_note' ? primaryUrl : null),
