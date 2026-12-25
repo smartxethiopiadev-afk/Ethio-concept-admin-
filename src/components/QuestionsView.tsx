@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   FileJson2,
+  FolderTree,
   GraduationCap,
   Layers,
   Link2,
@@ -44,6 +45,13 @@ import {
   normalizeSubjectName,
 } from '../lib/curriculum';
 import {buildSampleJsonText, type SampleJsonMode} from '../lib/questionIO';
+import {
+  ENTRANCE_HF_FOLDER_TREE,
+  ENTRANCE_SUBJECT_SAMPLE_PACKS,
+  buildAllEntranceSubjectsSampleJson,
+  buildEntranceSubjectSampleJson,
+  type EntranceSubjectSamplePack,
+} from '../lib/entranceSamples';
 import {DuplicatesAuditPanel} from './DuplicatesAuditPanel';
 
 interface QuestionsViewProps {
@@ -87,9 +95,9 @@ const ENTRANCE_SUBJECTS: readonly string[] = [
   'Economics',
   'History',
   'Geography',
-  'Citizenship',
+  'Civics',
   'Agriculture',
-  'Information Technology',
+  'ICT',
   'Amharic',
 ];
 
@@ -314,10 +322,17 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [checkModalError, setCheckModalError] = useState<string | null>(null);
   const [savingCount, setSavingCount] = useState(false);
 
-  // Sample JSON menu
+  // Sample JSON menu & Entrance HF sample modal
   const [sampleMenuOpen, setSampleMenuOpen] = useState(false);
+  const [entranceSampleModalOpen, setEntranceSampleModalOpen] = useState(false);
+  const [selectedSamplePack, setSelectedSamplePack] =
+    useState<EntranceSubjectSamplePack | null>(
+      () => ENTRANCE_SUBJECT_SAMPLE_PACKS[0] ?? null
+    );
+  const [copiedSampleKey, setCopiedSampleKey] = useState<string | null>(null);
   const sampleMenuRef = useRef<HTMLDivElement | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sampleCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -335,6 +350,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     return () => {
       document.removeEventListener('mousedown', onDocClick);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      if (sampleCopyTimerRef.current) clearTimeout(sampleCopyTimerRef.current);
     };
   }, []);
 
@@ -1644,6 +1660,62 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
     showNotice(`Downloaded ${fileName}.`);
   };
 
+  const openEntranceSampleModal = () => {
+    if (!selectedSamplePack && ENTRANCE_SUBJECT_SAMPLE_PACKS.length > 0) {
+      setSelectedSamplePack(ENTRANCE_SUBJECT_SAMPLE_PACKS[0]);
+    }
+    setSampleMenuOpen(false);
+    setEntranceSampleModalOpen(true);
+  };
+
+  const copySampleText = async (text: string, key: string, label: string) => {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedSampleKey(key);
+      if (sampleCopyTimerRef.current) clearTimeout(sampleCopyTimerRef.current);
+      sampleCopyTimerRef.current = setTimeout(() => setCopiedSampleKey(null), 1800);
+      showNotice(`Copied ${label}.`);
+    } else {
+      showNotice('Could not copy automatically.');
+    }
+  };
+
+  const naturalSamplePacks = useMemo(
+    () => ENTRANCE_SUBJECT_SAMPLE_PACKS.filter((p) => p.stream === 'Natural'),
+    []
+  );
+  const socialSamplePacks = useMemo(
+    () => ENTRANCE_SUBJECT_SAMPLE_PACKS.filter((p) => p.stream === 'Social'),
+    []
+  );
+  const activeSampleJsonText = useMemo(() => {
+    if (!entranceSampleModalOpen) return '';
+    return selectedSamplePack
+      ? buildEntranceSubjectSampleJson(selectedSamplePack)
+      : buildAllEntranceSubjectsSampleJson();
+  }, [entranceSampleModalOpen, selectedSamplePack]);
+  const activeSampleFileName = selectedSamplePack
+    ? selectedSamplePack.fileName
+    : 'entrance_all_subjects_sample.json';
+  const activeSampleCopyKey = selectedSamplePack ? selectedSamplePack.slug : 'all';
+
   const clearFilters = () => {
     setSearchQuery('');
     setGradeFilter('all');
@@ -1738,13 +1810,26 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                 <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
                 <button
                   type="button"
+                  onClick={openEntranceSampleModal}
+                  className="w-full text-left px-3.5 py-2 text-xs hover:bg-amber-50/70 dark:hover:bg-amber-950/30 text-slate-700 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
+                >
+                  <FolderTree className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    <strong className="block">Entrance Exam (HF Folder)</strong>
+                    <span className="text-[11px] text-slate-500">
+                      All 12 subjects · 2 Qs each
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => handleDownloadSample('exam', 'sample_entrance_exam.json')}
                   className="w-full text-left px-3.5 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
                 >
-                  <Award className="w-4 h-4 text-amber-600 shrink-0" />
+                  <Award className="w-4 h-4 text-amber-500 shrink-0" />
                   <span>
-                    <strong className="block">Entrance Exam JSON</strong>
-                    <span className="text-[11px] text-slate-500">G12 national exam format</span>
+                    <strong className="block">Quick Entrance JSON</strong>
+                    <span className="text-[11px] text-slate-500">Single G12 exam template</span>
                   </span>
                 </button>
               </div>
@@ -4133,6 +4218,337 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     : `Confirm Delete (${selectedIds.size})`}
                 </span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Entrance Exam Sample JSON & Hugging Face Folder Structure Modal */}
+      {entranceSampleModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-3 sm:p-4 backdrop-blur-xs">
+          <div className="w-full max-w-5xl max-h-[92vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+            {/* Header */}
+            <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                  <FolderTree className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
+                    Entrance Exam Samples · HF Folder Structure
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Grade 12 · {ENTRANCE_SUBJECT_SAMPLE_PACKS.length} subjects × 2 sample questions ({ENTRANCE_SUBJECT_SAMPLE_PACKS.length * 2} total)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEntranceSampleModalOpen(false)}
+                aria-label="Close entrance samples modal"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="overflow-y-auto flex-1 p-4 sm:p-5 space-y-4">
+              {/* HF Folder Structure Card */}
+              <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 overflow-hidden">
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-amber-200/70 dark:border-amber-900/50">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                    <FolderTree className="w-3.5 h-3.5" />
+                    Hugging Face Folder Structure
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copySampleText(
+                        ENTRANCE_HF_FOLDER_TREE,
+                        'tree',
+                        'HF folder structure'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 hover:bg-amber-100/60 dark:hover:bg-amber-950/50 text-[11px] font-medium text-amber-900 dark:text-amber-200 cursor-pointer"
+                  >
+                    {copiedSampleKey === 'tree' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Tree</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="px-3.5 py-2.5 text-[11px] leading-relaxed font-mono text-slate-800 dark:text-slate-200 overflow-x-auto">
+                  {ENTRANCE_HF_FOLDER_TREE}
+                </pre>
+              </div>
+
+              {/* Split: Subject List + JSON Preview */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                {/* Left: Subjects */}
+                <div className="lg:col-span-5 space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSamplePack(null)}
+                    className={`w-full text-left rounded-xl border px-3 py-2.5 transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                      selectedSamplePack === null
+                        ? 'border-amber-500 bg-amber-50/80 dark:bg-amber-950/35 text-amber-950 dark:text-amber-100'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 text-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-amber-600" />
+                        <span>All 12 Subjects Combined</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                        entrance_all_subjects_sample.json
+                      </div>
+                    </div>
+                    <span className="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200">
+                      24 Qs
+                    </span>
+                  </button>
+
+                  {/* Natural Science Group */}
+                  <div className="space-y-1.5">
+                    <div className="px-1 text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                      Natural Science ({naturalSamplePacks.length}) · entrance/natural/
+                    </div>
+                    <div className="space-y-1">
+                      {naturalSamplePacks.map((pack) => {
+                        const isSelected = selectedSamplePack?.slug === pack.slug;
+                        return (
+                          <div
+                            key={pack.slug}
+                            className={`rounded-lg border px-2.5 py-2 flex items-center justify-between gap-2 transition-colors ${
+                              isSelected
+                                ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSamplePack(pack)}
+                              className="min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {pack.subject}
+                                </span>
+                                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 shrink-0">
+                                  2 Qs
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                                {pack.hfPath}
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                title={`Copy ${pack.subject} JSON`}
+                                onClick={() =>
+                                  copySampleText(
+                                    buildEntranceSubjectSampleJson(pack),
+                                    pack.slug,
+                                    `${pack.subject} JSON`
+                                  )
+                                }
+                                className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                {copiedSampleKey === pack.slug ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                title={`Download ${pack.fileName}`}
+                                onClick={() => {
+                                  triggerJsonDownload(
+                                    buildEntranceSubjectSampleJson(pack),
+                                    pack.fileName
+                                  );
+                                  showNotice(`Downloaded ${pack.fileName}.`);
+                                }}
+                                className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Social Science Group */}
+                  <div className="space-y-1.5">
+                    <div className="px-1 text-[11px] font-bold uppercase tracking-wider text-sky-700 dark:text-sky-400">
+                      Social Science ({socialSamplePacks.length}) · entrance/social/
+                    </div>
+                    <div className="space-y-1">
+                      {socialSamplePacks.map((pack) => {
+                        const isSelected = selectedSamplePack?.slug === pack.slug;
+                        return (
+                          <div
+                            key={pack.slug}
+                            className={`rounded-lg border px-2.5 py-2 flex items-center justify-between gap-2 transition-colors ${
+                              isSelected
+                                ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/30'
+                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSamplePack(pack)}
+                              className="min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {pack.subject}
+                                </span>
+                                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300 shrink-0">
+                                  2 Qs
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                                {pack.hfPath}
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                title={`Copy ${pack.subject} JSON`}
+                                onClick={() =>
+                                  copySampleText(
+                                    buildEntranceSubjectSampleJson(pack),
+                                    pack.slug,
+                                    `${pack.subject} JSON`
+                                  )
+                                }
+                                className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                {copiedSampleKey === pack.slug ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                title={`Download ${pack.fileName}`}
+                                onClick={() => {
+                                  triggerJsonDownload(
+                                    buildEntranceSubjectSampleJson(pack),
+                                    pack.fileName
+                                  );
+                                  showNotice(`Downloaded ${pack.fileName}.`);
+                                }}
+                                className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right: Live JSON Preview */}
+                <div className="lg:col-span-7 flex flex-col rounded-xl border border-slate-800 bg-slate-950 overflow-hidden lg:sticky lg:top-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-800 bg-slate-900">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-100 truncate">
+                        {selectedSamplePack
+                          ? `${selectedSamplePack.subject} · ${selectedSamplePack.stream}`
+                          : 'All 12 Subjects Combined'}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400 truncate">
+                        {selectedSamplePack ? selectedSamplePack.hfPath : activeSampleFileName}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copySampleText(
+                            activeSampleJsonText,
+                            `preview_${activeSampleCopyKey}`,
+                            activeSampleFileName
+                          )
+                        }
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-100 cursor-pointer"
+                      >
+                        {copiedSampleKey === `preview_${activeSampleCopyKey}` ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy JSON</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerJsonDownload(activeSampleJsonText, activeSampleFileName);
+                          showNotice(`Downloaded ${activeSampleFileName}.`);
+                        }}
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-amber-600 hover:bg-amber-500 text-[11px] font-semibold text-white cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download</span>
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="p-3.5 text-[11px] leading-relaxed font-mono text-slate-100 overflow-auto max-h-[52vh] lg:max-h-[60vh]">
+                    {activeSampleJsonText}
+                  </pre>
+                </div>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 shrink-0">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Uses top-level <code className="font-mono font-semibold text-slate-700 dark:text-slate-300">&quot;questions&quot;</code> array for full mobile app compatibility.
+              </p>
+              <div className="flex items-center justify-end gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const text = buildAllEntranceSubjectsSampleJson();
+                    triggerJsonDownload(text, 'entrance_all_subjects_sample.json');
+                    showNotice('Downloaded entrance_all_subjects_sample.json.');
+                  }}
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs sm:text-sm font-semibold text-white cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download All (24 Qs)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEntranceSampleModalOpen(false)}
+                  className="h-9 px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

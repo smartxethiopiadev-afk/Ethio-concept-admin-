@@ -4512,7 +4512,7 @@ export function createApiApp() {
     if (lowerSub.includes('phys')) return 'Physics';
     if (lowerSub.includes('chem')) return 'Chemistry';
     if (lowerSub.includes('bio')) return 'Biology';
-    if (lowerSub.includes('civic') || lowerSub.includes('cit')) return 'Citizenship';
+    if (lowerSub.includes('civic') || lowerSub.includes('cit')) return 'Civics';
     if (lowerSub.includes('eng')) return 'English';
     if (lowerSub.includes('econ')) return 'Economics';
     if (lowerSub.includes('geo')) return 'Geography';
@@ -4524,7 +4524,7 @@ export function createApiApp() {
       lowerSub.includes('info') ||
       lowerSub.includes('comp')
     ) {
-      return 'Information Technology';
+      return 'ICT';
     }
     if (lowerSub.includes('amh')) return 'Amharic';
     if (lowerSub.includes('aptitude') || lowerSub === 'sat') return 'Aptitude / SAT';
@@ -6983,15 +6983,16 @@ export function createApiApp() {
       ['econ', 'Economics'],
       ['hist', 'History'],
       ['geo', 'Geography'],
-      ['cit', 'Citizenship'],
+      ['civic', 'Civics'],
+      ['cit', 'Civics'],
       ['amh', 'Amharic'],
-      ['information technology', 'Information Technology'],
-      ['information_tech', 'Information Technology'],
-      ['information-tech', 'Information Technology'],
-      ['info_tech', 'Information Technology'],
-      ['info-tech', 'Information Technology'],
-      ['ict', 'Information Technology'],
-      [/(?:^|[/_\-\s])it(?:$|[/_\-\s.])/i, 'Information Technology'],
+      ['information technology', 'ICT'],
+      ['information_tech', 'ICT'],
+      ['information-tech', 'ICT'],
+      ['info_tech', 'ICT'],
+      ['info-tech', 'ICT'],
+      ['ict', 'ICT'],
+      [/(?:^|[/_\-\s])it(?:$|[/_\-\s.])/i, 'ICT'],
       ['agri', 'Agriculture'],
       ['aptitude', 'Aptitude / SAT'],
       [/(?:^|[/_\-\s])sat(?:$|[/_\-\s.])/i, 'Aptitude / SAT'],
@@ -8794,21 +8795,43 @@ export function createApiApp() {
           });
         }
 
-        if (
-          (ct === 'question_json' || ct === 'entrance_json') &&
-          subject.toLowerCase().includes('citizen')
-        ) {
+        const subjectLower = subject.toLowerCase().trim();
+        if (subjectLower.includes('citizen')) {
           issues.push({
             id: `${auditItem.id}:civics_subject_name`,
             issueType: 'civics_subject_name',
-            severity: 'medium',
-            title: 'Subject "Citizenship" vs mobile "Civics"',
+            severity: 'high',
+            title: `Wrong subject "${subject}" → should be "Civics"`,
             reason:
-              'Older quiz_service.dart searches for "civ"/"civics" and does not match "Citizenship".',
-            fixLabel: 'Rename subject to Civics',
+              'There is no "Citizenship" subject in this app. Rename to "Civics" so it matches the curriculum and mobile app.',
+            fixLabel: 'Rename to Civics',
             item: auditItem,
             patch: {
               subject: 'Civics',
+            },
+          });
+        }
+
+        if (
+          subjectLower !== 'ict' &&
+          (subjectLower.includes('information tech') ||
+            subjectLower.includes('info tech') ||
+            subjectLower.includes('info_tech') ||
+            subjectLower.includes('info-tech') ||
+            subjectLower === 'it' ||
+            subjectLower.includes('computer'))
+        ) {
+          issues.push({
+            id: `${auditItem.id}:ict_subject_name`,
+            issueType: 'ict_subject_name',
+            severity: 'high',
+            title: `Wrong subject "${subject}" → should be "ICT"`,
+            reason:
+              'There is no "Information Technology" subject in this app. Rename to "ICT" so it matches the curriculum and mobile app.',
+            fixLabel: 'Rename to ICT',
+            item: auditItem,
+            patch: {
+              subject: 'ICT',
             },
           });
         }

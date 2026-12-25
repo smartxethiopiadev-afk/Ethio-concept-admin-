@@ -15,8 +15,8 @@ export const CURRICULUM_SUBJECTS: readonly string[] = [
   'Economics',
   'History',
   'Geography',
-  'Citizenship',
-  'Information Technology',
+  'Civics',
+  'ICT',
   'Agriculture',
   'Amharic',
   'Aptitude / SAT',
@@ -30,9 +30,9 @@ export const OFFICIAL_CURRICULUM_SUBJECTS: readonly string[] = [
   'History',
   'Economics',
   'Geography',
-  'Citizenship',
+  'Civics',
   'English',
-  'Information Technology',
+  'ICT',
   'Agriculture',
 ];
 
@@ -68,9 +68,9 @@ function u(
  * - History: G9=9, G10=9, G11=9, G12=9
  * - Economics: G9=8, G10=8, G11=7, G12=8
  * - Geography: G9=8, G10=8, G11=8, G12=8
- * - Citizenship (Civics): G9=8, G10=8 (Grades 9-10 only)
+ * - Civics: G9=8, G10=8 (Grades 9-10 only)
  * - English: G9=10, G10=10, G11=10, G12=10
- * - Information Technology (IT/ICT): G9=6, G10=6, G11=6, G12=6
+ * - ICT: G9=6, G10=6, G11=6, G12=6
  * - Agriculture: G11=16, G12=17 (Grades 11-12 only)
  */
 export const CURRICULUM_CATALOG: Record<string, Record<number, CurriculumUnitDef[]>> = {
@@ -350,7 +350,7 @@ export const CURRICULUM_CATALOG: Record<string, Record<number, CurriculumUnitDef
     ],
   },
 
-  Citizenship: {
+  Civics: {
     9: [
       u('civ_g9_u1', 9, 1, 'Unit 1: Ethical Values', 'Ethical principles, moral values, integrity, and ethical decision-making in society.'),
       u('civ_g9_u2', 9, 2, 'Unit 2: The Culture of Using Digital Technology', 'Digital citizenship, online etiquette, safe usage, and media literacy.'),
@@ -424,7 +424,7 @@ export const CURRICULUM_CATALOG: Record<string, Record<number, CurriculumUnitDef
     ],
   },
 
-  'Information Technology': {
+  ICT: {
     9: [
       u('it_g9_u1', 9, 1, 'Unit 1: Organization Of Files', 'File systems, directory hierarchies, file extensions, storage management, and data organization.'),
       u('it_g9_u2', 9, 2, 'Unit 2: Computer Network', 'Network fundamentals, topologies, transmission media, LAN/WAN concepts, and internet sharing.'),
@@ -510,8 +510,8 @@ export function normalizeSubjectName(subject?: string | null): string {
   if (lower === 'general' || lower === 'common' || lower === 'none') {
     return '';
   }
-  if (lower.includes('civic') || lower.includes('citizenship')) {
-    return 'Citizenship';
+  if (lower.includes('civic') || lower.includes('citizenship') || lower.includes('cit')) {
+    return 'Civics';
   }
   if (lower.includes('eng')) {
     return 'English';
@@ -525,7 +525,7 @@ export function normalizeSubjectName(subject?: string | null): string {
     lower.includes('info-tech') ||
     lower.includes('comp')
   ) {
-    return 'Information Technology';
+    return 'ICT';
   }
   if (lower.includes('agri') || lower.includes('agr')) {
     return 'Agriculture';

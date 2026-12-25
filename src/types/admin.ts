@@ -551,6 +551,7 @@ export interface ContentCompatibilityIssue {
     | 'missing_pdf_url'
     | 'inactive_item'
     | 'civics_subject_name'
+    | 'ict_subject_name'
     | 'entrance_stream_mismatch';
   severity: 'high' | 'medium';
   title: string;

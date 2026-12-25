@@ -257,7 +257,7 @@ export const PRACTICE_QUIZ_SAMPLES: ParsedQuestionDraft[] = [
   },
   {
     grade: 9,
-    subject: 'Information Technology',
+    subject: 'ICT',
     unit: 2,
     stream: 'General',
     category: 'practice',
@@ -368,19 +368,35 @@ export function buildSampleJsonText(
   const cleanOverrides = {grade, subject, unit};
 
   if (mode === 'exam') {
-    const sampleItems = ENTRANCE_EXAM_SAMPLES.slice(0, 2).map((q, idx) =>
-      formatSampleEntry({...q, category: 'exam'}, cleanOverrides, idx === 0)
-    );
+    const cleanSlug = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    const stream = ['history', 'geography', 'economics', 'civics'].includes(cleanSlug)
+      ? 'Social'
+      : 'Natural';
+    const hfFolder = `entrance/${stream.toLowerCase()}`;
+    const hfPath = `${hfFolder}/g12_${cleanSlug}_entrance.json`;
+    const sampleItems = ENTRANCE_EXAM_SAMPLES.slice(0, 2).map((q, idx) => ({
+      ...formatSampleEntry({...q, category: 'exam'}, {...cleanOverrides, grade: 12}, idx === 0),
+      grade: 12,
+      stream,
+      question_category: 'entrance_12',
+      order_index: idx + 1,
+      question_number: idx + 1,
+    }));
     return JSON.stringify(
       {
         metadata: {
-          grade,
+          content_type: 'entrance_json',
+          grade: 12,
+          stream,
           subject,
-          unit_number: unit,
+          question_category: 'entrance_12',
+          hf_folder: hfFolder,
+          hf_path: hfPath,
+          total: sampleItems.length,
           source: 'Ethio Concept Admin',
           question_types: ['multiple_choice'],
         },
-        exam: sampleItems,
+        questions: sampleItems,
       },
       null,
       2
