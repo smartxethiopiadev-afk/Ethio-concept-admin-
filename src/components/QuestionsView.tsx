@@ -58,7 +58,7 @@ interface QuestionsViewProps {
   onNavigate?: (tab: AdminTab) => void;
 }
 
-type SubTab = 'all' | 'practice' | 'entrance' | 'missing' | 'duplicates' | 'map';
+type SubTab = 'all' | 'practice' | 'entrance' | 'missing' | 'duplicates';
 type LinkType = 'question_json' | 'entrance_json';
 
 interface QuestionLinksResponse {
@@ -249,7 +249,6 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
   const [unitFilter, setUnitFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
 
-  const [mapGrade, setMapGrade] = useState<number>(12);
   const [missingGradeFilter, setMissingGradeFilter] = useState<'all' | '9' | '10' | '11' | '12'>('all');
   const [missingSubjectFilter, setMissingSubjectFilter] = useState<string>('all');
   const [missingViewMode, setMissingViewMode] = useState<'remaining' | 'complete' | 'all'>('remaining');
@@ -1760,11 +1759,11 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
             <button
               type="button"
               onClick={() => setSampleMenuOpen((o) => !o)}
-              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 transition-colors cursor-pointer"
             >
-              <Download className="w-4 h-4 text-slate-500" />
-              <span className="hidden xs:inline">Sample JSON</span>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              <Download className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="whitespace-nowrap">Sample JSON</span>
+              <ChevronDown className="w-3.5 h-3.5 text-amber-600/80 dark:text-amber-400/80 shrink-0" />
             </button>
             {sampleMenuOpen && (
               <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg py-1.5 z-30">
@@ -1821,17 +1820,6 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                     </span>
                   </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleDownloadSample('exam', 'sample_entrance_exam.json')}
-                  className="w-full text-left px-3.5 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
-                >
-                  <Award className="w-4 h-4 text-amber-500 shrink-0" />
-                  <span>
-                    <strong className="block">Quick Entrance JSON</strong>
-                    <span className="text-[11px] text-slate-500">Single G12 exam template</span>
-                  </span>
-                </button>
               </div>
             )}
           </div>
@@ -1847,16 +1835,13 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
 
           <button
             type="button"
-            onClick={() => openAddModal({content_type: 'entrance_json', grade: 12})}
-            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-lg border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs sm:text-sm font-semibold text-amber-800 dark:text-amber-300 transition-colors cursor-pointer"
-          >
-            <Award className="w-4 h-4" />
-            <span>Add Entrance</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openAddModal({content_type: 'question_json'})}
+            onClick={() =>
+              openAddModal(
+                subTab === 'entrance'
+                  ? {content_type: 'entrance_json', grade: 12}
+                  : {content_type: 'question_json'}
+              )
+            }
             className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs sm:text-sm font-semibold text-white shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -1993,7 +1978,6 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
               count: auditBadgeCount,
               alert: (auditBadgeCount ?? 0) > 0,
             },
-            {id: 'map', label: 'Curriculum Map', count: null},
           ] as Array<{id: SubTab; label: string; count: number | null; alert?: boolean}>
         ).map((tab) => {
           const active = subTab === tab.id;
@@ -2910,190 +2894,6 @@ export const QuestionsView: React.FC<QuestionsViewProps> = () => {
                 ))}
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {/* Curriculum Map Tab */}
-      {subTab === 'map' && (
-        <div className="space-y-5">
-          {/* Grade selector */}
-          <div className="flex items-center justify-between flex-wrap gap-3">
-            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
-              {[9, 10, 11, 12].map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  onClick={() => setMapGrade(g)}
-                  className={`px-3.5 py-1.5 rounded-md text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
-                    mapGrade === g
-                      ? 'bg-emerald-600 text-white'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  Grade {g}
-                </button>
-              ))}
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Click a missing unit to add its link, or a linked unit to edit it in Supabase.
-            </p>
-          </div>
-
-          {/* Subject Unit Grids */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {OFFICIAL_CURRICULUM_SUBJECTS.filter(
-              (subj) => (CURRICULUM_CATALOG[subj]?.[mapGrade]?.length || 0) > 0
-            ).map((subj) => {
-              const units = CURRICULUM_CATALOG[subj][mapGrade] || [];
-              let linkedUnitsCount = 0;
-              for (const u of units) {
-                const key = `${mapGrade}|${subj.toLowerCase()}|${u.unitNumber}`;
-                if ((practiceIndex.get(key)?.length || 0) > 0) linkedUnitsCount += 1;
-              }
-              const pct = units.length
-                ? Math.round((linkedUnitsCount / units.length) * 100)
-                : 0;
-
-              return (
-                <div
-                  key={`${mapGrade}-${subj}`}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {subj}
-                      </h3>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {linkedUnitsCount} of {units.length} units linked
-                      </p>
-                    </div>
-                    <span
-                      className={`text-xs font-bold tabular-nums px-2 py-0.5 rounded-md ${
-                        pct === 100
-                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                          : pct > 0
-                            ? 'bg-sky-50 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300'
-                            : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                      }`}
-                    >
-                      {pct}%
-                    </span>
-                  </div>
-
-                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-emerald-500 transition-all"
-                      style={{width: `${pct}%`}}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5">
-                    {units.map((u) => {
-                      const key = `${mapGrade}|${subj.toLowerCase()}|${u.unitNumber}`;
-                      const matches = practiceIndex.get(key) || [];
-                      const isLinked = matches.length > 0;
-                      return (
-                        <button
-                          key={u.id}
-                          type="button"
-                          onClick={() => {
-                            if (isLinked) {
-                              openEditModal(matches[0]);
-                            } else {
-                              openAddModal({
-                                content_type: 'question_json',
-                                grade: mapGrade,
-                                subject: subj,
-                                unit_number: u.unitNumber,
-                                stream: DEFAULT_STREAM_FOR_SUBJECT(subj, mapGrade),
-                              });
-                            }
-                          }}
-                          title={
-                            isLinked
-                              ? `${u.enUnit} — ${matches.length} link(s). Click to edit.`
-                              : `${u.enUnit} — Missing. Click to add link.`
-                          }
-                          className={`rounded-lg border px-2 py-2 text-center transition-colors cursor-pointer ${
-                            isLinked
-                              ? 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
-                              : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 text-slate-500 dark:text-slate-400 hover:border-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300'
-                          }`}
-                        >
-                          <div className="text-xs font-bold leading-none">U{u.unitNumber}</div>
-                          <div className="mt-1 text-[10px] leading-none opacity-80">
-                            {isLinked ? (matches.length > 1 ? `${matches.length}×` : '✓') : '+'}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Entrance Exam Subjects Coverage */}
-          <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-amber-50/40 dark:bg-amber-950/15 p-4 space-y-3">
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2">
-                <Award className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                  Grade 12 Entrance Exam Links
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => openAddModal({content_type: 'entrance_json', grade: 12})}
-                className="text-xs font-semibold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
-              >
-                + Add Entrance Link
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-              {ENTRANCE_SUBJECTS.map((subj) => {
-                const norm = normalizeSubjectName(subj).toLowerCase();
-                const list = entranceBySubject.get(norm) || [];
-                const hasAny = list.length > 0;
-                return (
-                  <button
-                    key={`ent-${subj}`}
-                    type="button"
-                    onClick={() => {
-                      if (hasAny) openEditModal(list[0]);
-                      else {
-                        openAddModal({
-                          content_type: 'entrance_json',
-                          grade: 12,
-                          subject: subj,
-                          unit_number: 1,
-                        });
-                      }
-                    }}
-                    className={`rounded-lg border p-2.5 text-left transition-colors cursor-pointer ${
-                      hasAny
-                        ? 'border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/30'
-                        : 'border-dashed border-amber-200 dark:border-amber-900/50 bg-white/60 dark:bg-slate-900/50 hover:border-amber-400'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {subj}
-                    </div>
-                    <div
-                      className={`mt-0.5 text-[11px] ${
-                        hasAny
-                          ? 'text-amber-700 dark:text-amber-300 font-medium'
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {hasAny ? `${list.length} exam link(s)` : '+ Add link'}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
           </div>
         </div>
       )}
