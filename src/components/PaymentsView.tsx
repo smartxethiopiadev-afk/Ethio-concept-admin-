@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Send,
   ShieldAlert,
   XCircle,
   ZoomIn,
@@ -97,6 +98,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   // Approval / Rejection form state
   const [durationMinutes, setDurationMinutes] = useState<number>(30 * 24 * 60);
   const [customMinutes, setCustomMinutes] = useState('');
+  const [verifiedAmountInput, setVerifiedAmountInput] = useState('');
   const [amountConfirmed, setAmountConfirmed] = useState(false);
   const [overrideChecked, setOverrideChecked] = useState(false);
   const [overrideReason, setOverrideReason] = useState('');
@@ -104,6 +106,8 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [rejectReason, setRejectReason] = useState(REJECTION_REASONS[0]);
   const [customRejectReason, setCustomRejectReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [forwardingGroup, setForwardingGroup] = useState(false);
+  const [forwardNotice, setForwardNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const loadPayments = useCallback(async () => {
@@ -143,9 +147,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     setRotation(0);
     setPan({x: 0, y: 0});
     setRejectMode(false);
+    setVerifiedAmountInput('');
     setAmountConfirmed(false);
     setOverrideChecked(false);
     setOverrideReason('');
+    setForwardNotice(null);
     setActionError(null);
     setDurationMinutes(selected.duration_minutes || 30 * 24 * 60);
     setCustomMinutes('');
@@ -248,11 +254,48 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     dragRef.current.active = false;
   };
 
+  const parsedVerifiedAmount = (() => {
+    const cleaned = verifiedAmountInput
+      .replace(/,/g, '')
+      .replace(/\b(etb|birr|br)\b/gi, '')
+      .trim();
+    if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned)) return null;
+    const val = Number(cleaned);
+    if (!Number.isFinite(val) || val <= 0 || val > 500000) return null;
+    return Math.round(val * 100) / 100;
+  })();
+
+  const handleForwardToGroup = async () => {
+    if (!selected) return;
+    setForwardingGroup(true);
+    setForwardNotice(null);
+    setActionError(null);
+    try {
+      const res = await apiRequest<{ok: boolean; group: string}>(
+        `/api/payments/${encodeURIComponent(selected.id)}/forward-group`,
+        {method: 'POST', body: JSON.stringify({})}
+      );
+      setForwardNotice(`Forwarded photo + amount to the ${res.group.toUpperCase()} Telegram group.`);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to forward payment to Telegram group.'
+      );
+    } finally {
+      setForwardingGroup(false);
+    }
+  };
+
   const handleApprove = async () => {
     if (!selected) return;
+    if (!parsedVerifiedAmount) {
+      setActionError(
+        'Please enter the exact received Birr (ETB) amount (> 0) before approving.'
+      );
+      return;
+    }
     if (!amountConfirmed) {
       setActionError(
-        `Please confirm the received amount (${formatEtb(selected.amount)}) before approving.`
+        `Please confirm the received amount (${formatEtb(parsedVerifiedAmount)}) before approving.`
       );
       return;
     }
@@ -284,6 +327,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         method: 'POST',
         body: JSON.stringify({
           durationMinutes: Math.round(finalMinutes),
+          birrAmount: parsedVerifiedAmount,
           allowDuplicateOverride: isApprovedDup && isSuperAdmin && overrideChecked,
           overrideReason: isApprovedDup && isSuperAdmin ? overrideReason.trim() : undefined,
         }),
@@ -651,6 +695,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                     type="button"
                     disabled={
                       submitting ||
+                      !parsedVerifiedAmount ||
                       !amountConfirmed ||
                       (Boolean(selected.duplicate_info?.isApprovedMatch) &&
                         (!isSuperAdmin ||
@@ -664,9 +709,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                       ? 'Approving...'
                       : selected.duplicate_info?.isApprovedMatch
                         ? isSuperAdmin
-                          ? 'Override & Approve'
+                          ? `Override & Approve${parsedVerifiedAmount ? ` (${formatEtb(parsedVerifiedAmount)})` : ''}`
                           : 'Blocked (Duplicate)'
-                        : 'Approve & Queue Package'}
+                        : parsedVerifiedAmount
+                          ? `Confirm & Approve (${formatEtb(parsedVerifiedAmount)})`
+                          : 'Enter Amount to Approve'}
                   </button>
                 </>
               ) : (
@@ -723,6 +770,30 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 </div>
               </div>
             </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Forward this receipt photo &amp; amount directly to its matching Telegram group:
+              </div>
+              <button
+                type="button"
+                disabled={forwardingGroup}
+                onClick={handleForwardToGroup}
+                className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 text-xs font-semibold text-sky-800 dark:text-sky-300 disabled:opacity-60"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>
+                  {forwardingGroup
+                    ? 'Forwarding...'
+                    : `Forward to ${String(selected.status || 'pending').toLowerCase() === 'approved' ? 'Approved' : String(selected.status || 'pending').toLowerCase() === 'rejected' ? 'Rejected' : 'Pending'} Group`}
+                </span>
+              </button>
+            </div>
+            {forwardNotice && (
+              <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+                {forwardNotice}
+              </div>
+            )}
 
             {/* Duplicate Risk Alert + Side-by-Side Comparison (Layers 1 & 2) */}
             {selected.duplicate_info && (
@@ -975,23 +1046,82 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                     />
                   </div>
 
-                  {/* Mandatory Birr Amount Confirmation */}
-                  <label className="flex items-start gap-3 p-3 rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/25 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={amountConfirmed}
-                      onChange={(e) => setAmountConfirmed(e.target.checked)}
-                      className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
-                    />
-                    <span className="text-xs leading-relaxed text-emerald-900 dark:text-emerald-200">
-                      <span className="font-semibold inline-flex items-center gap-1">
-                        <CopyCheck className="w-3.5 h-3.5" />
-                        Confirm Amount:
-                      </span>{' '}
-                      I verified that <strong>{formatEtb(selected.amount)}</strong> was actually received in our bank/Telebirr account for{' '}
-                      <strong>{selected.student_name}</strong>.
-                    </span>
-                  </label>
+                  {/* Mandatory Verified Birr (ETB) Amount Entry + Confirmation */}
+                  <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/25 p-3.5 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="verified-birr-amount"
+                        className="block text-xs font-semibold text-emerald-950 dark:text-emerald-200 mb-1"
+                      >
+                        Verified Birr (ETB) Amount Required *
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          id="verified-birr-amount"
+                          type="number"
+                          min={0.01}
+                          step="any"
+                          inputMode="decimal"
+                          value={verifiedAmountInput}
+                          onChange={(e) => {
+                            setVerifiedAmountInput(e.target.value);
+                            setAmountConfirmed(false);
+                          }}
+                          placeholder={
+                            selected.amount > 0
+                              ? `Enter exact amount (submitted: ${selected.amount})`
+                              : 'Enter exact ETB amount received'
+                          }
+                          className="flex-1 min-h-[44px] px-3.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-950 text-base sm:text-sm font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        />
+                        {selected.amount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setVerifiedAmountInput(String(selected.amount))}
+                            className="min-h-[44px] px-3 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 hover:bg-emerald-100/60 dark:hover:bg-emerald-900/40 text-xs font-semibold text-emerald-800 dark:text-emerald-200 whitespace-nowrap"
+                          >
+                            Use {formatEtb(selected.amount)}
+                          </button>
+                        )}
+                      </div>
+                      {parsedVerifiedAmount !== null &&
+                        selected.amount > 0 &&
+                        Math.abs(parsedVerifiedAmount - selected.amount) >= 0.01 && (
+                          <p className="mt-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                            Amount will be updated from {formatEtb(selected.amount)} to{' '}
+                            <strong>{formatEtb(parsedVerifiedAmount)}</strong> on approval.
+                          </p>
+                        )}
+                    </div>
+
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={amountConfirmed}
+                        disabled={!parsedVerifiedAmount}
+                        onChange={(e) => setAmountConfirmed(e.target.checked)}
+                        className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0 disabled:opacity-50"
+                      />
+                      <span className="text-xs leading-relaxed text-emerald-900 dark:text-emerald-200">
+                        <span className="font-semibold inline-flex items-center gap-1">
+                          <CopyCheck className="w-3.5 h-3.5" />
+                          Confirm Amount:
+                        </span>{' '}
+                        {parsedVerifiedAmount ? (
+                          <>
+                            I verified that <strong>{formatEtb(parsedVerifiedAmount)}</strong> was
+                            actually received in our bank/Telebirr account for{' '}
+                            <strong>{selected.student_name}</strong>.
+                          </>
+                        ) : (
+                          <>
+                            Enter the exact Birr (ETB) amount from the receipt first to unlock
+                            confirmation.
+                          </>
+                        )}
+                      </span>
+                    </label>
+                  </div>
 
                   {/* Super Admin Override Section when colliding with an already approved receipt */}
                   {selected.duplicate_info?.isApprovedMatch && (

@@ -48,7 +48,18 @@ alter table public.payment_submissions
 create index if not exists idx_telegram_invites_status on public.telegram_invites (status);
 create index if not exists idx_admin_audit_logs_created on public.admin_audit_logs (created_at desc);
 
+-- 5. Telegram Bot Group Forwarding Settings (Pending / Approved / Rejected groups)
+create table if not exists public.telegram_bot_settings (
+  id text primary key default 'default',
+  pending_group_id text,
+  approved_group_id text,
+  rejected_group_id text,
+  updated_by text,
+  updated_at timestamptz not null default now()
+);
+
 -- Lock all internal tables to server-side service_role key ONLY (blocks student mobile app reads)
 alter table public.telegram_admins enable row level security;
 alter table public.telegram_invites enable row level security;
 alter table public.admin_audit_logs enable row level security;
+alter table public.telegram_bot_settings enable row level security;

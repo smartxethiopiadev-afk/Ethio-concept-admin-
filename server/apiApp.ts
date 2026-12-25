@@ -54,18 +54,26 @@ import {
 } from '../src/lib/phone.ts';
 import {
   PUBLIC_SUPPORT_TEAM_LABEL,
+  addOrUpdateTelegramAdmin,
   createTelegramInvite,
+  forwardPaymentToStatusGroup,
+  getBootstrapAdminIds,
   getBotToken,
+  getTelegramGroupSettings,
   handleTelegramWebhookUpdate,
   listTelegramAdmins,
   listTelegramInvites,
   resolveBotUsername,
   revokeTelegramAdmin,
   revokeTelegramInvite,
+  sendGroupTestMessage,
   setupTelegramWebhook,
+  updateTelegramAdmin,
+  updateTelegramGroupSettings,
   verifyTelegramWebhookSecret,
   type TelegramBotContext,
   type TelegramBotRole,
+  type TelegramPaymentGroupKind,
 } from './telegramBot.ts';
 
 // Per-process random fallback only when zero server secrets exist
@@ -875,11 +883,16 @@ async function syncTelegramMessageAfterReview(params: {
   action: 'approved' | 'rejected';
   adminLabel: string;
   durationMinutes?: number;
+  verifiedAmount?: number;
   reason?: string;
 }): Promise<boolean> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const chatId = (process.env.TELEGRAM_ADMIN_CHAT_ID || '').trim();
-  const rawMessageId = params.payment?.telegram_message_id;
+  const p = params.payment || {};
+  const chatId =
+    (p.telegram_chat_id ? String(p.telegram_chat_id).trim() : '') ||
+    getBootstrapAdminIds()[0] ||
+    '';
+  const rawMessageId = p.telegram_message_id;
   const messageId = rawMessageId !== undefined && rawMessageId !== null ? Number(rawMessageId) : NaN;
 
   if (!botToken || !chatId || !Number.isFinite(messageId)) {
@@ -888,14 +901,16 @@ async function syncTelegramMessageAfterReview(params: {
 
   const tgBase = `https://api.telegram.org/bot${botToken}`;
   const nowIso = new Date().toISOString();
-  const p = params.payment || {};
   const studentName = String(p.student_name || 'Student');
   const phone = String(p.user_phone || p.student_phone || '');
   const pkgLabel = p.package_name
     ? String(p.package_name)
     : formatPackageLabel(p.package_type, p.grade);
   const ref = String(p.transaction_ref || p.id || '');
-  const amount = Number(p.amount_paid ?? p.amount ?? 0);
+  const amount =
+    typeof params.verifiedAmount === 'number' && params.verifiedAmount > 0
+      ? params.verifiedAmount
+      : Number(p.amount_paid ?? p.amount ?? 0);
 
   const statusLine =
     params.action === 'approved'
@@ -2561,6 +2576,11 @@ export function createApiApp() {
     async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       const durationMinutes = Number(req.body?.durationMinutes);
+      const rawBirr = req.body?.birrAmount ?? req.body?.verifiedAmount ?? req.body?.amount;
+      const birrAmount =
+        typeof rawBirr === 'string'
+          ? Number(rawBirr.replace(/,/g, '').replace(/\b(etb|birr|br)\b/gi, '').trim())
+          : Number(rawBirr);
       const allowDuplicateOverride = req.body?.allowDuplicateOverride === true;
       const overrideReason =
         typeof req.body?.overrideReason === 'string'
@@ -2581,6 +2601,14 @@ export function createApiApp() {
         });
         return;
       }
+
+      if (!Number.isFinite(birrAmount) || birrAmount <= 0 || birrAmount > 500000) {
+        res.status(400).json({
+          error: 'Verified Birr (ETB) amount is mandatory (> 0 and <= 500,000) before approving.',
+        });
+        return;
+      }
+      const roundedBirr = Math.round(birrAmount * 100) / 100;
 
       const supabase = getSupabase();
       if (!supabase) {
@@ -2619,6 +2647,8 @@ export function createApiApp() {
           }
         }
 
+        const prevAmount = Number(payment.amount || 0);
+        payment.amount = roundedBirr;
         payment.status = 'approved';
         payment.duration_minutes = Math.round(durationMinutes);
         payment.reviewed_at = new Date().toISOString();
@@ -2638,7 +2668,25 @@ export function createApiApp() {
             },
           ];
         }
-        res.json({ok: true, demoMode: true, telegramSynced: false, data: payment});
+        const fwdDemo = await forwardPaymentToStatusGroup({
+          supabase: null,
+          payment,
+          status: 'approved',
+          amount: roundedBirr,
+          submittedAmount: prevAmount,
+          durationLabel: formatDurationHuman(Math.round(durationMinutes)),
+          actorLabel: adminLabel,
+          source: 'Admin Dashboard',
+          escapeHtml: escapeHtmlTg,
+        }).catch(() => ({ok: false}));
+        res.json({
+          ok: true,
+          demoMode: true,
+          telegramSynced: false,
+          groupForwarded: fwdDemo.ok,
+          verifiedAmount: roundedBirr,
+          data: payment,
+        });
         return;
       }
 
@@ -2761,8 +2809,10 @@ export function createApiApp() {
           return;
         }
 
-        // 5. Persist generic student-facing label ("Support Team") + separate internal audit column
+        // 5. Persist verified Birr amount + generic student-facing label ("Support Team") + separate internal audit column
         const auditCandidates: Array<[string, unknown]> = [
+          ['amount_paid', roundedBirr],
+          ['amount', roundedBirr],
           ['approved_by', PUBLIC_SUPPORT_TEAM_LABEL],
           ['reviewed_by_internal', adminLabel],
         ];
@@ -2775,7 +2825,9 @@ export function createApiApp() {
         if (dupInfo?.isApprovedMatch && overrideReason) {
           auditCandidates.push(['duplicate_override_reason', overrideReason]);
         }
-        const auditPatch = pickExistingColumns(rawRow, auditCandidates, {});
+        const auditPatch = pickExistingColumns(rawRow, auditCandidates, {
+          amount_paid: roundedBirr,
+        });
         if (Object.keys(auditPatch).length > 0) {
           await supabase.from('payment_submissions').update(auditPatch).eq('id', id);
         }
@@ -2786,9 +2838,29 @@ export function createApiApp() {
           action: 'approved',
           adminLabel,
           durationMinutes: roundedMinutes,
+          verifiedAmount: roundedBirr,
         });
 
-        res.json({ok: true, telegramSynced, data: rpcResult.data});
+        // 7. Forward receipt photo + verified amount to the configured Approved Group
+        const fwdApproved = await forwardPaymentToStatusGroup({
+          supabase,
+          payment: rawRow,
+          status: 'approved',
+          amount: roundedBirr,
+          submittedAmount: Number(targetPayment.amount || 0),
+          durationLabel: formatDurationHuman(roundedMinutes),
+          actorLabel: adminLabel,
+          source: 'Admin Dashboard',
+          escapeHtml: escapeHtmlTg,
+        }).catch(() => ({ok: false}));
+
+        res.json({
+          ok: true,
+          telegramSynced,
+          groupForwarded: fwdApproved.ok,
+          verifiedAmount: roundedBirr,
+          data: rpcResult.data,
+        });
       } catch (err) {
         const msg = formatServerError(err, 'Failed to approve payment.');
         res.status(502).json({error: msg});
@@ -2827,7 +2899,22 @@ export function createApiApp() {
         payment.status = 'rejected';
         payment.rejection_reason = reason;
         payment.reviewed_at = new Date().toISOString();
-        res.json({ok: true, demoMode: true, telegramSynced: false, data: payment});
+        const fwdDemoRej = await forwardPaymentToStatusGroup({
+          supabase: null,
+          payment,
+          status: 'rejected',
+          reason,
+          actorLabel: (req as AuthedRequest).adminUser?.fullName || 'Admin',
+          source: 'Admin Dashboard',
+          escapeHtml: escapeHtmlTg,
+        }).catch(() => ({ok: false}));
+        res.json({
+          ok: true,
+          demoMode: true,
+          telegramSynced: false,
+          groupForwarded: fwdDemoRej.ok,
+          data: payment,
+        });
         return;
       }
 
@@ -2911,7 +2998,23 @@ export function createApiApp() {
           reason,
         });
 
-        res.json({ok: true, telegramSynced, data: rpcResult.data});
+        // 3. Forward receipt photo + amount + reason to the configured Rejected Group
+        const fwdRejected = await forwardPaymentToStatusGroup({
+          supabase,
+          payment: existingRes.data as Record<string, unknown>,
+          status: 'rejected',
+          reason,
+          actorLabel: adminLabel,
+          source: 'Admin Dashboard',
+          escapeHtml: escapeHtmlTg,
+        }).catch(() => ({ok: false}));
+
+        res.json({
+          ok: true,
+          telegramSynced,
+          groupForwarded: fwdRejected.ok,
+          data: rpcResult.data,
+        });
       } catch (err) {
         const msg = formatServerError(err, 'Failed to reject payment.');
         res.status(502).json({error: msg});
@@ -2973,9 +3076,10 @@ export function createApiApp() {
         const supabase = getSupabase();
         const botConfigured = Boolean(getBotToken());
         const webhookSecretSet = Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || '').trim());
-        const [adminsRes, invitesRes, botUsername] = await Promise.all([
+        const [adminsRes, invitesRes, groupsRes, botUsername] = await Promise.all([
           listTelegramAdmins(supabase),
           listTelegramInvites(supabase),
+          getTelegramGroupSettings(supabase),
           botConfigured ? resolveBotUsername() : Promise.resolve(null),
         ]);
         res.json({
@@ -2983,9 +3087,11 @@ export function createApiApp() {
           webhookSecretSet,
           botUsername,
           storage: adminsRes.storage,
-          needsSql: adminsRes.needsSql || invitesRes.needsSql,
+          needsSql: adminsRes.needsSql || invitesRes.needsSql || groupsRes.needsSql,
           admins: adminsRes.admins,
           invites: invitesRes.invites,
+          groups: groupsRes.settings,
+          groupsStorage: groupsRes.storage,
         });
       } catch (err) {
         res.status(502).json({
@@ -3113,6 +3219,295 @@ export function createApiApp() {
       }
     }
   );
+
+  // Direct add / update Telegram Bot Admin by numeric Telegram User ID
+  app.post(
+    '/api/telegram/admins',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const telegramUserId = String(req.body?.telegram_user_id || '').trim();
+      const displayName = String(req.body?.display_name || '').trim();
+      const username =
+        typeof req.body?.username === 'string' ? req.body.username.trim() : null;
+      const role = String(req.body?.role || 'finance_admin') as TelegramBotRole;
+
+      if (!/^\d{4,20}$/.test(telegramUserId)) {
+        res.status(400).json({
+          error: 'Telegram User ID must be numeric (4 to 20 digits). Ask the user to send /myid to the bot.',
+        });
+        return;
+      }
+      if (!displayName) {
+        res.status(400).json({error: 'Display name is required.'});
+        return;
+      }
+      if (!['super_admin', 'finance_admin', 'support_admin'].includes(role)) {
+        res.status(400).json({error: 'Invalid bot admin role.'});
+        return;
+      }
+      try {
+        const actor = (req as AuthedRequest).adminUser;
+        const result = await addOrUpdateTelegramAdmin(getSupabase(), {
+          telegram_user_id: telegramUserId,
+          display_name: displayName,
+          username,
+          role,
+          invited_by: actor?.fullName || actor?.email || 'Super Admin',
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to add Telegram bot admin.'),
+        });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/telegram/admins/:telegramUserId',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const telegramUserId = String(req.params.telegramUserId || '').trim();
+      const patch: {role?: TelegramBotRole; is_active?: boolean; display_name?: string} = {};
+      if (typeof req.body?.role === 'string') {
+        if (!['super_admin', 'finance_admin', 'support_admin'].includes(req.body.role)) {
+          res.status(400).json({error: 'Invalid bot admin role.'});
+          return;
+        }
+        patch.role = req.body.role as TelegramBotRole;
+      }
+      if (typeof req.body?.is_active === 'boolean') {
+        patch.is_active = req.body.is_active;
+      }
+      if (typeof req.body?.display_name === 'string' && req.body.display_name.trim()) {
+        patch.display_name = req.body.display_name.trim().slice(0, 80);
+      }
+      try {
+        const result = await updateTelegramAdmin(getSupabase(), telegramUserId, patch);
+        if (!result.ok) {
+          res.status(400).json({
+            error: 'Cannot modify env owner or admin not found.',
+          });
+          return;
+        }
+        res.json(result);
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to update Telegram bot admin.'),
+        });
+      }
+    }
+  );
+
+  // Configure the 3 Telegram payment forwarding groups (Pending / Approved / Rejected)
+  app.put(
+    '/api/telegram/groups',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      try {
+        const actor = (req as AuthedRequest).adminUser;
+        const result = await updateTelegramGroupSettings(
+          getSupabase(),
+          {
+            pending_group_id:
+              req.body?.pending_group_id === undefined
+                ? undefined
+                : req.body.pending_group_id,
+            approved_group_id:
+              req.body?.approved_group_id === undefined
+                ? undefined
+                : req.body.approved_group_id,
+            rejected_group_id:
+              req.body?.rejected_group_id === undefined
+                ? undefined
+                : req.body.rejected_group_id,
+          },
+          actor?.fullName || actor?.email || 'Super Admin'
+        );
+        res.json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to save Telegram groups.';
+        res.status(msg.includes('numeric ID') ? 400 : 502).json({error: msg});
+      }
+    }
+  );
+
+  app.post(
+    '/api/telegram/groups/test',
+    requireAdminAuth,
+    requireSuperAdmin,
+    async (req: Request, res: Response) => {
+      const kind = String(req.body?.kind || '') as TelegramPaymentGroupKind;
+      if (!['pending', 'approved', 'rejected'].includes(kind)) {
+        res.status(400).json({error: 'Invalid group kind. Use pending, approved, or rejected.'});
+        return;
+      }
+      if (!getBotToken()) {
+        res.status(400).json({error: 'TELEGRAM_BOT_TOKEN is not configured on the server.'});
+        return;
+      }
+      try {
+        const rawOverride =
+          typeof req.body?.group_id === 'string' ? req.body.group_id.trim() : '';
+        let groupId = rawOverride;
+        if (!groupId) {
+          const {settings} = await getTelegramGroupSettings(getSupabase());
+          groupId =
+            kind === 'pending'
+              ? settings.pending_group_id || ''
+              : kind === 'approved'
+                ? settings.approved_group_id || ''
+                : settings.rejected_group_id || '';
+        }
+        if (!groupId) {
+          res.status(400).json({error: `Enter a Group Chat ID for ${kind} first.`});
+          return;
+        }
+        const actor = (req as AuthedRequest).adminUser;
+        const result = await sendGroupTestMessage({
+          groupId,
+          groupKind: kind,
+          actorLabel: actor?.fullName || actor?.email || 'Super Admin',
+          escapeHtml: escapeHtmlTg,
+        });
+        if (!result.ok) {
+          res.status(502).json({
+            error: result.description || 'Telegram could not send message. Ensure the bot is added to the group.',
+          });
+          return;
+        }
+        res.json({ok: true, groupId});
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to test Telegram group.';
+        res.status(msg.includes('numeric ID') ? 400 : 502).json({error: msg});
+      }
+    }
+  );
+
+  // Manual forward from Admin Dashboard to the payment's matching status group (photo + amount)
+  app.post(
+    '/api/payments/:id/forward-group',
+    requireAdminAuth,
+    requireModuleAccess('payments'),
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({error: 'Payment ID is required.'});
+        return;
+      }
+      const actor = (req as AuthedRequest).adminUser;
+      const actorLabel = actor?.fullName || actor?.email || 'Admin';
+      const supabase = getSupabase();
+
+      try {
+        let paymentRow: Record<string, unknown> | null = null;
+        if (!supabase) {
+          paymentRow =
+            (sampleStore.payments.find((p) => p.id === id) as unknown as Record<string, unknown>) ||
+            null;
+        } else {
+          const {data, error} = await supabase
+            .from('payment_submissions')
+            .select('*')
+            .eq('id', id)
+            .maybeSingle();
+          if (error) throw error;
+          paymentRow = (data as Record<string, unknown>) || null;
+        }
+        if (!paymentRow) {
+          res.status(404).json({error: 'Payment submission not found.'});
+          return;
+        }
+        const rawStatus = String(paymentRow.status || 'pending').toLowerCase();
+        const kind: TelegramPaymentGroupKind =
+          rawStatus === 'approved'
+            ? 'approved'
+            : rawStatus === 'rejected'
+              ? 'rejected'
+              : 'pending';
+        const result = await forwardPaymentToStatusGroup({
+          supabase,
+          payment: paymentRow,
+          status: kind,
+          amount: Number(paymentRow.amount_paid ?? paymentRow.amount ?? 0),
+          reason: paymentRow.rejection_reason ? String(paymentRow.rejection_reason) : null,
+          actorLabel,
+          source: 'Admin Dashboard',
+          escapeHtml: escapeHtmlTg,
+        });
+        if (!result.ok) {
+          res.status(result.skipped ? 400 : 502).json({
+            error: result.description || `Could not forward to the ${kind} group.`,
+          });
+          return;
+        }
+        res.json({ok: true, group: kind, groupId: result.groupId});
+      } catch (err) {
+        res.status(502).json({
+          error: formatServerError(err, 'Failed to forward payment to Telegram group.'),
+        });
+      }
+    }
+  );
+
+  // External webhook for mobile app / worker to auto-forward NEW pending receipts (photo + amount) to the Pending Group
+  const handleForwardPendingRequest = async (req: Request, res: Response) => {
+    const payment = req.body?.payment || req.body;
+    if (!payment || typeof payment !== 'object') {
+      res.status(400).json({error: 'Payment payload is required.'});
+      return;
+    }
+    try {
+      const result = await forwardPaymentToStatusGroup({
+        supabase: getSupabase(),
+        payment: payment as Record<string, unknown>,
+        status: 'pending',
+        amount: Number(
+          (payment as Record<string, unknown>).amount_paid ??
+            (payment as Record<string, unknown>).amount ??
+            0
+        ),
+        actorLabel: 'New Submission',
+        source: 'App',
+        escapeHtml: escapeHtmlTg,
+      });
+      if (!result.ok) {
+        res.status(result.skipped ? 400 : 502).json({
+          error: result.description || 'Could not forward pending payment.',
+        });
+        return;
+      }
+      res.json({ok: true, groupId: result.groupId});
+    } catch (err) {
+      res.status(502).json({
+        error: formatServerError(err, 'Failed to forward pending receipt.'),
+      });
+    }
+  };
+
+  app.post('/api/telegram/forward-pending', (req: Request, res: Response) => {
+    const webhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+    const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
+    const hasValidSecret =
+      Boolean(webhookSecret) &&
+      verifyTelegramWebhookSecret(
+        typeof secretHeader === 'string' ? secretHeader : undefined
+      );
+
+    if (hasValidSecret) {
+      void handleForwardPendingRequest(req, res);
+      return;
+    }
+
+    requireAdminAuth(req, res, () => {
+      requireModuleAccess('payments')(req, res, () => {
+        void handleForwardPendingRequest(req, res);
+      });
+    });
+  });
 
   app.get(
     '/api/receipt-image',

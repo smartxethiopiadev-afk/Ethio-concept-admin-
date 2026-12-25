@@ -31,6 +31,16 @@ export interface TelegramInviteRecord {
   created_at: string;
 }
 
+export interface TelegramGroupSettings {
+  pending_group_id: string | null;
+  approved_group_id: string | null;
+  rejected_group_id: string | null;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export type TelegramPaymentGroupKind = 'pending' | 'approved' | 'rejected';
+
 export interface TelegramBotContext {
   getSupabase: () => SupabaseClient | null;
   sampleStore: SampleStore;
@@ -85,9 +95,10 @@ const DURATION_BUTTONS: Array<{label: string; minutes: number}> = [
   {label: '1 Year', minutes: 525600},
 ];
 
-// Graceful in-memory fallbacks when telegram_admins / telegram_invites SQL hasn't been run yet
+// Graceful in-memory fallbacks when telegram_admins / telegram_invites / telegram_bot_settings SQL hasn't been run yet
 const memoryBotAdmins = new Map<string, TelegramAdminRecord>();
 const memoryBotInvites = new Map<string, TelegramInviteRecord>();
+let memoryGroupSettings: TelegramGroupSettings | null = null;
 
 // Short-lived conversational state (also backed by stateless #REQ:... tags in ForceReply text)
 type PendingPrompt =
@@ -209,7 +220,14 @@ export async function registerTelegramCommands(): Promise<{ok: boolean; descript
       {command: 'find', description: 'Lookup student by phone or name'},
       {command: 'register', description: 'Register a new student account'},
       {command: 'invite', description: 'Create one-time admin invite link'},
+      {command: 'addadmin', description: 'Add Telegram bot admin by User ID'},
+      {command: 'removeadmin', description: 'Remove Telegram bot admin by User ID'},
       {command: 'team', description: 'Manage Telegram bot admins'},
+      {command: 'groups', description: 'View 3 payment forwarding groups'},
+      {command: 'setpending', description: 'Use this group for Pending receipts'},
+      {command: 'setapproved', description: 'Use this group for Approved receipts'},
+      {command: 'setrejected', description: 'Use this group for Rejected receipts'},
+      {command: 'groupid', description: 'Show current group chat & your user ID'},
       {command: 'audit', description: 'View recent internal admin audit logs'},
       {command: 'status', description: 'Check bot, webhook & DB health'},
       {command: 'cancel', description: 'Cancel active reply prompt'},
@@ -405,6 +423,398 @@ export async function revokeTelegramAdmin(
   if (!rec) return false;
   rec.is_active = false;
   return true;
+}
+
+export async function addOrUpdateTelegramAdmin(
+  supabase: SupabaseClient | null,
+  params: {
+    telegram_user_id: string;
+    display_name: string;
+    username?: string | null;
+    role: TelegramBotRole;
+    invited_by: string;
+  }
+): Promise<{admin: TelegramAdminRecord; storage: 'supabase' | 'memory'; needsSql: boolean}> {
+  const userId = String(params.telegram_user_id || '').trim();
+  if (!/^\d{4,20}$/.test(userId)) {
+    throw new Error('Telegram User ID must be numeric (4 to 20 digits).');
+  }
+  const allowedRoles: TelegramBotRole[] = ['super_admin', 'finance_admin', 'support_admin'];
+  if (!allowedRoles.includes(params.role)) {
+    throw new Error('Invalid Telegram bot role.');
+  }
+  const cleanName = params.display_name.trim().slice(0, 80) || `Admin ${userId.slice(-4)}`;
+  const cleanUsername = params.username
+    ? params.username.trim().replace(/^@/, '').slice(0, 64) || null
+    : null;
+  const record: TelegramAdminRecord = {
+    telegram_user_id: userId,
+    display_name: cleanName,
+    username: cleanUsername,
+    role: params.role,
+    is_active: true,
+    invited_by: params.invited_by.slice(0, 80),
+    created_at: new Date().toISOString(),
+  };
+
+  if (supabase) {
+    const {error} = await supabase.from('telegram_admins').upsert(record, {
+      onConflict: 'telegram_user_id',
+    });
+    if (!error) {
+      return {admin: record, storage: 'supabase', needsSql: false};
+    }
+    if (!isMissingTableError(error)) {
+      throw error;
+    }
+    memoryBotAdmins.set(userId, record);
+    return {admin: record, storage: 'memory', needsSql: true};
+  }
+
+  memoryBotAdmins.set(userId, record);
+  return {admin: record, storage: 'memory', needsSql: false};
+}
+
+export async function updateTelegramAdmin(
+  supabase: SupabaseClient | null,
+  telegramUserId: string,
+  patch: {role?: TelegramBotRole; is_active?: boolean; display_name?: string}
+): Promise<{ok: boolean; storage: 'supabase' | 'memory'; needsSql: boolean}> {
+  const userId = String(telegramUserId || '').trim();
+  if (!userId || getBootstrapAdminIds().includes(userId)) {
+    return {ok: false, storage: supabase ? 'supabase' : 'memory', needsSql: false};
+  }
+  const updatePayload: Record<string, unknown> = {};
+  if (patch.role && ['super_admin', 'finance_admin', 'support_admin'].includes(patch.role)) {
+    updatePayload.role = patch.role;
+  }
+  if (typeof patch.is_active === 'boolean') {
+    updatePayload.is_active = patch.is_active;
+  }
+  if (typeof patch.display_name === 'string' && patch.display_name.trim()) {
+    updatePayload.display_name = patch.display_name.trim().slice(0, 80);
+  }
+  if (Object.keys(updatePayload).length === 0) {
+    return {ok: false, storage: supabase ? 'supabase' : 'memory', needsSql: false};
+  }
+
+  if (supabase) {
+    const {error} = await supabase
+      .from('telegram_admins')
+      .update(updatePayload)
+      .eq('telegram_user_id', userId);
+    if (!error) return {ok: true, storage: 'supabase', needsSql: false};
+    if (!isMissingTableError(error)) throw error;
+    const mem = memoryBotAdmins.get(userId);
+    if (!mem) return {ok: false, storage: 'memory', needsSql: true};
+    Object.assign(mem, updatePayload);
+    return {ok: true, storage: 'memory', needsSql: true};
+  }
+
+  const mem = memoryBotAdmins.get(userId);
+  if (!mem) return {ok: false, storage: 'memory', needsSql: false};
+  Object.assign(mem, updatePayload);
+  return {ok: true, storage: 'memory', needsSql: false};
+}
+
+function normalizeGroupChatId(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (!/^-?\d{5,20}$/.test(s)) {
+    throw new Error('Group Chat ID must be a valid Telegram numeric ID (e.g. -1001234567890).');
+  }
+  return s;
+}
+
+function getEnvGroupSettings(): TelegramGroupSettings {
+  const safeEnv = (key: string): string | null => {
+    const v = (process.env[key] || '').trim();
+    return v && /^-?\d{5,20}$/.test(v) ? v : null;
+  };
+  return {
+    pending_group_id: safeEnv('TELEGRAM_PENDING_GROUP_ID'),
+    approved_group_id: safeEnv('TELEGRAM_APPROVED_GROUP_ID'),
+    rejected_group_id: safeEnv('TELEGRAM_REJECTED_GROUP_ID'),
+    updated_by: null,
+    updated_at: null,
+  };
+}
+
+export async function getTelegramGroupSettings(
+  supabase: SupabaseClient | null
+): Promise<{settings: TelegramGroupSettings; storage: 'supabase' | 'memory' | 'env'; needsSql: boolean}> {
+  const envDefaults = getEnvGroupSettings();
+
+  if (supabase) {
+    const {data, error} = await supabase
+      .from('telegram_bot_settings')
+      .select('pending_group_id, approved_group_id, rejected_group_id, updated_by, updated_at')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    if (!error) {
+      if (data) {
+        return {
+          settings: {
+            pending_group_id: data.pending_group_id ? String(data.pending_group_id) : envDefaults.pending_group_id,
+            approved_group_id: data.approved_group_id ? String(data.approved_group_id) : envDefaults.approved_group_id,
+            rejected_group_id: data.rejected_group_id ? String(data.rejected_group_id) : envDefaults.rejected_group_id,
+            updated_by: data.updated_by ? String(data.updated_by) : null,
+            updated_at: data.updated_at ? String(data.updated_at) : null,
+          },
+          storage: 'supabase',
+          needsSql: false,
+        };
+      }
+      return {
+        settings: memoryGroupSettings || envDefaults,
+        storage: 'supabase',
+        needsSql: false,
+      };
+    }
+
+    if (isMissingTableError(error)) {
+      return {
+        settings: memoryGroupSettings || envDefaults,
+        storage: memoryGroupSettings ? 'memory' : 'env',
+        needsSql: true,
+      };
+    }
+    throw error;
+  }
+
+  return {
+    settings: memoryGroupSettings || envDefaults,
+    storage: memoryGroupSettings ? 'memory' : 'env',
+    needsSql: false,
+  };
+}
+
+export async function updateTelegramGroupSettings(
+  supabase: SupabaseClient | null,
+  patch: Partial<Pick<TelegramGroupSettings, 'pending_group_id' | 'approved_group_id' | 'rejected_group_id'>>,
+  updatedBy: string
+): Promise<{settings: TelegramGroupSettings; storage: 'supabase' | 'memory'; needsSql: boolean}> {
+  const current = await getTelegramGroupSettings(supabase);
+  const next: TelegramGroupSettings = {
+    pending_group_id:
+      'pending_group_id' in patch
+        ? normalizeGroupChatId(patch.pending_group_id)
+        : current.settings.pending_group_id,
+    approved_group_id:
+      'approved_group_id' in patch
+        ? normalizeGroupChatId(patch.approved_group_id)
+        : current.settings.approved_group_id,
+    rejected_group_id:
+      'rejected_group_id' in patch
+        ? normalizeGroupChatId(patch.rejected_group_id)
+        : current.settings.rejected_group_id,
+    updated_by: updatedBy.slice(0, 80),
+    updated_at: new Date().toISOString(),
+  };
+
+  memoryGroupSettings = next;
+
+  if (supabase) {
+    const {error} = await supabase.from('telegram_bot_settings').upsert(
+      {
+        id: 'default',
+        pending_group_id: next.pending_group_id,
+        approved_group_id: next.approved_group_id,
+        rejected_group_id: next.rejected_group_id,
+        updated_by: next.updated_by,
+        updated_at: next.updated_at,
+      },
+      {onConflict: 'id'}
+    );
+    if (!error) {
+      return {settings: next, storage: 'supabase', needsSql: false};
+    }
+    if (isMissingTableError(error)) {
+      return {settings: next, storage: 'memory', needsSql: true};
+    }
+    throw error;
+  }
+
+  return {settings: next, storage: 'memory', needsSql: false};
+}
+
+export async function sendGroupTestMessage(params: {
+  groupId: string;
+  groupKind: TelegramPaymentGroupKind;
+  actorLabel: string;
+  escapeHtml: (s: unknown) => string;
+}): Promise<{ok: boolean; description?: string}> {
+  const cleanId = normalizeGroupChatId(params.groupId);
+  if (!cleanId) return {ok: false, description: 'Group Chat ID is empty.'};
+  const label =
+    params.groupKind === 'pending'
+      ? '⏳ PENDING PAYMENTS GROUP'
+      : params.groupKind === 'approved'
+        ? '✅ APPROVED PAYMENTS GROUP'
+        : '❌ REJECTED PAYMENTS GROUP';
+  const res = await tgCall('sendMessage', {
+    chat_id: cleanId,
+    text: [
+      `<b>${label}</b>`,
+      'Test connection successful! Payment receipts (photo + amount) for this status will be forwarded here.',
+      `Triggered by: ${params.escapeHtml(params.actorLabel)}`,
+    ].join('\n'),
+    parse_mode: 'HTML',
+  });
+  return {ok: res.ok, description: res.description};
+}
+
+export async function forwardPaymentToStatusGroup(params: {
+  supabase: SupabaseClient | null;
+  payment: Record<string, unknown> | PaymentSubmission;
+  status: TelegramPaymentGroupKind;
+  amount?: number | null;
+  submittedAmount?: number | null;
+  durationLabel?: string | null;
+  reason?: string | null;
+  actorLabel?: string | null;
+  source?: string | null;
+  escapeHtml: (s: unknown) => string;
+}): Promise<{ok: boolean; skipped?: boolean; groupId?: string; description?: string}> {
+  if (!getBotToken()) {
+    return {ok: false, skipped: true, description: 'TELEGRAM_BOT_TOKEN not configured'};
+  }
+
+  const {settings} = await getTelegramGroupSettings(params.supabase);
+  const groupId =
+    params.status === 'pending'
+      ? settings.pending_group_id
+      : params.status === 'approved'
+        ? settings.approved_group_id
+        : settings.rejected_group_id;
+
+  if (!groupId) {
+    return {ok: false, skipped: true, description: `No ${params.status} group configured.`};
+  }
+
+  const row = params.payment as Record<string, unknown>;
+  const paymentId = String(row.id || '').trim();
+  const studentName = String(row.student_name || 'Student');
+  const phone = String(row.student_phone || row.user_phone || '—');
+  const method = String(row.payment_method || row.method || 'Transfer');
+  const pkg = String(row.package_name || row.package_type || 'Standard');
+  const ref = String(row.transaction_ref || row.reference || '—');
+  const rawRowAmount = Number(row.amount_paid ?? row.amount ?? 0);
+  const submitted =
+    typeof params.submittedAmount === 'number' && params.submittedAmount > 0
+      ? params.submittedAmount
+      : rawRowAmount > 0
+        ? rawRowAmount
+        : 0;
+  const effectiveAmount =
+    typeof params.amount === 'number' && params.amount > 0
+      ? params.amount
+      : rawRowAmount > 0
+        ? rawRowAmount
+        : 0;
+
+  const esc = params.escapeHtml;
+  const header =
+    params.status === 'pending'
+      ? '⏳ <b>PENDING PAYMENT RECEIPT</b>'
+      : params.status === 'approved'
+        ? '✅ <b>PAYMENT APPROVED</b>'
+        : '❌ <b>PAYMENT REJECTED</b>';
+
+  const amountLine =
+    params.status === 'approved'
+      ? submitted > 0 && Math.abs(submitted - effectiveAmount) >= 0.01
+        ? `💰 <b>Verified Amount:</b> <b>${esc(effectiveAmount)} ETB</b> <i>(submitted: ${esc(submitted)} ETB)</i>`
+        : `💰 <b>Verified Amount:</b> <b>${esc(effectiveAmount)} ETB</b>`
+      : `💰 <b>Amount:</b> <b>${effectiveAmount > 0 ? `${esc(effectiveAmount)} ETB` : 'Not specified'}</b>`;
+
+  const lines = [
+    header,
+    '',
+    `👤 <b>Student:</b> ${esc(studentName)}`,
+    `📱 <b>Phone:</b> <code>${esc(phone)}</code>`,
+    amountLine,
+    `💳 <b>Method:</b> ${esc(method)}`,
+    `📦 <b>Package:</b> ${esc(pkg)}${params.durationLabel ? ` · <b>${esc(params.durationLabel)}</b>` : ''}`,
+    `🆔 <b>Ref:</b> <code>${esc(ref)}</code>`,
+    paymentId ? `🔖 <b>ID:</b> <code>${esc(paymentId)}</code>` : null,
+    params.status === 'rejected' && params.reason
+      ? `📝 <b>Reason:</b> ${esc(params.reason)}`
+      : null,
+    params.actorLabel
+      ? `🛡 <b>By:</b> ${esc(params.actorLabel)}${params.source ? ` (${esc(params.source)})` : ''}`
+      : null,
+    `🕒 ${esc(new Date().toISOString().slice(0, 16).replace('T', ' '))}`,
+  ].filter(Boolean);
+
+  const caption = lines.join('\n').slice(0, 1020);
+  const replyMarkup =
+    params.status === 'pending' && paymentId
+      ? {
+          inline_keyboard: [
+            [
+              {text: '✅ Approve (Enter Birr)', callback_data: `p:a:${paymentId}`},
+              {text: '❌ Reject', callback_data: `p:r:${paymentId}`},
+            ],
+            [{text: '🔍 Inspect Details', callback_data: `p:v:${paymentId}`}],
+          ],
+        }
+      : paymentId
+        ? {
+            inline_keyboard: [[{text: '🔍 Inspect Receipt', callback_data: `p:v:${paymentId}`}]],
+          }
+        : undefined;
+
+  const fileId = row.telegram_file_id ? String(row.telegram_file_id).trim() : '';
+  if (fileId && !fileId.startsWith('demo_')) {
+    const sent = await tgCall('sendPhoto', {
+      chat_id: groupId,
+      photo: fileId,
+      caption,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? {reply_markup: replyMarkup} : {}),
+    });
+    if (sent.ok) return {ok: true, groupId};
+  }
+
+  // Fallback: copy original Telegram message if both chat_id and message_id are present
+  const origChatId = row.telegram_chat_id ? String(row.telegram_chat_id).trim() : '';
+  const origMsgId = row.telegram_message_id ? Number(row.telegram_message_id) : NaN;
+  if (origChatId && Number.isFinite(origMsgId)) {
+    const copied = await tgCall('copyMessage', {
+      chat_id: groupId,
+      from_chat_id: origChatId,
+      message_id: origMsgId,
+      caption,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? {reply_markup: replyMarkup} : {}),
+    });
+    if (copied.ok) return {ok: true, groupId};
+  }
+
+  // Fallback: HTTPS receipt_image_url
+  const imageUrl = row.receipt_image_url ? String(row.receipt_image_url).trim() : '';
+  if (imageUrl && imageUrl.startsWith('https://')) {
+    const sentUrl = await tgCall('sendPhoto', {
+      chat_id: groupId,
+      photo: imageUrl,
+      caption,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? {reply_markup: replyMarkup} : {}),
+    });
+    if (sentUrl.ok) return {ok: true, groupId};
+  }
+
+  // Final fallback: text message with full details & amount
+  const textRes = await tgCall('sendMessage', {
+    chat_id: groupId,
+    text: caption,
+    parse_mode: 'HTML',
+    ...(replyMarkup ? {reply_markup: replyMarkup} : {}),
+  });
+  return {ok: textRes.ok, groupId, description: textRes.description};
 }
 
 async function resolveCallerRole(
@@ -746,9 +1156,10 @@ function buildMainMenuKeyboard(role: TelegramBotRole) {
       {text: '👥 Manage Team', callback_data: 'm:team'},
     ]);
     rows.push([
+      {text: '📣 3 Payment Groups', callback_data: 'm:groups'},
       {text: '📜 Audit Logs', callback_data: 'm:audit'},
-      {text: '🩺 Bot Health', callback_data: 'm:status'},
     ]);
+    rows.push([{text: '🩺 Bot Health', callback_data: 'm:status'}]);
   } else {
     rows.push([{text: '🩺 Bot Health', callback_data: 'm:status'}]);
   }
@@ -788,8 +1199,10 @@ async function sendMainMenu(
     canPayments(role) ? '• /pending · /overdue · /duplicates · /recent' : null,
     canPayments(role) ? '• /approve <code>ID</code> · /tx <code>FT25...</code> · /report' : '• /report',
     canStudents(role) ? '• /find <code>0911...</code> · /register' : null,
-    role === 'super_admin' ? '• /invite · /team · /audit · /setcommands' : null,
-    '• /status · /cancel',
+    role === 'super_admin'
+      ? '• /invite · /addadmin · /removeadmin · /team\n• /groups · /setpending · /setapproved · /setrejected · /audit'
+      : null,
+    '• /groupid · /status · /cancel',
     '',
     '<i>Privacy Shield: Student mobile apps only ever see "Support Team". Personal Telegram IDs & names are logged strictly internally.</i>',
   ]
@@ -1169,6 +1582,15 @@ async function sendPaymentDetail(
       {text: '👤 View Student Profile', callback_data: `s:v:${p.student_id}`},
     ]);
   }
+  if (canPayments(role)) {
+    const fwdLabel =
+      String(p.status).toLowerCase() === 'approved'
+        ? '📤 Forward to Approved Group'
+        : String(p.status).toLowerCase() === 'rejected'
+          ? '📤 Forward to Rejected Group'
+          : '📤 Forward to Pending Group';
+    keyboard.push([{text: fwdLabel, callback_data: `p:fp:${p.id}`}]);
+  }
   keyboard.push([{text: '« Pending Queue', callback_data: 'm:pending:0'}]);
 
   const caption = lines.join('\n').slice(0, 1020);
@@ -1339,6 +1761,17 @@ async function performTelegramApprove(params: {
     if (dup?.isApprovedMatch && params.overrideReason) {
       payment.duplicate_override_reason = params.overrideReason.trim();
     }
+    await forwardPaymentToStatusGroup({
+      supabase: null,
+      payment,
+      status: 'approved',
+      amount: birrAmount,
+      submittedAmount: prevAmount,
+      durationLabel: ctx.formatDurationHuman(durationMinutes),
+      actorLabel: params.actorLabel,
+      source: 'Telegram Bot',
+      escapeHtml: ctx.escapeHtml,
+    }).catch(() => {});
     const diffLine =
       prevAmount > 0 && Math.abs(prevAmount - birrAmount) >= 0.01
         ? `\n📝 Amount updated: ${prevAmount} ETB → <b>${birrAmount} ETB</b>`
@@ -1489,14 +1922,32 @@ async function performTelegramApprove(params: {
     escapeHtml: ctx.escapeHtml,
   }).catch(() => {});
 
+  // Forward receipt photo + verified amount to the configured Approved Group
+  const fwdApproved = await forwardPaymentToStatusGroup({
+    supabase,
+    payment: rawRow,
+    status: 'approved',
+    amount: birrAmount,
+    submittedAmount,
+    durationLabel: durationHuman,
+    actorLabel: params.actorLabel,
+    source: 'Telegram Bot',
+    escapeHtml: ctx.escapeHtml,
+  }).catch(() => ({ok: false, skipped: true}));
+
   await tgCall('sendMessage', {
     chat_id: params.chatId,
     text: [
       `✅ <b>Approved (${ctx.escapeHtml(durationHuman)})</b>`,
       `👤 ${ctx.escapeHtml(target.student_name)} · <code>${ctx.escapeHtml(target.student_phone)}</code>`,
       `💰 Verified Birr: <b>${birrAmount} ETB</b>${amountChangeNote ? ctx.escapeHtml(amountChangeNote) : ''}`,
+      fwdApproved.ok
+        ? '📤 Forwarded photo + amount to <b>Approved Group</b>.'
+        : null,
       `📱 Shown on student app: <b>${PUBLIC_SUPPORT_TEAM_LABEL}</b>`,
-    ].join('\n'),
+    ]
+      .filter(Boolean)
+      .join('\n'),
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [
@@ -1601,9 +2052,29 @@ async function performTelegramReject(params: {
     escapeHtml: ctx.escapeHtml,
   }).catch(() => {});
 
+  // Forward receipt photo + amount + reason to the configured Rejected Group
+  const fwdRejected = await forwardPaymentToStatusGroup({
+    supabase,
+    payment: rawRow,
+    status: 'rejected',
+    reason,
+    actorLabel: params.actorLabel,
+    source: 'Telegram Bot',
+    escapeHtml: ctx.escapeHtml,
+  }).catch(() => ({ok: false, skipped: true}));
+
   await tgCall('sendMessage', {
     chat_id: params.chatId,
-    text: `❌ <b>Rejected</b>\nReason sent to student app: ${ctx.escapeHtml(reason)}\n<i>Signed as ${PUBLIC_SUPPORT_TEAM_LABEL} (no Telegram ID exposed).</i>`,
+    text: [
+      '❌ <b>Rejected</b>',
+      `Reason sent to student app: ${ctx.escapeHtml(reason)}`,
+      fwdRejected.ok
+        ? '📤 Forwarded photo + amount to <b>Rejected Group</b>.'
+        : null,
+      `<i>Signed as ${PUBLIC_SUPPORT_TEAM_LABEL} (no Telegram ID exposed).</i>`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
     parse_mode: 'HTML',
     reply_markup: {inline_keyboard: [[{text: '« Pending Queue', callback_data: 'm:pending:0'}]]},
   });
@@ -1959,7 +2430,10 @@ async function sendBotStatus(chatId: string, role: TelegramBotRole, ctx: Telegra
     const {error} = await supabase.from('payment_submissions').select('id').limit(1);
     dbStatus = error ? `❌ ${error.message}` : '✅ Connected (Supabase OK)';
   }
-  const {admins} = await listTelegramAdmins(supabase);
+  const [{admins}, {settings: groups}] = await Promise.all([
+    listTelegramAdmins(supabase),
+    getTelegramGroupSettings(supabase),
+  ]);
   await tgCall('sendMessage', {
     chat_id: chatId,
     text: [
@@ -1968,9 +2442,37 @@ async function sendBotStatus(chatId: string, role: TelegramBotRole, ctx: Telegra
       `🛡 <b>Your Role:</b> ${formatRoleLabel(role)}`,
       `🔐 <b>Webhook Secret:</b> ${process.env.TELEGRAM_WEBHOOK_SECRET ? '✅ Active' : '⚠️ Optional (not set)'}`,
       `👥 <b>Active Bot Admins:</b> ${admins.filter((a) => a.is_active).length}`,
+      `⏳ <b>Pending Group:</b> ${groups.pending_group_id ? `<code>${ctx.escapeHtml(groups.pending_group_id)}</code>` : 'Not set'}`,
+      `✅ <b>Approved Group:</b> ${groups.approved_group_id ? `<code>${ctx.escapeHtml(groups.approved_group_id)}</code>` : 'Not set'}`,
+      `❌ <b>Rejected Group:</b> ${groups.rejected_group_id ? `<code>${ctx.escapeHtml(groups.rejected_group_id)}</code>` : 'Not set'}`,
       `🗄 <b>Database:</b> ${ctx.escapeHtml(dbStatus)}`,
       `🔒 <b>Student App Privacy:</b> Shows "${PUBLIC_SUPPORT_TEAM_LABEL}" only`,
     ].join('\n'),
+    parse_mode: 'HTML',
+    reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
+  });
+}
+
+async function sendGroupsSummary(chatId: string, ctx: TelegramBotContext) {
+  const {settings} = await getTelegramGroupSettings(ctx.getSupabase());
+  const text = [
+    '📣 <b>3 Payment Forwarding Groups</b>',
+    '',
+    `⏳ <b>Pending Group:</b> ${settings.pending_group_id ? `<code>${ctx.escapeHtml(settings.pending_group_id)}</code>` : '<i>Not configured</i>'}`,
+    `✅ <b>Approved Group:</b> ${settings.approved_group_id ? `<code>${ctx.escapeHtml(settings.approved_group_id)}</code>` : '<i>Not configured</i>'}`,
+    `❌ <b>Rejected Group:</b> ${settings.rejected_group_id ? `<code>${ctx.escapeHtml(settings.rejected_group_id)}</code>` : '<i>Not configured</i>'}`,
+    '',
+    '<b>Quick setup inside each Telegram group:</b>',
+    '1. Add this bot as an admin inside each of the 3 groups.',
+    '2. Inside the Pending group send <code>/setpending</code>',
+    '3. Inside the Approved group send <code>/setapproved</code>',
+    '4. Inside the Rejected group send <code>/setrejected</code>',
+    '',
+    'Every payment photo + exact ETB amount will be forwarded automatically!',
+  ].join('\n');
+  await tgCall('sendMessage', {
+    chat_id: chatId,
+    text,
     parse_mode: 'HTML',
     reply_markup: {inline_keyboard: [[{text: '« Menu', callback_data: 'm:home'}]]},
   });
@@ -2067,6 +2569,10 @@ export async function handleTelegramWebhookUpdate(
       await sendAuditLogs(chatId, ctx);
       return;
     }
+    if (data === 'm:groups' && caller.role === 'super_admin') {
+      await sendGroupsSummary(chatId, ctx);
+      return;
+    }
     if (data === 'm:status') {
       await sendBotStatus(chatId, caller.role, ctx);
       return;
@@ -2123,8 +2629,12 @@ export async function handleTelegramWebhookUpdate(
         `👥 <b>Telegram Bot Admins (${admins.filter((a) => a.is_active).length})</b>`,
         ...admins
           .filter((a) => a.is_active)
-          .map((a) => `• ${ctx.escapeHtml(a.display_name)} — ${formatRoleLabel(a.role)}`),
+          .map(
+            (a) =>
+              `• ${ctx.escapeHtml(a.display_name)} (<code>${ctx.escapeHtml(a.telegram_user_id)}</code>) — ${formatRoleLabel(a.role)}`
+          ),
         '',
+        'Add directly: <code>/addadmin 123456789 finance_admin Abebe</code>',
         `🔗 Pending invites: <b>${pendingInv.length}</b>`,
       ];
       const kb: Array<Array<{text: string; callback_data: string}>> = [];
@@ -2168,6 +2678,36 @@ export async function handleTelegramWebhookUpdate(
     }
 
     // Payment callbacks
+    if (data.startsWith('p:fp:') && canPayments(caller.role)) {
+      const paymentId = data.slice(5);
+      const all = await loadAllPayments(ctx);
+      const p = all.find((x) => x.id === paymentId);
+      if (!p) {
+        await tgCall('sendMessage', {chat_id: chatId, text: 'Payment not found.'});
+        return;
+      }
+      const stRaw = String(p.status || 'pending').toLowerCase();
+      const targetKind: TelegramPaymentGroupKind =
+        stRaw === 'approved' ? 'approved' : stRaw === 'rejected' ? 'rejected' : 'pending';
+      const fwd = await forwardPaymentToStatusGroup({
+        supabase,
+        payment: p,
+        status: targetKind,
+        amount: p.amount,
+        reason: p.rejection_reason,
+        actorLabel: displayName,
+        source: 'Telegram Forward',
+        escapeHtml: ctx.escapeHtml,
+      });
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: fwd.ok
+          ? `📤 Forwarded photo + <b>${p.amount} ETB</b> to the <b>${targetKind.toUpperCase()}</b> group.`
+          : `⚠️ Could not forward: ${ctx.escapeHtml(fwd.description || 'Configure the group first with /groups')}`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
     if (data.startsWith('p:v:') && canPayments(caller.role)) {
       await sendPaymentDetail(chatId, data.slice(4), caller.role, ctx);
       return;
@@ -2546,10 +3086,23 @@ export async function handleTelegramWebhookUpdate(
     }
 
     const caller = await resolveCallerRole(supabase, userId, chatId);
+    const cmdPeek = text.split(/\s+/)[0].toLowerCase().split('@')[0];
+    if (cmdPeek === '/groupid' || cmdPeek === '/myid') {
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: [
+          `💬 <b>Chat / Group ID:</b> <code>${ctx.escapeHtml(chatId)}</code>`,
+          `👤 <b>Your Telegram User ID:</b> <code>${ctx.escapeHtml(userId)}</code>`,
+        ].join('\n'),
+        parse_mode: 'HTML',
+      });
+      return;
+    }
     if (!caller.authorized) {
       await tgCall('sendMessage', {
         chat_id: chatId,
-        text: '🔒 This bot is restricted to authorized Ethio Concept team members. Ask a Super Admin for a one-time invite link.',
+        text: `🔒 This bot is restricted to authorized Ethio Concept team members.\nYour Telegram User ID: <code>${ctx.escapeHtml(userId)}</code>\nAsk a Super Admin to add you in the Admin Dashboard or send an invite link.`,
+        parse_mode: 'HTML',
       });
       return;
     }
@@ -2792,10 +3345,137 @@ export async function handleTelegramWebhookUpdate(
           `👥 <b>Active Bot Admins (${admins.filter((a) => a.is_active).length})</b>`,
           ...admins
             .filter((a) => a.is_active)
-            .map((a) => `• ${ctx.escapeHtml(a.display_name)} (${formatRoleLabel(a.role)})`),
+            .map(
+              (a) =>
+                `• ${ctx.escapeHtml(a.display_name)} (<code>${ctx.escapeHtml(a.telegram_user_id)}</code>) — ${formatRoleLabel(a.role)}`
+            ),
+          '',
+          'Add directly: <code>/addadmin 123456789 finance_admin Name</code>',
+          'Remove: <code>/removeadmin 123456789</code>',
         ].join('\n'),
         parse_mode: 'HTML',
         reply_markup: {inline_keyboard: [[{text: '➕ Create Invite', callback_data: 'm:invite'}, {text: '👥 Full Manager', callback_data: 'm:team'}]]},
+      });
+      return;
+    }
+    if (cmd === '/addadmin' && caller.role === 'super_admin') {
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const targetId = parts[0] || '';
+      const rawRole = (parts[1] || 'finance_admin').toLowerCase();
+      const targetRole: TelegramBotRole =
+        rawRole === 'super' || rawRole === 'super_admin'
+          ? 'super_admin'
+          : rawRole === 'support' || rawRole === 'support_admin'
+            ? 'support_admin'
+            : 'finance_admin';
+      const targetName = parts.slice(2).join(' ').trim() || `Admin ${targetId.slice(-4)}`;
+      if (!/^\d{4,20}$/.test(targetId)) {
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: '❌ Usage:\n<code>/addadmin &lt;telegram_user_id&gt; [finance_admin|support_admin|super_admin] [Name]</code>\n\nTip: Ask the user to send <code>/myid</code> to the bot to get their ID.',
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+      try {
+        const res = await addOrUpdateTelegramAdmin(supabase, {
+          telegram_user_id: targetId,
+          display_name: targetName,
+          role: targetRole,
+          invited_by: `${displayName} (tg:${userId})`,
+        });
+        await logInternalAudit(supabase, {
+          actorTelegramId: userId,
+          actorLabel: displayName,
+          action: 'telegram_admin.add',
+          targetType: 'telegram_admin',
+          targetId,
+          details: `${targetName} (${targetRole})`,
+        });
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: `✅ Added <b>${ctx.escapeHtml(res.admin.display_name)}</b> (<code>${ctx.escapeHtml(targetId)}</code>) as <b>${formatRoleLabel(targetRole)}</b>.`,
+          parse_mode: 'HTML',
+        });
+      } catch (err) {
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: `❌ ${ctx.escapeHtml(err instanceof Error ? err.message : 'Failed to add admin.')}`,
+          parse_mode: 'HTML',
+        });
+      }
+      return;
+    }
+    if (cmd === '/removeadmin' && caller.role === 'super_admin') {
+      const targetId = arg.split(/\s+/)[0] || '';
+      if (!/^\d{4,20}$/.test(targetId)) {
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: '❌ Usage: <code>/removeadmin &lt;telegram_user_id&gt;</code>',
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+      const ok = await revokeTelegramAdmin(supabase, targetId);
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: ok
+          ? `✅ Removed bot admin <code>${ctx.escapeHtml(targetId)}</code>.`
+          : '⚠️ Could not remove (owner in env or admin not found).',
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    if (cmd === '/groups' && caller.role === 'super_admin') {
+      await sendGroupsSummary(chatId, ctx);
+      return;
+    }
+    if (
+      (cmd === '/setpending' || cmd === '/setapproved' || cmd === '/setrejected') &&
+      caller.role === 'super_admin'
+    ) {
+      const kind: TelegramPaymentGroupKind =
+        cmd === '/setpending'
+          ? 'pending'
+          : cmd === '/setapproved'
+            ? 'approved'
+            : 'rejected';
+      if (!chatId.startsWith('-')) {
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: `⚠️ Run <code>${cmd}</code> inside your Telegram <b>${kind.toUpperCase()}</b> group (not in a private DM), after adding this bot to the group.`,
+          parse_mode: 'HTML',
+        });
+        return;
+      }
+      const field =
+        kind === 'pending'
+          ? 'pending_group_id'
+          : kind === 'approved'
+            ? 'approved_group_id'
+            : 'rejected_group_id';
+      const updated = await updateTelegramGroupSettings(
+        supabase,
+        {[field]: chatId},
+        `${displayName} (tg:${userId})`
+      );
+      await logInternalAudit(supabase, {
+        actorTelegramId: userId,
+        actorLabel: displayName,
+        action: `telegram_group.set_${kind}`,
+        targetType: 'telegram_group',
+        targetId: chatId,
+      });
+      await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: [
+          `✅ This group (<code>${ctx.escapeHtml(chatId)}</code>) is now set as the <b>${kind.toUpperCase()} PAYMENTS GROUP</b>!`,
+          updated.needsSql
+            ? '⚠️ Saved in temporary memory. Run <code>supabase_telegram_bot.sql</code> to persist permanently.'
+            : '💾 Saved permanently to Supabase.',
+          'All matching payment photos + amounts will be forwarded here automatically.',
+        ].join('\n'),
+        parse_mode: 'HTML',
       });
       return;
     }
